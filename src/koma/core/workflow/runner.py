@@ -450,6 +450,15 @@ class WorkflowRunner:
                 "issues": [],
             }
             self._write_record(record)
+            emit(
+                TaskEvent(
+                    control.task_id,
+                    None,
+                    "progress",
+                    "运行记录已创建",
+                    payload={"run_id": run_id, "run_dir": str(run_dir)},
+                )
+            )
             work = run_dir / ".work"
             work.mkdir()
             (run_dir / "reports").mkdir()

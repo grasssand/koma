@@ -122,6 +122,9 @@ class PathInput(QWidget):
     @Slot()
     def _choose_path(self) -> None:
         current = self.text()
+        base = self.property("komaPathBase")
+        if base and (not current or not Path(current).is_absolute()):
+            current = str(Path(str(base)) / current)
         if self._mode == "directory":
             selected = QFileDialog.getExistingDirectory(self, "选择文件夹", current)
         else:
@@ -129,6 +132,8 @@ class PathInput(QWidget):
                 self, "选择文件", current, self._file_filter
             )
         if selected:
+            if base:
+                self.setProperty("komaPathBase", str(Path(selected).parent))
             self.setText(selected)
 
 

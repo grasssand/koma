@@ -30,6 +30,7 @@ from koma.qt.pages.dedupe import DedupePage
 from koma.qt.pages.rename import RenamePage
 from koma.qt.pages.scan import ScanPage
 from koma.qt.pages.settings import SettingsPage
+from koma.qt.pages.workflow import WorkflowPage
 from koma.qt.preview import has_pending_previews
 from koma.qt.review import ReviewDialog
 from koma.qt.tasks import TaskManager
@@ -62,6 +63,8 @@ class MainWindow(QMainWindow):
         self.navigation.setFixedWidth(176)
         self.navigation.setSpacing(8)
         self.stack = QStackedWidget()
+        self.workflow = WorkflowPage(config, self.tasks)
+        self.add_page("工作流", self.workflow, QStyle.StandardPixmap.SP_ArrowRight)
         self.scan = ScanPage(config, self.tasks)
         self.add_page("扫描清理", self.scan, QStyle.StandardPixmap.SP_DirOpenIcon)
         self.rename = RenamePage(config, self.tasks)
@@ -139,7 +142,7 @@ class MainWindow(QMainWindow):
         )
 
     def add_page(self, title, page, icon):
-        if isinstance(page, (RenamePage, ConvertPage)):
+        if isinstance(page, (WorkflowPage, RenamePage, ConvertPage)):
             self.stack.addWidget(page)
         else:
             scroll = QScrollArea()
@@ -268,6 +271,9 @@ class MainWindow(QMainWindow):
                 self._exit_requested = True
                 for task_id in tuple(self.tasks.records):
                     self.tasks.cancel(task_id)
+            return
+        if not self.workflow.confirm_leave():
+            self._exit_requested = False
             return
         self._exit_requested = True
         self.tasks.shutdown()

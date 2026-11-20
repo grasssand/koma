@@ -28,6 +28,9 @@ from koma.qt.widgets import PathInput
 
 LABELS = {
     "enable_ad_scan": "检测二维码广告",
+    "path": "输入文件夹",
+    "archive_mode": "归档输入方式",
+    "parent_dir": "输出父目录",
     "enable_custom_ad_scan": "检测自定义广告",
     "custom_ad_dir": "自定义图库",
     "enable_archive_scan": "包含归档",
@@ -50,6 +53,7 @@ LABELS = {
     "items": "数据集相对输入（每行一项，空=递归自动枚举）",
 }
 CHOICES = {
+    "archive_mode": [("保留原包", "preserve"), ("展开为目录", "extract")],
     "pack_format": [(v, v) for v in ("zip", "cbz", "7z", "cb7")],
     "cleanup_policy": [("预览后确认", "review"), ("自动清理", "auto")],
     "format": [(v, v) for v in ("avif (svt)", "avif (aom)", "webp", "jxl")],
@@ -75,6 +79,8 @@ class OptionsForm(QWidget):
         self.controls = {}
         layout = QFormLayout(self)
         layout.setSpacing(8)
+        layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         advanced_group = None
         advanced_form = None
         if isinstance(options, ConvertOptions):
@@ -105,7 +111,7 @@ class OptionsForm(QWidget):
                     widget.addItem(label, data)
                 widget.setCurrentIndex(widget.findData(value))
                 widget.currentIndexChanged.connect(self.changed)
-            elif item.name == "custom_ad_dir":
+            elif item.name in {"custom_ad_dir", "path", "parent_dir"}:
                 widget = PathInput()
                 widget.setText(value)
                 widget.changed.connect(self.changed)
