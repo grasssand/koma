@@ -2,6 +2,7 @@ import logging
 import shutil
 import sys
 import tomllib
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,7 @@ def test_load_missing_file_returns_defaults(tmp_path):
 
     assert isinstance(cfg, GlobalConfig)
     assert cfg.app.width == 900
+    assert cfg.app.theme == "system"
     assert cfg.converter.format == "avif (svt)"
     # config_dir 必须指向配置文件所在目录（custom_ads 图库依赖它）
     assert cfg.config_dir == tmp_path
@@ -139,6 +141,8 @@ def test_example_config_is_complete(tmp_path):
     assert cfg.app.height == raw["app"]["height"]
     assert cfg.deduplicator.comic_dir_regex == raw["deduplicator"]["comic_dir_regex"]
     assert cfg.scanner.qr_whitelist == raw["scanner"]["qr_whitelist"]
+    assert raw["app"]["theme"] == "system"
+    assert cfg.app.theme == raw["app"]["theme"]
 
 
 def test_example_config_whitelist_matches_defaults():
@@ -394,4 +398,94 @@ def test_save_invalid_string_preserves_original_file(tmp_path):
         manager.save(cfg)
 
     assert manager.config_path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [manager.config_path]
+
+
+@pytest.mark.parametrize("theme", ["system", "light", "dark"])
+def test_theme_roundtrip_preserves_live_configuration(tmp_path, theme):
+    """三种主题均可往返，保存时不修改调用方的配置对象。"""
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    cfg = manager.get_default_config()
+    cfg.app.theme = theme
+    before = deepcopy(cfg)
+
+    manager.save(cfg)
+
+    assert cfg == before
+    assert manager.load() == cfg
+    raw = tomllib.loads(manager.config_path.read_text(encoding="utf-8"))
+    assert raw["app"]["theme"] == theme
+
+
+@pytest.mark.parametrize("value", ["unknown", "LIGHT", "", None, True, 1, [], {}])
+def test_invalid_theme_falls_back_to_system(value):
+    """加载时非法主题仅回退该字段，不影响其它有效设置。"""
+    cfg = AppConfig(theme=value, width=1234)
+
+    assert cfg.theme == "system"
+    assert cfg.width == 1234
+
+
+@pytest.mark.parametrize("value", ['"unknown"', '"LIGHT"', '""', "true", "1", "[]"])
+def test_load_invalid_theme_retains_other_config(tmp_path, value):
+    """非法主题不会导致有效的窗口与转换配置一起丢失。"""
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    manager.config_path.write_text(
+        f'[app]\ntheme = {value}\nwidth = 1234\n[converter]\nformat = "webp"\n',
+        encoding="utf-8",
+    )
+
+    cfg = manager.load()
+
+    assert cfg.app.theme == "system"
+    assert cfg.app.width == 1234
+    assert cfg.converter.format == "webp"
+
+
+@pytest.mark.parametrize("value", ["unknown", "LIGHT", "", None, True, 1, [], {}])
+def test_save_rejects_invalid_theme_without_live_mutation(tmp_path, value):
+    """保存拒绝非法主题，原文件、共享配置与候选对象均保持不变。"""
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    live = manager.get_default_config()
+    manager.save(live)
+    original = manager.config_path.read_bytes()
+    candidate = deepcopy(live)
+    candidate.app.theme = value
+    before = deepcopy(candidate)
+
+    with pytest.raises(ValueError, match="界面主题"):
+        manager.save(candidate)
+
+    assert candidate == before
+    assert live.app.theme == "system"
+    assert manager.load() == live
+    assert manager.config_path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [manager.config_path]
+
+
+def test_theme_save_failure_preserves_live_theme(tmp_path, monkeypatch):
+    """持久化失败不会把候选主题提前写入共享配置或磁盘。"""
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    live = manager.get_default_config()
+    manager.save(live)
+    original = manager.config_path.read_bytes()
+    candidate = deepcopy(live)
+    candidate.app.theme = "dark"
+
+    def fail_replace(source, target):
+        raise OSError("替换失败")
+
+    monkeypatch.setattr(config_module.os, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="替换失败"):
+        manager.save(candidate)
+
+    assert live.app.theme == "system"
+    assert candidate.app.theme == "dark"
+    assert manager.config_path.read_bytes() == original
+    assert manager.load() == live
     assert list(tmp_path.iterdir()) == [manager.config_path]

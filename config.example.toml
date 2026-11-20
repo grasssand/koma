@@ -6,6 +6,8 @@
 # 窗口大小（整数，不要加引号）
 height = 800
 width = 900
+# 界面主题，可选: "system", "light", "dark"
+theme = "system"
 # 界面字体
 font = "Noto Sans SC"
 # 日志字体

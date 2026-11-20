@@ -191,10 +191,26 @@ class OperationService:
         archive_by_source = {archive.source: archive for archive in plan.archives}
         changed_archives = set()
         failed_archives = set()
+
+        def checkpoint():
+            try:
+                self.control.checkpoint()
+            except TaskCancelled:
+                self._finish(
+                    OperationResult(
+                        "cancelled",
+                        tuple(issues),
+                        tuple(changes),
+                        published_paths=tuple(published),
+                        stats={"removed": removed},
+                    )
+                )
+                raise
+
         for candidate in plan.candidates:
             if candidate.id not in selected:
                 continue
-            self.control.checkpoint()
+            checkpoint()
             try:
                 archive = (
                     archive_by_source.get(candidate.source_path)
@@ -220,7 +236,7 @@ class OperationService:
                 if candidate.member_path is not None:
                     failed_archives.add(candidate.source_path)
         for source in natsorted(changed_archives - failed_archives):
-            self.control.checkpoint()
+            checkpoint()
             archive = archive_by_source[source]
             try:
                 if path_stamp(source) != archive.stamp:
@@ -240,9 +256,11 @@ class OperationService:
                 published.append(output)
                 changes.append(PathChange(source, output))
             except TaskCancelled:
+                checkpoint()
                 raise
             except (OSError, ValueError, RuntimeError) as error:
                 issues.append(Issue(str(source), str(error)))
+        checkpoint()
         return self._finish(
             OperationResult(
                 "partial"
@@ -390,8 +408,21 @@ class OperationService:
         ]
         candidates = {candidate.id: candidate for candidate in plan.candidates}
         removed = 0
+        failures = 0
+
+        def checkpoint():
+            try:
+                self.control.checkpoint()
+            except TaskCancelled:
+                self._finish(
+                    OperationResult(
+                        "cancelled", tuple(issues), stats={"removed": removed}
+                    )
+                )
+                raise
+
         for operation in deletion.operations:
-            self.control.checkpoint()
+            checkpoint()
             try:
                 for value in operation.candidate_ids:
                     candidate = candidates[value]
@@ -408,15 +439,17 @@ class OperationService:
                 raise
             except (OSError, ValueError, RuntimeError) as error:
                 issues.append(Issue(str(operation.path), str(error)))
+                failures += 1
+        checkpoint()
         return self._finish(
             OperationResult(
                 "partial"
-                if issues and removed
+                if failures and removed
                 else "failed"
-                if issues
+                if failures
                 else "succeeded",
                 tuple(issues),
-                stats={"removed": removed},
+                stats={"removed": removed, "blocked": len(deletion.blocked_ids)},
             )
         )
 

@@ -331,3 +331,35 @@ def test_binder_cancelled_archive_collection_does_not_create_output(binder_setup
     handler.extract.assert_called_once()
     assert handler.extract.call_args.kwargs["control"] is control
     assert not out_dir.exists()
+
+
+def test_binder_cancel_during_failed_publish_completes_rollback(
+    binder_setup, monkeypatch
+):
+    """发布失败和取消同时发生时，先恢复所有旧结果再传播失败。"""
+    import os
+
+    binder, tmp, out_dir, _ = binder_setup
+    pages = [tmp / "first.jpg", tmp / "second.jpg"]
+    for page in pages:
+        page.write_bytes(b"new")
+    out_dir.mkdir()
+    (out_dir / "000.jpg").write_bytes(b"old first")
+    (out_dir / "001.jpg").write_bytes(b"old second")
+    control = TaskControl("bind", lambda event: None)
+    real_replace = os.replace
+
+    def fail_second_publish(source, target):
+        if Path(source).name == "00000002.jpg":
+            control.cancel()
+            raise PermissionError("publish failed")
+        return real_replace(source, target)
+
+    monkeypatch.setattr("koma.core.binder.os.replace", fail_second_publish)
+    with pytest.raises(PermissionError, match="publish failed"):
+        binder.run(pages, control=control)
+    assert (out_dir / "000.jpg").read_bytes() == b"old first"
+    assert (out_dir / "001.jpg").read_bytes() == b"old second"
+    assert not list(out_dir.glob(".koma-binder-*"))
+    with pytest.raises(TaskCancelled):
+        control.checkpoint()

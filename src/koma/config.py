@@ -41,6 +41,8 @@ TOML_TEMPLATE = """# ==========================================
 # 窗口大小
 height = {app.height}
 width = {app.width}
+# 界面主题，可选: "system", "light", "dark"
+theme = {app_theme}
 # 界面字体
 font = {app_font}
 # 日志字体
@@ -104,6 +106,7 @@ class AppConfig:
     list_font_size: int = 10
     # 是否把运行日志写到 <配置目录>/logs/koma.log
     enable_file_log: bool = True
+    theme: str = "system"
 
     def __post_init__(self):
         if not isinstance(self.height, int) or self.height <= 0:
@@ -116,6 +119,12 @@ class AppConfig:
             self.list_font_size = 10
         if not isinstance(self.enable_file_log, bool):
             self.enable_file_log = True
+        if not isinstance(self.theme, str) or self.theme not in (
+            "system",
+            "light",
+            "dark",
+        ):
+            self.theme = "system"
 
 
 @dataclass
@@ -426,6 +435,12 @@ class ConfigManager:
 
     def save(self, cfg: GlobalConfig) -> None:
         """原子保存配置；校验或写入失败时保留原文件并向调用者抛出异常。"""
+        if not isinstance(cfg.app.theme, str) or cfg.app.theme not in (
+            "system",
+            "light",
+            "dark",
+        ):
+            raise ValueError("界面主题必须是 system、light 或 dark")
         if (
             isinstance(cfg.converter.max_workers, bool)
             or not isinstance(cfg.converter.max_workers, int)
@@ -440,6 +455,7 @@ class ConfigManager:
         # 使用模版填充数据
         content = TOML_TEMPLATE.format(
             app=cfg.app,
+            app_theme=_toml_string(cfg.app.theme),
             app_font=_toml_string(cfg.app.font),
             app_monospace_font=_toml_string(cfg.app.monospace_font),
             app_enable_file_log_str="true" if cfg.app.enable_file_log else "false",
