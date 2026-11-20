@@ -28,7 +28,6 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QDesktopServices,
     QImage,
-    QImageReader,
     QPixmap,
     QTextCursor,
 )
@@ -228,26 +227,9 @@ class _ThumbnailTask(QRunnable):
         self.signals = _ThumbnailSignals()
 
     def run(self) -> None:
-        reader = QImageReader(str(self.path))
-        reader.setAutoTransform(True)
-        image = reader.read()
-        if image.isNull():
-            try:
-                from PIL import Image
+        from koma.qt.preview import decode_image
 
-                with Image.open(self.path) as source:
-                    source.seek(0)
-                    source.thumbnail((128, 128))
-                    rgba = source.convert("RGBA")
-                    image = QImage(
-                        rgba.tobytes(),
-                        rgba.width,
-                        rgba.height,
-                        rgba.width * 4,
-                        QImage.Format.Format_RGBA8888,
-                    ).copy()
-            except (OSError, ValueError):
-                pass
+        image, _, _ = decode_image(self.path, QSize(128, 128))
         if not image.isNull():
             image = image.scaled(
                 QSize(128, 128),

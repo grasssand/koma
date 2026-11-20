@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import QImage, QImageReader, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
@@ -17,6 +17,65 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+
+def decode_image(path: Path, size: QSize | None = None) -> tuple[QImage, bool, str]:
+    """仅在后台调用；目录/归档沿用封面语义，返回独立 QImage。"""
+    from natsort import natsorted
+    from PIL import Image
+
+    from koma.config import ExtensionsConfig
+    from koma.core.archive import ArchiveHandler
+
+    animated = False
+    try:
+        extensions = ExtensionsConfig()
+        source_image = None
+        if path.is_dir():
+            images = natsorted(
+                p
+                for p in path.rglob("*")
+                if p.is_file() and p.suffix.lower() in extensions.all_supported_img
+            )
+            if not images:
+                raise ValueError("目录没有可预览图片")
+            path = images[0]
+        elif path.suffix.lower() in extensions.archive:
+            source_image = ArchiveHandler(extensions).extract_cover(path)
+            if source_image is None:
+                raise ValueError("归档中没有可读取封面")
+        if source_image is None:
+            reader = QImageReader(str(path))
+            reader.setAutoTransform(True)
+            animated = reader.supportsAnimation() or reader.imageCount() > 1
+            if size is not None and reader.size().isValid():
+                reader.setScaledSize(
+                    reader.size().scaled(size, Qt.AspectRatioMode.KeepAspectRatio)
+                )
+            image = reader.read()
+            if not image.isNull():
+                return (
+                    image,
+                    animated,
+                    "检测到动图；当前仅显示首帧。" if animated else "",
+                )
+            source_image = Image.open(path)
+        with source_image as source:
+            animated = animated or getattr(source, "n_frames", 1) > 1
+            source.seek(0)
+            if size is not None:
+                source.thumbnail((size.width(), size.height()))
+            rgba = source.convert("RGBA")
+            image = QImage(
+                rgba.tobytes(),
+                rgba.width,
+                rgba.height,
+                rgba.width * 4,
+                QImage.Format.Format_RGBA8888,
+            ).copy()
+        return image, animated, "检测到动图；当前仅显示首帧。" if animated else ""
+    except Exception as error:
+        return QImage(), False, f"无法预览此图片：{error}"
 
 
 class _DecodeSignals(QObject):
@@ -34,46 +93,7 @@ class _DecodeTask(QRunnable):
         self.signals = _DecodeSignals()
 
     def run(self) -> None:
-        image = QImage()
-        animated = False
-        errors: list[str] = []
-        reader = QImageReader(str(self.path))
-        reader.setAutoTransform(True)
-        try:
-            animated = reader.supportsAnimation() or reader.imageCount() > 1
-            image = reader.read()
-            if image.isNull():
-                errors.append(reader.errorString())
-        except Exception as exc:  # 图像插件异常时仍尝试 Pillow
-            errors.append(str(exc))
-
-        if image.isNull():
-            try:
-                from PIL import Image
-
-                with Image.open(self.path) as source:
-                    animated = animated or getattr(source, "n_frames", 1) > 1
-                    source.seek(0)
-                    rgba = source.convert("RGBA")
-                    raw = rgba.tobytes()
-                    image = QImage(
-                        raw,
-                        rgba.width,
-                        rgba.height,
-                        rgba.width * 4,
-                        QImage.Format.Format_RGBA8888,
-                    ).copy()
-            except Exception as exc:
-                errors.append(str(exc))
-
-        message = ""
-        if image.isNull():
-            details = next(
-                (error for error in reversed(errors) if error), "未知解码错误"
-            )
-            message = f"无法预览此图片：{details}"
-        elif animated:
-            message = "检测到动图；当前仅显示首帧。"
+        image, animated, message = decode_image(self.path)
         self.signals.completed.emit(
             self.index, self.generation, image, animated, message
         )

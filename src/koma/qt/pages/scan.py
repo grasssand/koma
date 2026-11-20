@@ -11,7 +11,7 @@ from koma.core.operation_models import CleanOptions
 from koma.core.operations import OperationService
 from koma.core.task import OperationResult, ReviewDecision, ReviewRequest
 from koma.qt.forms import OptionsForm
-from koma.qt.widgets import PathInput
+from koma.qt.widgets import PathInput, open_path
 
 
 class ScanPage(QWidget):
@@ -42,9 +42,13 @@ class ScanPage(QWidget):
             )
         )
         layout.addWidget(self.options)
+        self.open_library = QPushButton("打开自定义广告图库")
+        self.open_library.clicked.connect(self._open_library)
+        layout.addWidget(self.open_library)
         layout.addWidget(QLabel("清理归档输出文件夹"))
         self.output = PathInput()
         layout.addWidget(self.output)
+        self.input.changed.connect(self._suggest_output)
         self.start = QPushButton("分析并预览候选")
         self.start.clicked.connect(self.run)
         layout.addWidget(self.start)
@@ -54,6 +58,23 @@ class ScanPage(QWidget):
         layout.addStretch()
         tasks.finished.connect(self._finished)
         tasks.event.connect(self._event)
+
+    def _suggest_output(self, value):
+        if value and not self.output.text():
+            source = Path(value).absolute()
+            self.output.setText(str(source.parent / f"{source.name}_output"))
+
+    def _open_library(self):
+        value = self.options.controls["custom_ad_dir"].text()
+        try:
+            if not value.strip():
+                raise ValueError("请先填写自定义广告图库路径")
+            path = Path(value).expanduser().absolute()
+            path.mkdir(parents=True, exist_ok=True)
+            if not open_path(path):
+                raise OSError(f"无法打开文件夹: {path}")
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "打开图库失败", str(error))
 
     def run(self):
         try:
@@ -95,8 +116,19 @@ class ScanPage(QWidget):
                 control.checkpoint()
                 return service.apply_clean(plan, decision)
 
-        self.start.setEnabled(False)
-        self.task_id = self.tasks.submit(work)
+        try:
+            self.task_id = self.tasks.submit(work)
+        except RuntimeError as error:
+            QMessageBox.warning(self, "无法提交任务", str(error))
+            return
+        for widget in (
+            self.start,
+            self.input,
+            self.options,
+            self.output,
+            self.open_library,
+        ):
+            widget.setEnabled(False)
         self.status.setText("已排队；可在底部任务区查看进度、审核或安全取消。")
 
     def _event(self, event):
@@ -105,6 +137,13 @@ class ScanPage(QWidget):
 
     def _finished(self, task_id, result):
         if task_id == self.task_id:
-            self.start.setEnabled(True)
+            for widget in (
+                self.start,
+                self.input,
+                self.options,
+                self.output,
+                self.open_library,
+            ):
+                widget.setEnabled(True)
             details = "\n".join(issue.message for issue in result.issues[:10])
             self.status.setText(f"{result.status} · {result.stats}\n{details}")

@@ -24,7 +24,12 @@ from PySide6.QtWidgets import (
 )
 
 from koma.config import ConfigManager, GlobalConfig
+from koma.qt.pages.bind import BindPage
+from koma.qt.pages.convert import ConvertPage
+from koma.qt.pages.dedupe import DedupePage
+from koma.qt.pages.rename import RenamePage
 from koma.qt.pages.scan import ScanPage
+from koma.qt.pages.settings import SettingsPage
 from koma.qt.preview import has_pending_previews
 from koma.qt.review import ReviewDialog
 from koma.qt.tasks import TaskManager
@@ -45,6 +50,7 @@ class MainWindow(QMainWindow):
         self._exit_requested = False
         self._thread_stopped = False
         self.reviews = {}
+        self._candidate_sizes = {}
         self.tasks.shutdown_finished.connect(self._shutdown_finished)
         self.tasks.finished.connect(self._task_finished)
         self.tasks.event.connect(self._event)
@@ -58,8 +64,42 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.scan = ScanPage(config, self.tasks)
         self.add_page("扫描清理", self.scan, QStyle.StandardPixmap.SP_DirOpenIcon)
+        self.rename = RenamePage(config, self.tasks)
+        self.convert = ConvertPage(config, self.tasks)
+        self.dedupe = DedupePage(config, self.tasks)
+        self.bind = BindPage(config, self.tasks)
+        for title, page, icon in (
+            ("重命名", self.rename, QStyle.StandardPixmap.SP_FileDialogDetailedView),
+            ("格式转换", self.convert, QStyle.StandardPixmap.SP_BrowserReload),
+            ("归档查重", self.dedupe, QStyle.StandardPixmap.SP_FileDialogContentsView),
+            ("合集装订", self.bind, QStyle.StandardPixmap.SP_DirIcon),
+        ):
+            self.add_page(title, page, icon)
+        self.settings = SettingsPage(config, self.tasks, manager)
+        settings_index = self.stack.addWidget(self.settings)
         self.navigation.currentRowChanged.connect(self.stack.setCurrentIndex)
-        layout.addWidget(self.navigation)
+        navigation_panel = QWidget()
+        navigation_layout = QVBoxLayout(navigation_panel)
+        navigation_layout.setContentsMargins(0, 0, 0, 0)
+        navigation_layout.setSpacing(8)
+        navigation_layout.addWidget(self.navigation, 1)
+        for title, callback in (
+            ("设置", lambda: self.stack.setCurrentIndex(settings_index)),
+            (
+                "关于",
+                lambda: (
+                    self.stack.setCurrentIndex(settings_index),
+                    self.settings.open_about(),
+                ),
+            ),
+        ):
+            button = QPushButton(title)
+            button.setIcon(
+                self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogInfoView)
+            )
+            button.clicked.connect(callback)
+            navigation_layout.addWidget(button)
+        layout.addWidget(navigation_panel)
         layout.addWidget(self.stack, 1)
         self.setCentralWidget(center)
         self.dock = QDockWidget("日志 / 任务", self)
@@ -99,10 +139,13 @@ class MainWindow(QMainWindow):
         )
 
     def add_page(self, title, page, icon):
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(page)
-        self.stack.addWidget(scroll)
+        if isinstance(page, (RenamePage, ConvertPage)):
+            self.stack.addWidget(page)
+        else:
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(page)
+            self.stack.addWidget(scroll)
         self.navigation.addItem(title)
         self.navigation.item(self.navigation.count() - 1).setIcon(
             self.style().standardIcon(icon)
@@ -130,7 +173,7 @@ class MainWindow(QMainWindow):
     def _show_review(self):
         task_id = self._selected_task()
         dialog = self.reviews.get(task_id)
-        if dialog and self.tasks.records[task_id].state == "waiting_review":
+        if dialog:
             dialog.show()
             dialog.raise_()
             dialog.activateWindow()
@@ -138,13 +181,26 @@ class MainWindow(QMainWindow):
     def _event(self, event):
         self.statusBar().showMessage(event.message)
         if event.kind == "progress":
+            if isinstance(event.payload, dict):
+                if "candidate_sizes" in event.payload:
+                    self._candidate_sizes[event.task_id] = event.payload[
+                        "candidate_sizes"
+                    ]
+                if "removed_ids" in event.payload and event.task_id in self.reviews:
+                    self.reviews[event.task_id].remove_ids(event.payload["removed_ids"])
             if event.total:
                 self.progress.setRange(0, event.total)
                 self.progress.setValue(event.current)
             else:
                 self.progress.setRange(0, 0)
         elif event.kind == "review":
-            dialog = ReviewDialog(self.tasks, event.task_id, event.payload, self)
+            dialog = ReviewDialog(
+                self.tasks,
+                event.task_id,
+                event.payload,
+                self,
+                sizes=self._candidate_sizes.get(event.task_id),
+            )
             self.reviews[event.task_id] = dialog
             self.dock.show()
             dialog.show()
@@ -155,11 +211,16 @@ class MainWindow(QMainWindow):
                 logger.error("%s: %s", issue.path or "任务", issue.message)
 
     def _task_finished(self, task_id, result):
-        dialog = self.reviews.pop(task_id, None)
+        dialog = self.reviews.get(task_id)
         if dialog:
-            dialog._answered = True
-            dialog.close()
-            dialog.deleteLater()
+            if result.issues and result.status != "cancelled":
+                dialog.show_result(result)
+            else:
+                self.reviews.pop(task_id, None)
+                dialog._answered = True
+                dialog.close()
+                dialog.deleteLater()
+        self._candidate_sizes.pop(task_id, None)
         if self._exit_requested and not self.tasks.has_pending_tasks():
             QTimer.singleShot(0, self.close)
 

@@ -8,8 +8,11 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFormLayout,
+    QGroupBox,
+    QLabel,
     QLineEdit,
     QTextEdit,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -72,6 +75,24 @@ class OptionsForm(QWidget):
         self.controls = {}
         layout = QFormLayout(self)
         layout.setSpacing(8)
+        advanced_group = None
+        advanced_form = None
+        if isinstance(options, ConvertOptions):
+            advanced_group = QGroupBox("高级 FFmpeg 参数（自行负责）")
+            advanced_group.setCheckable(True)
+            advanced_body = QWidget()
+            advanced_form = QFormLayout(advanced_body)
+            advanced_form.addRow(
+                QLabel(
+                    "仅设置自定义扩展名时使用这些编码参数；请自行确认参数与输出格式安全。"
+                )
+            )
+            advanced_layout = QVBoxLayout(advanced_group)
+            advanced_layout.addWidget(advanced_body)
+            advanced_group.toggled.connect(advanced_body.setVisible)
+            expanded = bool(options.custom_params or options.custom_ext)
+            advanced_group.setChecked(expanded)
+            advanced_body.setVisible(expanded)
         for item in fields(options):
             value = getattr(options, item.name)
             if type(value) is bool:
@@ -96,10 +117,18 @@ class OptionsForm(QWidget):
                 widget = QLineEdit(str(value))
                 widget.textChanged.connect(self.changed)
             self.controls[item.name] = widget
-            layout.addRow(LABELS.get(item.name, item.name), widget)
+            target_layout = (
+                advanced_form
+                if advanced_form is not None
+                and item.name in {"custom_params", "custom_ext"}
+                else layout
+            )
+            target_layout.addRow(LABELS.get(item.name, item.name), widget)
         self._defaults = copy.deepcopy(options)
         self._update_dependencies()
         self.changed.connect(self._update_dependencies)
+        if advanced_group is not None:
+            layout.addRow(advanced_group)
 
     def _update_dependencies(self):
         controls = self.controls
@@ -107,12 +136,25 @@ class OptionsForm(QWidget):
         custom = controls.get("enable_custom_ad_scan")
         if ads is not None and custom is not None:
             custom.setEnabled(ads.isChecked())
+            if not ads.isChecked():
+                custom.setChecked(False)
         if "custom_ad_dir" in controls:
             controls["custom_ad_dir"].setEnabled(
                 custom.isChecked() and (ads is None or ads.isChecked())
             )
         if "quality" in controls:
             controls["quality"].setEnabled(not controls["lossless"].isChecked())
+        archive = controls.get("enable_archive_scan")
+        if archive is not None and "pack_format" in controls:
+            controls["pack_format"].setEnabled(
+                archive.isChecked()
+                and ("repack" not in controls or controls["repack"].isChecked())
+            )
+        if archive is not None and "repack" in controls:
+            controls["repack"].setEnabled(archive.isChecked())
+
+    def set_field_visible(self, name: str, visible: bool) -> None:
+        self.layout().setRowVisible(self.controls[name], visible)
 
     def value(self, *, validate: bool = True):
         values = {}

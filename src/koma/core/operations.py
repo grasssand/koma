@@ -165,7 +165,14 @@ class OperationService:
             workspace,
             copy.deepcopy(options),
             archive_output,
-            tuple(candidates),
+            tuple(
+                natsorted(
+                    candidates,
+                    key=lambda candidate: (
+                        str(candidate.source_path) + (candidate.member_path or "")
+                    ),
+                )
+            ),
             tuple(archive_plans),
         )
 
@@ -228,7 +235,17 @@ class OperationService:
                     delete_owned_path(candidate.path, owned_root)
                 else:
                     send2trash(str(candidate.path))
-                removed += 1
+                if not archive:
+                    removed += 1
+                    self.emit(
+                        TaskEvent(
+                            self.control.task_id,
+                            self.node_id,
+                            "progress",
+                            "已删除候选",
+                            payload={"removed_ids": (candidate.id,)},
+                        )
+                    )
             except TaskCancelled:
                 raise
             except (OSError, ValueError, RuntimeError) as error:
@@ -255,6 +272,19 @@ class OperationService:
                 )
                 published.append(output)
                 changes.append(PathChange(source, output))
+                completed_ids = tuple(
+                    value for value in archive.candidate_ids if value in selected
+                )
+                removed += len(completed_ids)
+                self.emit(
+                    TaskEvent(
+                        self.control.task_id,
+                        self.node_id,
+                        "progress",
+                        "已发布清理归档",
+                        payload={"removed_ids": completed_ids},
+                    )
+                )
             except TaskCancelled:
                 checkpoint()
                 raise
@@ -435,6 +465,15 @@ class OperationService:
                 else:
                     delete_owned_path(operation.path, owned_root)
                 removed += len(operation.candidate_ids)
+                self.emit(
+                    TaskEvent(
+                        self.control.task_id,
+                        self.node_id,
+                        "progress",
+                        "已删除重复项",
+                        payload={"removed_ids": operation.candidate_ids},
+                    )
+                )
             except TaskCancelled:
                 raise
             except (OSError, ValueError, RuntimeError) as error:
