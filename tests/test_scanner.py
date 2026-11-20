@@ -7,8 +7,10 @@ from zipfile import ZipFile
 import pytest
 from PIL import Image
 
+from koma.core.archive import ArchiveHandler, ExtractResult
 from koma.core.image_processor import ImageInfo
 from koma.core.scanner import Scanner
+from koma.core.task import TaskCancelled, TaskControl
 
 
 @pytest.fixture
@@ -444,7 +446,7 @@ def test_failed_repack_preserves_existing_output(
         staged.write_bytes(b"partial")
         return False
 
-    with patch.object(scanner.archive_handler, "pack", side_effect=fail_pack):
+    with patch.object(ArchiveHandler, "pack", side_effect=fail_pack):
         results = list(
             scanner.run({"enable_archive_scan": True, "archive_out_path": str(output)})
         )
@@ -509,3 +511,120 @@ def test_clean_failure_is_not_reported_as_clean_archive(
         )
     assert sum(res.failed_archives for _, res in results) == 1
     assert not (tmp_path / "out").exists()
+
+
+def test_scanner_cancel_before_start_has_no_side_effects(
+    tmp_path, ext_config, mock_image_processor
+):
+    """已取消任务不进行目录扫描或归档处理。"""
+    (tmp_path / "01.jpg").write_bytes(b"page")
+    scanner = Scanner(tmp_path, ext_config, mock_image_processor)
+    control = TaskControl("scan", lambda event: None)
+    control.cancel()
+    with pytest.raises(TaskCancelled):
+        list(scanner.run(control=control))
+    mock_image_processor.analyze.assert_not_called()
+
+
+def test_scanner_cancelled_archive_does_not_publish(
+    tmp_path, ext_config, mock_image_processor
+):
+    """解压取消不能被吞掉并计入失败后继续下一包。"""
+    archive = tmp_path / "book.zip"
+    archive.write_bytes(b"source")
+    scanner = Scanner(tmp_path, ext_config, mock_image_processor)
+    control = TaskControl("scan", lambda event: None)
+    with (
+        patch.object(scanner.archive_handler, "extract", side_effect=TaskCancelled),
+        patch("koma.core.cleanup.publish_cleaned_archive") as publish,
+        pytest.raises(TaskCancelled),
+    ):
+        list(
+            scanner.run(
+                {
+                    "enable_archive_scan": True,
+                    "archive_out_path": str(tmp_path / "out"),
+                },
+                control=control,
+            )
+        )
+    publish.assert_not_called()
+    assert archive.read_bytes() == b"source"
+    assert not (tmp_path / "out").exists()
+
+
+def test_scanner_publication_uses_shared_helper(
+    tmp_path, ext_config, mock_image_processor
+):
+    """自动清理只委托统一发布函数，并显式传递控制器。"""
+    archive = tmp_path / "book.zip"
+    archive.touch()
+    content = tmp_path / "content"
+    content.mkdir()
+    output = tmp_path / "out"
+    scanner = Scanner(tmp_path, ext_config, mock_image_processor)
+    control = TaskControl("scan", lambda event: None)
+    with (
+        patch.object(
+            scanner.archive_handler, "extract", return_value=ExtractResult(content, {})
+        ) as extract,
+        patch.object(scanner, "_clean_directory_recursive", return_value=1),
+        patch(
+            "koma.core.cleanup.publish_cleaned_archive",
+            return_value=output / "book.cbz",
+        ) as publish,
+    ):
+        assert scanner._process_archive(
+            archive,
+            {
+                "archive_out_path": str(output),
+                "pack_format": "cbz",
+                "repack": True,
+            },
+            control=control,
+        )
+    assert extract.call_args.kwargs["control"] is control
+    publish.assert_called_once_with(
+        content,
+        archive,
+        tmp_path,
+        output,
+        repack=True,
+        pack_format="cbz",
+        control=control,
+    )
+
+
+def test_scanner_ad_analysis_does_not_swallow_cancellation(
+    tmp_path, ext_config, mock_image_processor
+):
+    """图像分析层取消必须传播，不继续扫描或误报完成。"""
+    (tmp_path / "01.jpg").write_bytes(b"page")
+    mock_image_processor.analyze.side_effect = TaskCancelled
+    scanner = Scanner(tmp_path, ext_config, mock_image_processor)
+    with pytest.raises(TaskCancelled):
+        list(scanner.run({"enable_ad_scan": True}))
+
+
+def test_recursive_cleanup_cancel_keeps_remaining_candidates(
+    tmp_path, ext_config, mock_image_processor
+):
+    """临时内容中逐项响应取消，不扩大后续删除范围。"""
+    (tmp_path / "01.url").write_bytes(b"first")
+    (tmp_path / "02.url").write_bytes(b"second")
+    scanner = Scanner(tmp_path, ext_config, mock_image_processor)
+    control = TaskControl("clean", lambda event: None)
+    real_unlink = Path.unlink
+
+    def cancel_after_delete(path, *args, **kwargs):
+        result = real_unlink(path, *args, **kwargs)
+        control.cancel()
+        return result
+
+    with (
+        patch.object(Path, "unlink", cancel_after_delete),
+        pytest.raises(TaskCancelled),
+    ):
+        scanner._clean_directory_recursive(tmp_path, False, False, control=control)
+    assert not (tmp_path / "01.url").exists()
+    assert (tmp_path / "02.url").exists()

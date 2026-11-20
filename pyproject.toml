@@ -8,7 +8,7 @@ authors = [
 ]
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.16"
 keywords = ["comic", "manga", "tool"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -25,6 +25,7 @@ dependencies = [
     "onnxruntime>=1.25.1",
     "opencv-contrib-python-headless>=5.1.0",
     "pillow>=12.1.0",
+    "PySide6-Essentials>=6.12.0,<6.13",
     "send2trash>=2.1.0",
     "tkinterdnd2>=0.4.3",
 ]

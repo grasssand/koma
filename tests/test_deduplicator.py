@@ -3,9 +3,11 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from koma.core.deduplicator import Deduplicator, DuplicateItem
+from koma.core.task import TaskCancelled, TaskControl
 
 
 def test_filename_mode_normalization(tmp_path, ext_config, dedupe_config):
@@ -299,3 +301,115 @@ def test_cover_groups_with_same_display_name_keep_both(
     assert len(results) == 2
     assert len(set(results)) == 2
     assert all(len(items) == 2 for items in results.values())
+
+
+def test_cancelled_before_collection(ext_config, dedupe_config):
+    """预先取消不能启动收集或加载模型。"""
+    control = TaskControl("dedupe", lambda event: None)
+    control.cancel()
+    deduper = Deduplicator(ext_config, dedupe_config)
+    with pytest.raises(TaskCancelled):
+        deduper.run([], mode="cover", control=control)
+    assert deduper.ort_session is None
+
+
+def test_collection_cancellation_stops_before_analysis(
+    tmp_path,
+    ext_config,
+    dedupe_config,
+):
+    """收集中的取消不会继续整批分析。"""
+    (tmp_path / "a.zip").touch()
+    control = TaskControl("dedupe", lambda event: None)
+    deduper = Deduplicator(ext_config, dedupe_config)
+    with (
+        patch.object(deduper, "_run_filename_mode") as analyze,
+        pytest.raises(TaskCancelled),
+    ):
+        deduper.run(
+            [tmp_path],
+            progress_callback=lambda *_: control.cancel(),
+            control=control,
+        )
+    analyze.assert_not_called()
+
+
+def test_filename_analysis_cancellation_stops_batch(
+    tmp_path,
+    ext_config,
+    dedupe_config,
+):
+    """文件名分析取消向外抛出，不作为空的成功结果。"""
+    control = TaskControl("dedupe", lambda event: None)
+    deduper = Deduplicator(ext_config, dedupe_config)
+    items = [DuplicateItem(tmp_path / "a.zip", True)]
+    with pytest.raises(TaskCancelled):
+        deduper._run_filename_mode(
+            items,
+            lambda *_: control.cancel(),
+            control=control,
+        )
+
+
+def test_cover_cancellation_passes_control_and_stops_after_current_work(
+    tmp_path,
+    ext_config,
+    dedupe_config,
+):
+    """当前封面返回后才响应取消，后续项不能启动。"""
+    control = TaskControl("dedupe", lambda event: None)
+    deduper = Deduplicator(ext_config, dedupe_config)
+    items = [DuplicateItem(tmp_path / name, True) for name in ("a.zip", "b.zip")]
+
+    def extract(item, *, control):
+        control.cancel()
+        return np.array([1.0, 0.0])
+
+    with (
+        patch.object(
+            deduper, "_extract_embedding", side_effect=extract
+        ) as extract_mock,
+        pytest.raises(TaskCancelled),
+    ):
+        deduper._run_cover_mode(items, 85, control=control)
+    extract_mock.assert_called_once_with(items[0], control=control)
+
+
+def test_embedding_does_not_swallow_cancellation(
+    tmp_path,
+    ext_config,
+    dedupe_config,
+):
+    """广泛异常处理必须先重抛取消。"""
+    deduper = Deduplicator(ext_config, dedupe_config)
+    control = TaskControl("dedupe", lambda event: None)
+    item = DuplicateItem(tmp_path / "book.zip", True)
+    with (
+        patch.object(
+            deduper.archive_handler,
+            "extract_cover",
+            side_effect=TaskCancelled,
+        ) as extract,
+        pytest.raises(TaskCancelled),
+    ):
+        deduper._extract_embedding(item, control=control)
+    extract.assert_called_once_with(item.path, control=control)
+
+
+def test_embedding_pre_cancel_does_not_open_archive(
+    tmp_path,
+    ext_config,
+    dedupe_config,
+):
+    control = TaskControl("dedupe", lambda event: None)
+    control.cancel()
+    deduper = Deduplicator(ext_config, dedupe_config)
+    with (
+        patch.object(deduper.archive_handler, "extract_cover") as extract,
+        pytest.raises(TaskCancelled),
+    ):
+        deduper._extract_embedding(
+            DuplicateItem(tmp_path / "book.zip", True),
+            control=control,
+        )
+    extract.assert_not_called()

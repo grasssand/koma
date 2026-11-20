@@ -13,6 +13,7 @@ from PIL import Image
 
 from koma.config import DeduplicatorConfig, ExtensionsConfig
 from koma.core.archive import ArchiveHandler
+from koma.core.task import TaskCancelled, TaskControl
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,11 @@ class Deduplicator:
         mode: str = "filename",  # "filename" 或 "cover"
         similarity_threshold: int = 85,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        *,
+        control: TaskControl | None = None,
     ) -> dict[str, list[DuplicateItem]]:
+        if control:
+            control.checkpoint()
         all_items: list[DuplicateItem] = []
         seen_entities: set[tuple] = set()
         archive_exts = self.ext_config.archive | self.ext_config.document
@@ -84,11 +89,15 @@ class Deduplicator:
             all_items.append(item)
 
         for root in input_paths:
+            if control:
+                control.checkpoint()
             root = self._resolved_path(Path(root))
             if not root.exists():
                 continue
 
             for dirpath, dirnames, filenames in root.walk():
+                if control:
+                    control.checkpoint()
                 dirnames[:] = [d for d in dirnames if not d.startswith(".")]
                 current_dir = self._resolved_path(Path(dirpath))
 
@@ -105,6 +114,8 @@ class Deduplicator:
                     add_item(DuplicateItem(current_dir, is_archive=False))
 
                 for filename in filenames:
+                    if control:
+                        control.checkpoint()
                     file_path = self._resolved_path(current_dir / filename)
                     if file_path.suffix.lower() in archive_exts:
                         add_item(DuplicateItem(file_path, is_archive=True))
@@ -113,17 +124,25 @@ class Deduplicator:
             return {}
 
         if mode == "cover":
+            if control:
+                control.checkpoint()
             self._init_onnx()
+            if control:
+                control.checkpoint()
             return self._run_cover_mode(
-                all_items, similarity_threshold, progress_callback
+                all_items, similarity_threshold, progress_callback, control=control
             )
         else:
-            return self._run_filename_mode(all_items, progress_callback)
+            return self._run_filename_mode(
+                all_items, progress_callback, control=control
+            )
 
     def _run_filename_mode(
         self,
         items: list[DuplicateItem],
         progress_callback: Callable[[int, int, str], None] | None = None,
+        *,
+        control: TaskControl | None = None,
     ):
         items_map = defaultdict(list)
 
@@ -156,6 +175,8 @@ class Deduplicator:
 
         total = len(items)
         for i, item in enumerate(items):
+            if control:
+                control.checkpoint()
             if progress_callback:
                 progress_callback(i, total, f"文件名分析: {item.path.name[:25]}...")
             _process_node(item)
@@ -163,23 +184,33 @@ class Deduplicator:
         if progress_callback:
             progress_callback(total, total, "文件名对比分析完成")
 
-        return self._format_results(items_map)
+        return self._format_results(items_map, control=control)
 
     def _run_cover_mode(
         self,
         items: list[DuplicateItem],
         threshold: int,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        *,
+        control: TaskControl | None = None,
     ):
         threshold /= 100.0
         total = len(items)
         clusters = []
 
         for i, item in enumerate(items):
+            if control:
+                control.checkpoint()
             if progress_callback:
                 progress_callback(i, total, f"封面分析: {item.path.name[:25]}...")
 
-            emb = self._extract_embedding(item)
+            emb = (
+                self._extract_embedding(item, control=control)
+                if control is not None
+                else self._extract_embedding(item)
+            )
+            if control:
+                control.checkpoint()
             if emb is None:
                 continue
 
@@ -187,6 +218,8 @@ class Deduplicator:
             best_sim = -1.0
 
             for c_idx, cluster in enumerate(clusters):
+                if control:
+                    control.checkpoint()
                 sim = np.dot(emb, cluster["center_emb"])
                 if sim > best_sim:
                     best_sim = sim
@@ -207,6 +240,8 @@ class Deduplicator:
 
         grouped_clusters: dict[str, list[dict]] = defaultdict(list)
         for cluster in clusters:
+            if control:
+                control.checkpoint()
             if len(cluster["items"]) > 1:
                 rep_name = cluster["items"][0].path.stem
                 grouped_clusters[f"相似组: {rep_name}"].append(cluster)
@@ -214,6 +249,8 @@ class Deduplicator:
         # 同名封面组不能互相覆盖；同一显示名下按首个路径稳定编号。
         items_map = {}
         for base_key in natsorted(grouped_clusters):
+            if control:
+                control.checkpoint()
             same_name = grouped_clusters[base_key]
             if len(same_name) > 1:
                 same_name.sort(
@@ -231,15 +268,21 @@ class Deduplicator:
         if progress_callback:
             progress_callback(total, total, "封面比对分析完成")
 
-        return self._format_results(items_map)
+        return self._format_results(items_map, control=control)
 
-    def _format_results(self, items_map: dict) -> dict[str, list[DuplicateItem]]:
+    def _format_results(
+        self, items_map: dict, *, control: TaskControl | None = None
+    ) -> dict[str, list[DuplicateItem]]:
         final_results = {}
         valid_groups = []
         for key, values in items_map.items():
+            if control:
+                control.checkpoint()
             unique_items = []
             seen_entities: set[tuple] = set()
             for item in values:
+                if control:
+                    control.checkpoint()
                 entity_key = self._entity_key(item.path)
                 if entity_key not in seen_entities:
                     seen_entities.add(entity_key)
@@ -248,6 +291,8 @@ class Deduplicator:
                 valid_groups.append((key, unique_items))
 
         for key in natsorted([pair[0] for pair in valid_groups]):
+            if control:
+                control.checkpoint()
             items = next(items for group_key, items in valid_groups if group_key == key)
             items.sort(
                 key=lambda x: x.path.stat().st_mtime if x.path.exists() else 0,
@@ -293,12 +338,18 @@ class Deduplicator:
             return content.split("(", 1)[0]
         return content
 
-    def _extract_embedding(self, item: DuplicateItem) -> np.ndarray | None:
+    def _extract_embedding(
+        self, item: DuplicateItem, *, control: TaskControl | None = None
+    ) -> np.ndarray | None:
         """从文件提取封面并转化为 1D 特征向量"""
         try:
+            if control:
+                control.checkpoint()
             img = None
             if not item.is_archive:
                 for f in natsorted(item.path.iterdir(), key=lambda x: str(x)):
+                    if control:
+                        control.checkpoint()
                     if (
                         f.is_file()
                         and f.suffix.lower() in self.ext_config.all_supported_img
@@ -306,7 +357,11 @@ class Deduplicator:
                         img = Image.open(f)
                         break
             else:
-                img = self.archive_handler.extract_cover(item.path)
+                img = (
+                    self.archive_handler.extract_cover(item.path, control=control)
+                    if control is not None
+                    else self.archive_handler.extract_cover(item.path)
+                )
 
             if img is None:
                 return None
@@ -333,7 +388,11 @@ class Deduplicator:
             img_data = img_data.astype(np.float32)
 
             ort_inputs = {self.ort_session.get_inputs()[0].name: img_data}
+            if control:
+                control.checkpoint()
             ort_outs = self.ort_session.run(None, ort_inputs)
+            if control:
+                control.checkpoint()
 
             embedding = ort_outs[0].flatten()
             eps = 1e-8
@@ -342,6 +401,8 @@ class Deduplicator:
 
             return embedding / norm if norm > 0 else embedding
 
+        except TaskCancelled:
+            raise
         except Exception as e:
             logger.debug(f"❌ 无法提取特征 {item.path.name}: {e}")
             return None

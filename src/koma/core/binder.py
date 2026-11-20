@@ -3,6 +3,8 @@ import os
 import shutil
 import tempfile
 from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +13,15 @@ from natsort import natsorted
 from koma.config import ExtensionsConfig
 from koma.core.archive import ArchiveHandler
 from koma.core.file_safety import move_no_replace, validate_prefix
+from koma.core.task import PathChange, TaskControl
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class BindResult:
+    path_changes: list[PathChange] = field(default_factory=list)
+    report_paths: list[Path] = field(default_factory=list)
 
 
 class Binder:
@@ -39,10 +48,14 @@ class Binder:
         ordered_paths: list[Path],
         options: dict[str, Any] | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
-    ) -> None:
+        *,
+        control: TaskControl | None = None,
+    ) -> BindResult:
+        if control:
+            control.checkpoint()
         if not ordered_paths:
             logger.warning("合集列表为空")
-            return
+            return BindResult()
 
         options = options or {}
         prefix = options.get("prefix", "")
@@ -58,12 +71,15 @@ class Binder:
         with tempfile.TemporaryDirectory(prefix="koma_binder_") as temp_root_str:
             temp_root = Path(temp_root_str)
             final_sequence: list[Path] = []
+            sources: dict[Path, tuple[Path, str | None]] = {}
             protected_inputs: list[Path] = []
 
             logger.info("📦 开始收集文件序列...")
 
             for original_path in ordered_paths:
-                path = Path(original_path)
+                if control:
+                    control.checkpoint()
+                path = Path(original_path).resolve()
                 if not path.exists():
                     logger.warning(f"跳过不存在的路径: {path}")
                     continue
@@ -73,23 +89,39 @@ class Binder:
                     protected_inputs.append(path)
                     if self._is_image(path):
                         final_sequence.append(path)
+                        sources[path] = (path, None)
                         logger.info(f"添加图片: {path.name}")
                     elif self._is_archive(path):
                         if progress_callback:
                             progress_callback(0, 0, f"正在解压: {path.name}...")
 
-                        extract_dir = self.archive_handler.extract(path, temp_root)
-                        imgs = [
-                            p
-                            for p in extract_dir.rglob("*")
-                            if p.is_file() and self._is_image(p)
-                        ]
+                        extracted = self.archive_handler.extract(
+                            path, temp_root, control=control
+                        )
+                        member_names = {
+                            actual: name for name, actual in extracted.members.items()
+                        }
+                        imgs = []
+                        for candidate in extracted.root.rglob("*"):
+                            if control:
+                                control.checkpoint()
+                            if candidate.is_file() and self._is_image(candidate):
+                                candidate = candidate.resolve()
+                                if candidate not in member_names:
+                                    raise RuntimeError(f"缺少归档成员来源: {candidate}")
+                                imgs.append(candidate)
+                                sources[candidate] = (path, member_names[candidate])
                         final_sequence.extend(natsorted(imgs))
                         logger.info(f"从归档添加 {len(imgs)} 张图片: {path.name}")
                 elif path.is_dir():
                     # 保护所选目录内全部文件，避免输出覆盖尚未读取的素材。
-                    protected_inputs.extend(p for p in path.rglob("*") if p.is_file())
-                    imgs = self._scan_folder_images(path)
+                    for candidate in path.rglob("*"):
+                        if control:
+                            control.checkpoint()
+                        if candidate.is_file():
+                            protected_inputs.append(candidate)
+                    imgs = self._scan_folder_images(path, control=control)
+                    sources.update((image, (image.resolve(), None)) for image in imgs)
                     final_sequence.extend(imgs)
                     logger.info(f"从文件夹添加 {len(imgs)} 张图片: {path.name}")
 
@@ -97,7 +129,7 @@ class Binder:
             if total_count == 0:
                 self.output_dir.mkdir(parents=True, exist_ok=True)
                 logger.warning("⚠️ 未找到任何有效图片，任务终止。")
-                return
+                return BindResult()
 
             logger.info(f"✅ 收集完成，共 {total_count} 张图片")
 
@@ -108,6 +140,8 @@ class Binder:
             target_keys: dict[tuple, Path] = {}
             targets: list[tuple[Path, Path]] = []
             for index, src_path in enumerate(final_sequence, start=start_index):
+                if control:
+                    control.checkpoint()
                 new_stem = f"{prefix}{index:0{num_digits}d}"
                 new_name = f"{new_stem}{src_path.suffix}"
                 validate_prefix(new_name)
@@ -138,6 +172,8 @@ class Binder:
                 target_stats = {}
 
                 for index, (src_path, dest_path) in enumerate(targets, start=1):
+                    if control:
+                        control.checkpoint()
                     if progress_callback:
                         progress_callback(
                             index - 1, total_count, f"暂存: {dest_path.name}"
@@ -168,49 +204,23 @@ class Binder:
                         ):
                             raise RuntimeError(f"输出文件在备份期间被修改: {dest_path}")
                         backups[dest_path] = backup
+                    if control:
+                        control.checkpoint()
 
                 published: list[Path] = []
-                try:
-                    for index, (staged_path, dest_path) in enumerate(
-                        staged_targets, start=1
-                    ):
-                        if dest_path in backups:
-                            current = dest_path.stat()
-                            identity = (
-                                current.st_dev,
-                                current.st_ino,
-                                current.st_size,
-                                current.st_mtime_ns,
-                            )
-                            if target_stats[dest_path] != identity:
-                                raise RuntimeError(
-                                    f"输出文件已被其他程序修改: {dest_path}"
-                                )
-                            os.replace(staged_path, dest_path)
-                        else:
-                            move_no_replace(staged_path, dest_path)
-                        published.append(dest_path)
-                        if progress_callback:
-                            progress_callback(
-                                index, total_count, f"导出: {dest_path.name}"
-                            )
-                except Exception as e:
-                    rollback_errors = []
-                    for dest_path in reversed(published):
-                        try:
-                            if dest_path in backups:
-                                os.replace(backups[dest_path], dest_path)
-                            else:
-                                dest_path.unlink()
-                        except OSError as rollback_error:
-                            rollback_errors.append(f"{dest_path}: {rollback_error}")
-                    if rollback_errors:
-                        keep_stage = True
-                        raise RuntimeError(
-                            f"发布失败且回滚未完成；原始输出备份保留在 {stage_root}: "
-                            + "; ".join(rollback_errors)
-                        ) from e
-                    raise
+                with control.commit_section() if control else nullcontext():
+                    self._publish_staged(
+                        staged_targets,
+                        backups,
+                        target_stats,
+                        published,
+                        total_count,
+                        progress_callback,
+                        stage_root,
+                    )
+            except _RollbackIncompleteError:
+                keep_stage = True
+                raise
             finally:
                 if not keep_stage:
                     try:
@@ -221,6 +231,58 @@ class Binder:
             if progress_callback:
                 progress_callback(total_count, total_count, "装订整理完成")
             logger.info(f"🎉 合集整理完成！输出目录: {self.output_dir}")
+            return BindResult(
+                [
+                    PathChange(sources[src][0], dest.resolve(), sources[src][1])
+                    for src, dest in targets
+                ]
+            )
+
+    def _publish_staged(
+        self,
+        staged_targets: list[tuple[Path, Path]],
+        backups: dict[Path, Path],
+        target_stats: dict,
+        published: list[Path],
+        total_count: int,
+        progress_callback: Callable[[int, int, str], None] | None,
+        stage_root: Path,
+    ) -> None:
+        """发布和回滚期间不响应取消，先保证目标处于完整状态。"""
+        try:
+            for index, (staged_path, dest_path) in enumerate(staged_targets, start=1):
+                if dest_path in backups:
+                    current = dest_path.stat()
+                    identity = (
+                        current.st_dev,
+                        current.st_ino,
+                        current.st_size,
+                        current.st_mtime_ns,
+                    )
+                    if target_stats[dest_path] != identity:
+                        raise RuntimeError(f"输出文件已被其他程序修改: {dest_path}")
+                    os.replace(staged_path, dest_path)
+                else:
+                    move_no_replace(staged_path, dest_path)
+                published.append(dest_path)
+                if progress_callback:
+                    progress_callback(index, total_count, f"导出: {dest_path.name}")
+        except Exception as e:
+            rollback_errors = []
+            for dest_path in reversed(published):
+                try:
+                    if dest_path in backups:
+                        os.replace(backups[dest_path], dest_path)
+                    else:
+                        dest_path.unlink()
+                except OSError as rollback_error:
+                    rollback_errors.append(f"{dest_path}: {rollback_error}")
+            if rollback_errors:
+                raise _RollbackIncompleteError(
+                    f"发布失败且回滚未完成；原始输出备份保留在 {stage_root}: "
+                    + "; ".join(rollback_errors)
+                ) from e
+            raise
 
     @staticmethod
     def _path_key(path: Path) -> tuple:
@@ -243,13 +305,24 @@ class Binder:
     def _is_archive(self, path: Path) -> bool:
         return path.suffix.lower() in self.ext_config.archive
 
-    def _scan_folder_images(self, folder: Path) -> list[Path]:
+    def _scan_folder_images(
+        self, folder: Path, *, control: TaskControl | None = None
+    ) -> list[Path]:
         if not folder.exists():
             return []
 
-        images = [
-            p
-            for p in folder.iterdir()
-            if p.is_file() and not p.name.startswith(".") and self._is_image(p)
-        ]
+        images = []
+        for path in folder.iterdir():
+            if control:
+                control.checkpoint()
+            if (
+                path.is_file()
+                and not path.name.startswith(".")
+                and self._is_image(path)
+            ):
+                images.append(path)
         return natsorted(images)
+
+
+class _RollbackIncompleteError(RuntimeError):
+    """发布回滚未完成，必须保留暂存备份。"""

@@ -1,7 +1,6 @@
 import logging
 import shutil
 import tempfile
-import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,8 +11,8 @@ from PIL import Image
 
 from koma.config import ExtensionsConfig
 from koma.core.archive import ArchiveHandler
-from koma.core.file_safety import move_no_replace
 from koma.core.image_processor import ImageProcessor
+from koma.core.task import TaskCancelled, TaskControl
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +57,12 @@ class Scanner:
         self,
         options: dict[str, Any] | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        *,
+        control: TaskControl | None = None,
     ) -> Generator[tuple[Path, ScanResult], None, None]:
         options = options or {}
+        if control:
+            control.checkpoint()
         enable_ad_scan = options.get("enable_ad_scan", False)
         enable_custom_ad_scan = options.get("enable_custom_ad_scan", False)
         custom_ad_dir = options.get("custom_ad_dir")
@@ -72,12 +75,16 @@ class Scanner:
                 raise ValueError("压缩包输出目录不能是输入目录或其上级目录")
 
         if enable_ad_scan and enable_custom_ad_scan:
-            self.custom_ad_hashes = self._load_custom_ads(custom_ad_dir)
+            self.custom_ad_hashes = self._load_custom_ads(
+                custom_ad_dir, control=control
+            )
         else:
             self.custom_ad_hashes = []
 
         try:
             for root, dirs, files in self.input_dir.walk():
+                if control:
+                    control.checkpoint()
                 root_path = Path(root).resolve()
                 if exclude_path:
                     try:
@@ -95,6 +102,8 @@ class Scanner:
                 # 排除隐藏文件夹
                 keep_dirs = []
                 for d in dirs:
+                    if control:
+                        control.checkpoint()
                     if d.startswith("."):
                         continue
                     if d.lower() in self.ext_config.system_junk:
@@ -110,6 +119,8 @@ class Scanner:
                 image_candidates = []
 
                 for f in files:
+                    if control:
+                        control.checkpoint()
                     f_path = root_path / f
 
                     # 压缩包扫描
@@ -117,7 +128,9 @@ class Scanner:
                         result.archives.append(f_path)
 
                         if enable_archive_scan:
-                            outcome = self._process_archive(f_path, options)
+                            outcome = self._process_archive(
+                                f_path, options, control=control
+                            )
                             if outcome is True:
                                 result.processed_archives += 1
                             elif outcome is None:
@@ -140,12 +153,15 @@ class Scanner:
                 confirmed_ads = set()
                 if image_candidates and enable_ad_scan:
                     confirmed_ads = self._detect_ads_in_folder(
-                        root_path, image_candidates, enable_custom_ad_scan
+                        root_path,
+                        image_candidates,
+                        enable_custom_ad_scan,
+                        control=control,
                     )
 
                 # 结果归类
                 self._categorize_files(
-                    root_path, image_candidates, confirmed_ads, result
+                    root_path, image_candidates, confirmed_ads, result, control=control
                 )
 
                 if (
@@ -162,8 +178,12 @@ class Scanner:
             if progress_callback:
                 progress_callback(1, 1, "扫描分析完成")
 
-    def _process_archive(self, archive_path: Path, options: dict) -> bool | None:
+    def _process_archive(
+        self, archive_path: Path, options: dict, *, control: TaskControl | None = None
+    ) -> bool | None:
         """返回 True（成功）、False（无需清理）或 None（失败）。"""
+        if control:
+            control.checkpoint()
         output_dir = options.get("archive_out_path")
         if not output_dir:
             return None
@@ -179,6 +199,8 @@ class Scanner:
                     f"(需要 {required_space / 1024 / 1024:.1f}MB, 剩余 {free_space / 1024 / 1024:.1f}MB)"
                 )
                 return None
+        except TaskCancelled:
+            raise
         except Exception:
             pass
 
@@ -187,13 +209,16 @@ class Scanner:
                 temp_root = Path(temp_dir)
 
                 # 解压
-                content_root = self.archive_handler.extract(archive_path, temp_root)
+                content_root = self.archive_handler.extract(
+                    archive_path, temp_root, control=control
+                ).root
 
                 # 清理
                 deleted_count = self._clean_directory_recursive(
                     content_root,
                     options.get("enable_ad_scan", False),
                     options.get("enable_custom_ad_scan", False),
+                    control=control,
                 )
                 if deleted_count == 0:
                     logger.info(f"⏩ 跳过干净压缩包: {archive_path.name}")
@@ -201,56 +226,26 @@ class Scanner:
 
                 logger.info(f"🚫 发现杂项或广告: {archive_path.name}")
 
-                # 按输入相对目录输出，同名结果只创建新名字，不合并旧目录。
-                relative_parent = archive_path.parent.resolve().relative_to(
-                    self.input_dir.resolve()
+                # 旧自动模式与审核清理共用安全发布逻辑。
+                from koma.core.cleanup import publish_cleaned_archive
+
+                final_path = publish_cleaned_archive(
+                    content_root,
+                    archive_path,
+                    self.input_dir,
+                    Path(output_dir),
+                    repack=options.get("repack", True),
+                    pack_format=options.get("pack_format", "zip"),
+                    control=control,
                 )
-                dest_parent = Path(output_dir).resolve() / relative_parent
-                dest_parent.mkdir(parents=True, exist_ok=True)
-                if options.get("repack", True):
-                    fmt = options.get("pack_format", "zip")
-                    if fmt not in {"zip", "cbz", "7z", "cb7"}:
-                        raise ValueError("不支持的压缩包输出格式")
-                    name = f"{archive_path.stem}.{fmt}"
-                else:
-                    name = archive_path.stem
-
-                with tempfile.TemporaryDirectory(
-                    prefix=".koma-", dir=dest_parent
-                ) as staging_dir:
-                    staged = Path(staging_dir) / name
-                    if options.get("repack", True):
-                        if not self.archive_handler.pack(
-                            content_root, staged, fmt=fmt, level="normal"
-                        ):
-                            raise RuntimeError("压缩包重打包失败")
-                        if not staged.is_file() or staged.stat().st_size == 0:
-                            raise RuntimeError("压缩包输出为空")
-                    else:
-                        shutil.copytree(content_root, staged)
-
-                    final_path = dest_parent / name
-                    while True:
-                        try:
-                            if options.get("repack", True):
-                                move_no_replace(staged, final_path)
-                            else:
-                                if final_path.exists() or final_path.is_symlink():
-                                    raise FileExistsError(str(final_path))
-                                staged.rename(final_path)
-                            break
-                        except FileExistsError:
-                            suffix = f"_{uuid.uuid4().hex}"
-                            final_path = dest_parent / (
-                                f"{archive_path.stem}{suffix}.{fmt}"
-                                if options.get("repack", True)
-                                else f"{archive_path.stem}{suffix}"
-                            )
                 logger.info(
                     f"✅ 已清理 {deleted_count} 个文件: {archive_path.name} -> {final_path}"
                 )
 
                 return True
+
+        except TaskCancelled:
+            raise
 
         except OSError as e:
             if e.errno == 28:
@@ -264,7 +259,12 @@ class Scanner:
             return None
 
     def _clean_directory_recursive(
-        self, target_dir: Path, enable_ad_scan: bool, enable_custom_ad_scan: bool
+        self,
+        target_dir: Path,
+        enable_ad_scan: bool,
+        enable_custom_ad_scan: bool,
+        *,
+        control: TaskControl | None = None,
     ) -> int:
         """递归清理临时目录中的垃圾和广告"""
         deleted_count = 0
@@ -273,9 +273,13 @@ class Scanner:
             raise error
 
         for root, dirs, files in target_dir.walk(on_error=fail_walk):
+            if control:
+                control.checkpoint()
             root_path = Path(root)
             files = natsorted(files)
             for name in list(dirs):
+                if control:
+                    control.checkpoint()
                 if name.lower() in self.ext_config.system_junk:
                     shutil.rmtree(root_path / name)
                     dirs.remove(name)
@@ -285,6 +289,8 @@ class Scanner:
 
             # 删杂项
             for f in files:
+                if control:
+                    control.checkpoint()
                 f_path = root_path / f
                 if self._is_junk(f_path):
                     f_path.unlink()
@@ -296,9 +302,11 @@ class Scanner:
             # 删广告
             if enable_ad_scan and image_candidates:
                 ads = self._detect_ads_in_folder(
-                    root_path, image_candidates, enable_custom_ad_scan
+                    root_path, image_candidates, enable_custom_ad_scan, control=control
                 )
                 for ad in ads:
+                    if control:
+                        control.checkpoint()
                     (root_path / ad).unlink()
                     deleted_count += 1
                     logger.debug(f"[TempClean] 删除广告: {ad}")
@@ -327,17 +335,26 @@ class Scanner:
         return path.suffix.lower() in self.ext_config.archive
 
     def _detect_ads_in_folder(
-        self, root: Path, images: list[str], enable_custom_ad_scan: bool = False
+        self,
+        root: Path,
+        images: list[str],
+        enable_custom_ad_scan: bool = False,
+        *,
+        control: TaskControl | None = None,
     ) -> set[str]:
         """检测结尾二维码和自定义广告图"""
         confirmed = set()
 
         # 倒序检查最后几张图
         for i in range(len(images) - 1, -1, -1):
+            if control:
+                control.checkpoint()
             img_name = images[i]
             img_path = root / img_name
             try:
                 info = self.image_processor.analyze(img_path)
+            except TaskCancelled:
+                raise
             except Exception:
                 continue
 
@@ -361,6 +378,8 @@ class Scanner:
             candidates_to_check = list(dict.fromkeys(first_2 + last_3))
 
             for img_name in candidates_to_check:
+                if control:
+                    control.checkpoint()
                 img_path = root / img_name
                 img_data = self._calc_dhash(img_path)
 
@@ -377,9 +396,17 @@ class Scanner:
         return confirmed
 
     def _categorize_files(
-        self, root: Path, images: list[str], ads: set[str], result: ScanResult
+        self,
+        root: Path,
+        images: list[str],
+        ads: set[str],
+        result: ScanResult,
+        *,
+        control: TaskControl | None = None,
     ):
         for f_name in images:
+            if control:
+                control.checkpoint()
             file_path = root / f_name
             suffix = file_path.suffix.lower()
 
@@ -407,11 +434,15 @@ class Scanner:
                 hash_val = sum(v << i for i, v in enumerate(diff))
 
                 return hash_val, mean_brightness
+        except TaskCancelled:
+            raise
         except Exception as e:
             logger.debug(f"哈希计算失败 {img_path.name}: {e}")
             return None
 
-    def _load_custom_ads(self, custom_ad_dir: str | None) -> list[tuple[int, float]]:
+    def _load_custom_ads(
+        self, custom_ad_dir: str | None, *, control: TaskControl | None = None
+    ) -> list[tuple[int, float]]:
         """计算自定义广告的特征库"""
         ad_hashes = []
         if not custom_ad_dir:
@@ -423,6 +454,8 @@ class Scanner:
             return ad_hashes
 
         for f in path.iterdir():
+            if control:
+                control.checkpoint()
             if f.is_file() and f.suffix.lower() in self.supported_img:
                 h = self._calc_dhash(f)
                 if h is not None:

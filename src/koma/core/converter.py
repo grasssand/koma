@@ -16,6 +16,13 @@ from koma.core.command_generator import CommandGenerator
 from koma.core.file_safety import atomic_output, validate_prefix
 from koma.core.image_processor import ImageProcessor
 from koma.core.scanner import ScanResult
+from koma.core.task import (
+    Issue,
+    OperationResult,
+    PathChange,
+    TaskCancelled,
+    TaskControl,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +56,7 @@ class ConversionResult:
     out_size: int = 0
     status: Status = Status.PENDING
     error: str = ""
+    output_path: Path | None = None
 
     @property
     def ratio(self) -> float:
@@ -89,6 +97,17 @@ class ConversionResult:
         return f"{col_file} | {col_in} | {col_out} | {col_ratio} | {col_status}"
 
 
+class ConversionReportError(RuntimeError):
+    """转换结果已经产生，但报告未能完成。"""
+
+    def __init__(
+        self, message: str, results: list[ConversionResult], report_path: Path
+    ):
+        self.results = results
+        self.report_path = report_path
+        super().__init__(message)
+
+
 class Converter:
     def __init__(
         self,
@@ -110,6 +129,7 @@ class Converter:
         self.output_dir = Path(output_dir)
         self.config = config
         self.image_processor = image_processor
+        self.report_paths: list[Path] = []
 
         self.cmd_gen = CommandGenerator(
             self.config.format,
@@ -170,9 +190,13 @@ class Converter:
         self,
         scanner_generator: Generator[tuple[Path, ScanResult], None, None],
         progress_callback: Callable[[int, int, str], None] | None = None,
+        *,
+        control: TaskControl | None = None,
     ) -> list[tuple[Callable[[Path], ConversionResult], Path]]:
         plan: list[tuple[Callable[[Path], ConversionResult], Path]] = []
         for root, result in scanner_generator:
+            if control:
+                control.checkpoint()
             if progress_callback:
                 progress_callback(0, 0, f"正在分析目录: {root.name}")
             plan.extend((self._copy_worker, p) for p in result.to_copy)
@@ -181,6 +205,8 @@ class Converter:
         source_keys = {self._path_key(path) for _, path in plan}
         target_keys: dict[str, Path] = {}
         for worker, path in plan:
+            if control:
+                control.checkpoint()
             target = self._target_path(path, convert=worker == self._convert_worker)
             key = self._path_key(target)
             if key in source_keys:
@@ -196,39 +222,44 @@ class Converter:
         self,
         scanner_generator: Generator[tuple[Path, ScanResult], None, None],
         progress_callback: Callable[[int, int, str], None] | None = None,
+        *,
+        control: TaskControl | None = None,
+        report_dir: Path | None = None,
     ) -> list[ConversionResult]:
         workers = self.config.actual_workers
         logger.info(f"🚀 转换器启动 (并发: {workers})")
-
+        self.report_paths = []
         all_results: list[ConversionResult] = []
         global_start = time.monotonic()
-
-        # 在途任务上限：否则几万张图会同时产生同样数量的 Future 与排队任务
         window = max(workers * 4, 16)
+        cancelled: TaskCancelled | None = None
 
         try:
+            if control:
+                control.checkpoint()
             self._validate_output_root()
             # 完整扫描并预检所有输出，发现别名/碰撞时不启动任何写任务。
-            plan = self._plan_tasks(scanner_generator, progress_callback)
+            plan = self._plan_tasks(
+                scanner_generator, progress_callback, control=control
+            )
             total_tasks = len(plan)
 
-            # 阶段 2：有界提交，边跑边回收
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
                 pending: set[concurrent.futures.Future] = set()
 
                 def drain_one() -> None:
-                    """阻塞到至少有一个任务完成，并回收其结果"""
-                    if not pending:
-                        return
-
+                    """定期仲裁取消；运行中的外部命令由退出线程池时安全等待。"""
+                    if control:
+                        control.checkpoint()
                     done, _ = concurrent.futures.wait(
-                        pending, return_when=concurrent.futures.FIRST_COMPLETED
+                        pending,
+                        timeout=0.1,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
                     )
                     for future in done:
                         pending.discard(future)
                         res = future.result()
                         all_results.append(res)
-
                         if progress_callback:
                             progress_callback(
                                 len(all_results),
@@ -236,18 +267,90 @@ class Converter:
                                 f"处理中 ({len(all_results)}/{total_tasks}): {res.file}",
                             )
 
-                for worker, path in plan:
-                    pending.add(executor.submit(worker, path))
-                    while len(pending) >= window:
+                try:
+                    for worker, path in plan:
+                        if control:
+                            control.checkpoint()
+                            future = executor.submit(worker, path, control=control)
+                        else:
+                            future = executor.submit(worker, path)
+                        pending.add(future)
+                        while len(pending) >= window:
+                            drain_one()
+                    while pending:
                         drain_one()
+                    if control:
+                        control.checkpoint()
+                except TaskCancelled:
+                    for future in pending:
+                        future.cancel()
+                    # 不强杀 FFmpeg，也不在其退出前释放暂存产物。
+                    concurrent.futures.wait(pending)
+                    for future in pending:
+                        if future.cancelled():
+                            continue
+                        try:
+                            all_results.append(future.result())
+                        except TaskCancelled:
+                            pass
+                    raise
+        except TaskCancelled as e:
+            cancelled = e
 
-                while pending:
-                    drain_one()
-        finally:
-            if progress_callback:
-                progress_callback(1, 1, "任务全部完成")
+        report_issue: Issue | None = None
+        if all_results:
+            directory = self.output_dir if report_dir is None else Path(report_dir)
+            report_path = directory.absolute() / (
+                f"convert_report_{int(time.time())}_{uuid.uuid4().hex[:8]}.csv"
+            )
+            try:
+                self._generate_report(
+                    all_results, global_start, report_path=report_path
+                )
+            except TaskCancelled:
+                raise
+            except Exception as e:
+                if cancelled is None:
+                    raise ConversionReportError(
+                        f"无法生成报告 {report_path}: {e}", all_results, report_path
+                    ) from e
+                report_issue = Issue(str(report_path), str(e))
 
-        self._generate_report(all_results, global_start)
+        if cancelled is not None:
+            if control:
+                issues = [
+                    Issue(str(result.file), result.error)
+                    for result in all_results
+                    if result.status == Status.ERROR
+                ]
+                if report_issue is not None:
+                    issues.append(report_issue)
+                control.results.append(
+                    OperationResult(
+                        status="cancelled",
+                        issues=tuple(issues),
+                        path_changes=tuple(
+                            PathChange(result.file.absolute(), result.output_path)
+                            for result in all_results
+                            if result.output_path is not None
+                        ),
+                        report_paths=tuple(self.report_paths),
+                        published_paths=tuple(
+                            result.output_path
+                            for result in all_results
+                            if result.output_path is not None
+                        ),
+                        stats={
+                            "completed": len(all_results),
+                            "failed": sum(
+                                result.status == Status.ERROR for result in all_results
+                            ),
+                        },
+                    )
+                )
+            raise cancelled
+        if progress_callback:
+            progress_callback(1, 1, "任务全部完成")
         return all_results
 
     def _log_result(self, res: ConversionResult):
@@ -259,11 +362,15 @@ class Converter:
         else:
             logger.info(res)
 
-    def _convert_worker(self, file_path: Path) -> ConversionResult:
+    def _convert_worker(
+        self, file_path: Path, *, control: TaskControl | None = None
+    ) -> ConversionResult:
         res = ConversionResult(file=file_path)
 
         for attempt in range(MAX_RETRIES):
             try:
+                if control:
+                    control.checkpoint()
                 if not file_path.exists():
                     raise FileNotFoundError("源文件缺失")
 
@@ -297,32 +404,44 @@ class Converter:
                     if out_size == 0:
                         raise ValueError("转换输出为空")
                     res.out_size = out_size
+                    if control:
+                        control.checkpoint()
 
                 # 如果转换后体积反而变大，标记为 BIGGER
                 res.status = (
                     Status.BIGGER if res.out_size > res.in_size else Status.SUCCESS
                 )
+                res.output_path = target_file.absolute()
                 self._log_result(res)
                 return res
 
+            except TaskCancelled:
+                raise
             except Exception as e:
                 res.error = str(e)
                 if attempt < MAX_RETRIES - 1:
                     logger.warning(
                         f"⚠️ 转换失败，正在重试 ({attempt + 1}/{MAX_RETRIES}): {file_path}"
                     )
-                    time.sleep(1)
+                    if control:
+                        control.wait_retry(1)
+                    else:
+                        time.sleep(1)
                 else:
                     res.status = Status.ERROR
                     self._log_result(res)
 
         return res
 
-    def _copy_worker(self, file_path: Path) -> ConversionResult:
+    def _copy_worker(
+        self, file_path: Path, *, control: TaskControl | None = None
+    ) -> ConversionResult:
         res = ConversionResult(file=file_path)
 
         for attempt in range(MAX_RETRIES):
             try:
+                if control:
+                    control.checkpoint()
                 res.error = ""
 
                 if not file_path.exists():
@@ -335,26 +454,40 @@ class Converter:
                     if not staged_path.is_file():
                         raise FileNotFoundError("复制后文件未生成")
                     res.out_size = staged_path.stat().st_size
+                    if control:
+                        control.checkpoint()
 
                 res.status = Status.COPY
+                res.output_path = target_path.absolute()
                 self._log_result(res)
 
                 return res
 
+            except TaskCancelled:
+                raise
             except Exception as e:
                 res.error = str(e)
                 if attempt < MAX_RETRIES - 1:
                     logger.warning(
                         f"⚠️ 复制失败，正在重试 ({attempt + 1}/{MAX_RETRIES}): {file_path}"
                     )
-                    time.sleep(1)
+                    if control:
+                        control.wait_retry(1)
+                    else:
+                        time.sleep(1)
                 else:
                     res.status = Status.ERROR
                     self._log_result(res)
 
         return res
 
-    def _generate_report(self, results: list[ConversionResult], start_time: float):
+    def _generate_report(
+        self,
+        results: list[ConversionResult],
+        start_time: float,
+        *,
+        report_path: Path | None = None,
+    ) -> Path | None:
         if not results:
             return
 
@@ -414,19 +547,21 @@ class Converter:
                     break
                 logger.warning(f"❌ [{i}] {f.file}: {f.error}")
 
-        csv_path = self.output_dir / (
-            f"convert_report_{int(time.time())}_{uuid.uuid4().hex[:8]}.csv"
-        )
-        try:
-            with (
-                atomic_output(csv_path) as staged_report,
-                open(staged_report, mode="w", encoding="utf-8-sig", newline="") as f,
-            ):
-                writer = csv.writer(f)
-                writer.writerow(["文件名", "原大小", "新大小", "比例%", "状态", "错误"])
-                writer.writerows(csv_rows)
+        csv_path = (
+            report_path
+            if report_path is not None
+            else self.output_dir
+            / (f"convert_report_{int(time.time())}_{uuid.uuid4().hex[:8]}.csv")
+        ).absolute()
+        with (
+            atomic_output(csv_path) as staged_report,
+            open(staged_report, mode="w", encoding="utf-8-sig", newline="") as f,
+        ):
+            writer = csv.writer(f)
+            writer.writerow(["文件名", "原大小", "新大小", "比例%", "状态", "错误"])
+            writer.writerows(csv_rows)
 
-            logger.info("-" * 100)
-            logger.info(f"📊 详细 CSV 报告已生成: {csv_path}")
-        except Exception as e:
-            logger.error(f"无法生成报告: {e}")
+        self.report_paths.append(csv_path)
+        logger.info("-" * 100)
+        logger.info(f"📊 详细 CSV 报告已生成: {csv_path}")
+        return csv_path

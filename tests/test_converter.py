@@ -1,14 +1,21 @@
 import concurrent.futures
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from koma.core.converter import ConversionResult, Converter, Status
+from koma.core.converter import (
+    ConversionReportError,
+    ConversionResult,
+    Converter,
+    Status,
+)
 from koma.core.scanner import ScanResult
+from koma.core.task import PathChange, TaskCancelled, TaskControl
 
 
 @pytest.fixture
@@ -467,3 +474,188 @@ def test_generate_report_preserves_previous_timestamp_report(
     assert len(reports) == 1
     assert previous.read_bytes() == b"keep previous report"
     assert "page.jpg" in reports[0].read_text(encoding="utf-8-sig")
+
+
+def test_output_path_only_for_published_results(converter_setup, mock_deps):
+    """只有实际发布成功的结果才暴露输出路径。"""
+    converter, in_dir, out_dir = converter_setup
+    source = in_dir / "page.jpg"
+    source.write_bytes(b"source")
+    _, command = mock_deps
+
+    def encode(*args, **kwargs):
+        Path(command.call_args.args[0][-1]).write_bytes(b"encoded")
+
+    command.side_effect = encode
+    success = converter._convert_worker(source)
+    assert success.output_path == out_dir / "page.avif"
+
+    command.side_effect = OSError("编码失败")
+    with patch("koma.core.converter.time.sleep"):
+        failed = converter._convert_worker(source)
+    assert failed.status == Status.ERROR
+    assert failed.output_path is None
+    assert (out_dir / "page.avif").read_bytes() == b"encoded"
+
+
+def test_run_writes_reports_outside_dataset(converter_setup, tmp_path):
+    """报告目录可与实际转换数据集分离。"""
+    converter, in_dir, out_dir = converter_setup
+    source = in_dir / "page.png"
+    source.write_bytes(b"page")
+    scan = ScanResult(to_copy=[source])
+    reports = tmp_path / "reports" / "convert"
+    results = converter.run(iter([(in_dir, scan)]), report_dir=reports)
+
+    assert results[0].output_path == out_dir / source.name
+    assert len(converter.report_paths) == 1
+    assert converter.report_paths[0].parent == reports
+    assert converter.report_paths[0].is_file()
+    assert not list(out_dir.glob("*.csv"))
+
+
+def test_report_failure_carries_completed_results(converter_setup, tmp_path):
+    """报告失败向服务暴露真实成功结果和准确报告路径。"""
+    converter, in_dir, out_dir = converter_setup
+    source = in_dir / "page.png"
+    source.write_bytes(b"page")
+    scan = ScanResult(to_copy=[source])
+    blocked = tmp_path / "blocked"
+    blocked.write_bytes(b"file")
+    with pytest.raises(ConversionReportError) as error:
+        converter.run(iter([(in_dir, scan)]), report_dir=blocked)
+
+    assert error.value.report_path.parent == blocked
+    assert error.value.results[0].status == Status.COPY
+    assert error.value.results[0].output_path == out_dir / source.name
+    assert (out_dir / source.name).read_bytes() == b"page"
+    assert converter.report_paths == []
+
+
+def test_generate_report_does_not_swallow_write_error(converter_setup, tmp_path):
+    """底层报告写入错误不能被当作成功。"""
+    converter, in_dir, _ = converter_setup
+    blocked = tmp_path / "file"
+    blocked.write_bytes(b"file")
+    result = ConversionResult(file=in_dir / "page.jpg", status=Status.SUCCESS)
+    with pytest.raises(OSError):
+        converter._generate_report(
+            [result], time.monotonic(), report_path=blocked / "report.csv"
+        )
+
+
+def test_cancel_before_run_does_not_consume_scan(converter_setup):
+    """排队取消不扫描、不提交文件任务。"""
+    converter, _, out_dir = converter_setup
+    control = TaskControl("convert", lambda event: None)
+    control.cancel()
+
+    def scan():
+        pytest.fail("取消后不得读取扫描器")
+        yield
+
+    with pytest.raises(TaskCancelled):
+        converter.run(scan(), control=control)
+    assert not list(out_dir.iterdir())
+
+
+def test_copy_cancel_before_commit_preserves_previous_target(converter_setup):
+    """复制结束但提交前取消时删除暂存，不覆盖旧结果。"""
+    converter, in_dir, out_dir = converter_setup
+    source = in_dir / "page.png"
+    source.write_bytes(b"new")
+    target = out_dir / source.name
+    target.write_bytes(b"old")
+    control = TaskControl("convert", lambda event: None)
+
+    def copy_and_cancel(source, staged):
+        Path(staged).write_bytes(b"new")
+        control.cancel()
+
+    with (
+        patch("koma.core.converter.shutil.copy2", side_effect=copy_and_cancel),
+        pytest.raises(TaskCancelled),
+    ):
+        converter._copy_worker(source, control=control)
+    assert target.read_bytes() == b"old"
+    assert list(out_dir.iterdir()) == [target]
+
+
+def test_retry_uses_interruptible_control_wait(converter_setup, mock_deps):
+    """重试等待交给任务控制器，取消不会再启动下一次编码。"""
+    converter, in_dir, _ = converter_setup
+    source = in_dir / "page.jpg"
+    source.write_bytes(b"page")
+    _, command = mock_deps
+    command.side_effect = OSError("临时错误")
+    control = TaskControl("convert", lambda event: None)
+
+    def cancel_retry(seconds):
+        control.cancel()
+        control.checkpoint()
+
+    with (
+        patch.object(control, "wait_retry", side_effect=cancel_retry) as retry,
+        patch("koma.core.converter.time.sleep") as sleep,
+        pytest.raises(TaskCancelled),
+    ):
+        converter._convert_worker(source, control=control)
+    retry.assert_called_once_with(1)
+    sleep.assert_not_called()
+    assert command.call_count == 1
+
+
+def test_run_cancellation_waits_for_live_command_and_retains_success(
+    converter_setup, mock_deps
+):
+    """取消必须等当前 FFmpeg 返回，取消排队项并保留已提交复制。"""
+    converter, in_dir, out_dir = converter_setup
+    converter.config.max_workers = 1
+    copied = in_dir / "copied.png"
+    copied.write_bytes(b"copied")
+    images = [in_dir / f"{index}.jpg" for index in range(30)]
+    for image in images:
+        image.write_bytes(b"image")
+    scan = ScanResult(to_copy=[copied], to_convert=images)
+    control = TaskControl("convert", lambda event: None)
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    errors = []
+    _, command = mock_deps
+
+    def encode(*args, **kwargs):
+        started.set()
+        if not release.wait(5):
+            raise RuntimeError("测试未释放编码器")
+        Path(command.call_args.args[0][-1]).write_bytes(b"encoded")
+
+    def run():
+        try:
+            converter.run(iter([(in_dir, scan)]), control=control)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            finished.set()
+
+    command.side_effect = encode
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert started.wait(5)
+        control.cancel()
+        assert not finished.wait(0.1)
+    finally:
+        release.set()
+        worker.join(5)
+
+    assert finished.is_set()
+    assert len(errors) == 1
+    assert isinstance(errors[0], TaskCancelled)
+    assert command.call_count == 1
+    assert not list(out_dir.glob("*.avif"))
+    assert not list(out_dir.glob(".koma-*"))
+    result = control.results[-1]
+    assert result.path_changes == (PathChange(copied, out_dir / copied.name),)
+    assert result.stats == {"completed": 1, "failed": 0}
+    assert len(result.report_paths) == 1

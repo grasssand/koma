@@ -8,6 +8,7 @@ import sys
 import tempfile
 import zipfile
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -15,10 +16,17 @@ from natsort import natsorted
 from PIL import Image
 
 from koma.config import ExtensionsConfig
+from koma.core.task import TaskCancelled, TaskControl
 
 logger = logging.getLogger(__name__)
 
 type CompressionLevel = Literal["normal", "store"]
+
+
+@dataclass(frozen=True)
+class ExtractResult:
+    root: Path
+    members: dict[str, Path]
 
 
 class ArchiveHandler:
@@ -62,8 +70,19 @@ class ArchiveHandler:
         # 如果使用 Python zipfile
         return zipfile.ZIP_STORED if is_store else zipfile.ZIP_DEFLATED
 
-    def extract(self, archive_path: Path, output_root: Path) -> Path:
+    def extract(
+        self,
+        archive_path: Path,
+        output_root: Path,
+        *,
+        unwrap_single_directory: bool = True,
+        control: TaskControl | None = None,
+    ) -> ExtractResult:
         """每次在独占工作区解压，保留归档和内层目录的逻辑名称。"""
+        if control:
+            control.checkpoint()
+        archive_path = Path(archive_path).resolve()
+        output_root = Path(output_root).absolute()
         if any(self._is_link(p) for p in (output_root, *output_root.parents)):
             raise RuntimeError("解压工作区不能是链接目录")
         output_root.mkdir(parents=True, exist_ok=True)
@@ -73,25 +92,41 @@ class ArchiveHandler:
             if archive_path.stem in {"", ".", ".."}:
                 raise ValueError("无效的归档名称")
             container_dir.mkdir()
+            members: dict[str, Path] = {}
             if archive_path.suffix.lower() in {".zip", ".cbz"}:
-                success = self._extract_zipfile(archive_path, container_dir)
+                success = self._extract_zipfile(
+                    archive_path, container_dir, members=members, control=control
+                )
             elif self.seven_zip:
-                success = self._extract_7z(archive_path, container_dir)
+                success = self._extract_7z(
+                    archive_path, container_dir, members=members, control=control
+                )
             else:
                 success = False
             if not success:
                 raise RuntimeError(f"解压失败: {archive_path.name}")
             # 不跟随链接，也不允许提取结果逃离独占工作区。
-            for _ in self._iter_files(container_dir):
+            for _ in self._iter_files(container_dir, control=control):
                 pass
             items = [
                 x
                 for x in container_dir.iterdir()
                 if x.name.lower() not in self.config.system_junk
             ]
-            if len(items) == 1 and not self._is_link(items[0]) and items[0].is_dir():
-                return items[0]
-            return container_dir
+            root = container_dir
+            if (
+                unwrap_single_directory
+                and len(items) == 1
+                and not self._is_link(items[0])
+                and items[0].is_dir()
+            ):
+                root = items[0]
+            if control:
+                control.checkpoint()
+            return ExtractResult(root.resolve(), members)
+        except TaskCancelled:
+            shutil.rmtree(workspace)
+            raise
         except Exception as e:
             shutil.rmtree(workspace)
             raise RuntimeError(f"解压失败: {archive_path.name}: {e}") from e
@@ -102,6 +137,9 @@ class ArchiveHandler:
         output_path: Path,
         fmt: str = "zip",
         level: CompressionLevel = "normal",
+        *,
+        include_system_junk: bool = False,
+        control: TaskControl | None = None,
     ) -> bool:
         """
         打包目录
@@ -109,6 +147,8 @@ class ArchiveHandler:
             fmt: zip, cbz, 7z, cb7
             level: "store" (仅存储) 或 "normal" (标准压缩)
         """
+        if control:
+            control.checkpoint()
         # 格式映射
         if fmt == "cbz":
             real_fmt = "zip"
@@ -122,32 +162,56 @@ class ArchiveHandler:
 
         # 执行打包
         if self.seven_zip:
-            return self._pack_7z(source_dir, output_path, real_fmt, compression_arg)
+            return self._pack_7z(
+                source_dir,
+                output_path,
+                real_fmt,
+                compression_arg,
+                include_system_junk=include_system_junk,
+                control=control,
+            )
 
         if real_fmt == "7z":
             logger.error("未找到 7-Zip，无法创建 .7z/.cb7 格式归档")
             return False
 
         logger.info(f"使用 Python 原生打包: {output_path.name} (Level: {level})")
-        return self._pack_zipfile(source_dir, output_path, compression_arg)
+        return self._pack_zipfile(
+            source_dir,
+            output_path,
+            compression_arg,
+            include_system_junk=include_system_junk,
+            control=control,
+        )
 
-    def extract_cover(self, archive_path: Path) -> Image.Image | None:
+    def extract_cover(
+        self, archive_path: Path, *, control: TaskControl | None = None
+    ) -> Image.Image | None:
         """从归档文件中提取封面"""
+        if control:
+            control.checkpoint()
         if archive_path.suffix.lower() in [".zip", ".cbz"]:
             try:
                 with zipfile.ZipFile(archive_path, "r") as zf:
-                    images = natsorted(
-                        [
-                            name
-                            for name in zf.namelist()
-                            if not name.endswith("/")
+                    images = []
+                    for name in zf.namelist():
+                        if control:
+                            control.checkpoint()
+                        if (
+                            not name.endswith("/")
                             and Path(name).suffix.lower()
                             in self.config.all_supported_img
-                        ]
-                    )
+                        ):
+                            images.append(name)
+                    images = natsorted(images)
                     if images:
                         with zf.open(images[0]) as f:
-                            return Image.open(f).copy()
+                            image = Image.open(f).copy()
+                        if control:
+                            control.checkpoint()
+                        return image
+            except TaskCancelled:
+                raise
             except Exception as e:
                 logger.debug(f"原生 zipfile 提取封面失败 {archive_path.name}: {e}")
 
@@ -155,6 +219,8 @@ class ArchiveHandler:
             return None
 
         try:
+            if control:
+                control.checkpoint()
             list_cmd = [self.seven_zip, "l", "-slt", str(archive_path)]
             list_res = subprocess.run(
                 list_cmd,
@@ -163,12 +229,16 @@ class ArchiveHandler:
                 errors="ignore",
                 creationflags=self._get_creation_flags(),
             )
+            if control:
+                control.checkpoint()
 
             if list_res.returncode != 0:
                 return None
 
             paths = []
             for line in list_res.stdout.splitlines():
+                if control:
+                    control.checkpoint()
                 if line.startswith("Path = "):
                     paths.append(line.split(" = ", 1)[1])
 
@@ -189,17 +259,33 @@ class ArchiveHandler:
             ext_res = subprocess.run(
                 ext_cmd, capture_output=True, creationflags=self._get_creation_flags()
             )
+            if control:
+                control.checkpoint()
 
             if ext_res.returncode == 0 and ext_res.stdout:
-                return Image.open(io.BytesIO(ext_res.stdout)).copy()
+                image = Image.open(io.BytesIO(ext_res.stdout)).copy()
+                if control:
+                    control.checkpoint()
+                return image
 
+        except TaskCancelled:
+            raise
         except Exception as e:
             logger.debug(f"7-Zip 提取封面失败 {archive_path.name}: {e}")
 
         return None
 
-    def _extract_7z(self, archive_path: Path, output_dir: Path) -> bool:
+    def _extract_7z(
+        self,
+        archive_path: Path,
+        output_dir: Path,
+        *,
+        members: dict[str, Path] | None = None,
+        control: TaskControl | None = None,
+    ) -> bool:
         # 先检查目录清单；拒绝链接条目，避免提取时通过链接写出工作区。
+        if control:
+            control.checkpoint()
         result = subprocess.run(
             [
                 self.seven_zip,
@@ -215,6 +301,8 @@ class ArchiveHandler:
         )
         listing = result.stdout.decode("utf-8", errors="strict").replace("\r\n", "\n")
         for block in listing.split("\n\n"):
+            if control:
+                control.checkpoint()
             fields = dict(
                 line.split(" = ", 1) for line in block.splitlines() if " = " in line
             )
@@ -231,6 +319,10 @@ class ArchiveHandler:
                 or fields.get("Mode", "").startswith("l")
             ):
                 raise ValueError("压缩包含越界路径或链接")
+            if members is not None:
+                members[name] = (
+                    output_dir / Path(*PurePosixPath(name.replace("\\", "/")).parts)
+                ).resolve()
         cmd = [
             self.seven_zip,
             "x",
@@ -239,7 +331,12 @@ class ArchiveHandler:
             "-y",
             "-aoa",
         ]
-        return self._run_subprocess(cmd)
+        if control:
+            control.checkpoint()
+        success = self._run_subprocess(cmd)
+        if control:
+            control.checkpoint()
+        return success
 
     @staticmethod
     def _is_safe_member(base: Path, name: str) -> bool:
@@ -266,7 +363,14 @@ class ArchiveHandler:
 
         return target == base or base in target.parents
 
-    def _extract_zipfile(self, archive_path: Path, output_dir: Path) -> bool:
+    def _extract_zipfile(
+        self,
+        archive_path: Path,
+        output_dir: Path,
+        *,
+        members: dict[str, Path] | None = None,
+        control: TaskControl | None = None,
+    ) -> bool:
         try:
             base = output_dir.resolve()
             with zipfile.ZipFile(archive_path, "r") as zf:
@@ -282,24 +386,44 @@ class ArchiveHandler:
                         f"{unsafe[:3]}"
                     )
                     return False
-                zf.extractall(base)
+                for info in zf.infolist():
+                    if control:
+                        control.checkpoint()
+                    extracted = Path(zf.extract(info, base)).resolve()
+                    if members is not None:
+                        members[info.filename] = extracted
+            if control:
+                control.checkpoint()
             return True
+        except TaskCancelled:
+            raise
         except Exception as e:
             logger.error(f"Zipfile error: {e}")
             return False
 
     def _pack_7z(
-        self, source_dir: Path, output_path: Path, fmt: str, mx_level: int
+        self,
+        source_dir: Path,
+        output_path: Path,
+        fmt: str,
+        mx_level: int,
+        *,
+        include_system_junk: bool = False,
+        control: TaskControl | None = None,
     ) -> bool:
         output_path = output_path.resolve()
         try:
-            for _ in self._iter_files(source_dir):
+            for _ in self._iter_files(source_dir, control=control):
                 pass
         except OSError as e:
             logger.error(f"无法完整读取打包目录: {e}")
             return False
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        exclude_args = [f"-xr!{name}" for name in self.config.system_junk]
+        exclude_args = (
+            []
+            if include_system_junk
+            else [f"-xr!{name}" for name in self.config.system_junk]
+        )
 
         cmd = [
             self.seven_zip,
@@ -313,22 +437,39 @@ class ArchiveHandler:
             "-bso0",
             *exclude_args,
         ]
-        return self._run_subprocess(cmd, cwd=str(source_dir))
+        if control:
+            control.checkpoint()
+        success = self._run_subprocess(cmd, cwd=str(source_dir))
+        if control:
+            control.checkpoint()
+        return success
 
     def _pack_zipfile(
-        self, source_dir: Path, output_path: Path, zip_method: int
+        self,
+        source_dir: Path,
+        output_path: Path,
+        zip_method: int,
+        *,
+        include_system_junk: bool = False,
+        control: TaskControl | None = None,
     ) -> bool:
         try:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(output_path, "w", zip_method) as zf:
-                for file_path in self._iter_files(source_dir):
-                    if any(
+                for file_path in self._iter_files(
+                    source_dir, include_directories=include_system_junk, control=control
+                ):
+                    if not include_system_junk and any(
                         part.lower() in self.config.system_junk
                         for part in file_path.relative_to(source_dir).parts
                     ):
                         continue
                     zf.write(file_path, file_path.relative_to(source_dir))
+            if control:
+                control.checkpoint()
             return True
+        except TaskCancelled:
+            raise
         except Exception as e:
             logger.error(f"Zip pack error: {e}")
             return False
@@ -337,7 +478,13 @@ class ArchiveHandler:
     def _is_link(path: Path) -> bool:
         return path.is_symlink() or path.is_junction()
 
-    def _iter_files(self, source_dir: Path) -> Iterator[Path]:
+    def _iter_files(
+        self,
+        source_dir: Path,
+        *,
+        include_directories: bool = False,
+        control: TaskControl | None = None,
+    ) -> Iterator[Path]:
         """完整遍历目录；读取失败或遇到链接时终止，不能静默打出残缺归档。"""
 
         def fail(error: OSError) -> None:
@@ -347,11 +494,22 @@ class ArchiveHandler:
             raise OSError(f"不允许链接目录: {source_dir}")
         base = source_dir.resolve(strict=True)
         for root, dirs, files in source_dir.walk(on_error=fail):
+            if control:
+                control.checkpoint()
             for name in dirs + files:
+                if control:
+                    control.checkpoint()
                 entry = root / name
                 if self._is_link(entry) or not entry.resolve().is_relative_to(base):
                     raise OSError(f"目录含链接或越界路径: {entry}")
+            if include_directories:
+                for name in dirs:
+                    if control:
+                        control.checkpoint()
+                    yield root / name
             for name in files:
+                if control:
+                    control.checkpoint()
                 yield root / name
 
     def _run_subprocess(self, cmd, cwd=None) -> bool:

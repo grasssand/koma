@@ -7,6 +7,7 @@ import pytest
 from koma.core.file_safety import move_no_replace
 from koma.core.renamer import KOMA_TMP_PREFIX, RenameBatchError, Renamer
 from koma.core.scanner import ScanResult
+from koma.core.task import PathChange, TaskCancelled, TaskControl
 
 
 @pytest.fixture
@@ -425,3 +426,133 @@ def test_trash_failure_reports_published_archive_rows(
     assert archive.exists()
     with zipfile.ZipFile(archive.with_suffix(".cbz")) as zf:
         assert zf.read("000.jpg") == b"image"
+
+
+def test_run_returns_exact_paths_and_separate_reports(
+    tmp_path, ext_config, mock_image_processor
+):
+    """映射直接来自事务，报告不进入漫画目录。"""
+    root = tmp_path / "漫画"
+    root.mkdir()
+    source = root / "旧名.jpg"
+    source.write_bytes(b"page")
+    reports = tmp_path / "reports" / "rename"
+    renamer = Renamer(root, ext_config, mock_image_processor)
+    result = renamer.run({"export_csv": True}, report_dir=reports)
+
+    assert result.path_changes == [PathChange(source, root / "000.jpg")]
+    assert result.rows == [[str(root), "旧名.jpg", "000.jpg"]]
+    assert len(result.report_paths) == 1
+    assert result.report_paths[0].parent == reports
+    assert result.report_paths[0].is_file()
+    assert not list(root.glob("*.csv"))
+
+
+def test_report_failure_retains_committed_mapping(
+    tmp_path, ext_config, mock_image_processor
+):
+    """报告失败不能掩盖已经提交的文件位置。"""
+    source = tmp_path / "page.jpg"
+    source.write_bytes(b"page")
+    blocked = tmp_path / "blocked"
+    blocked.write_bytes(b"not a directory")
+    renamer = Renamer(tmp_path, ext_config, mock_image_processor)
+    with pytest.raises(RenameBatchError) as error:
+        renamer.run({"export_csv": True}, report_dir=blocked)
+
+    assert error.value.path_changes == [PathChange(source, tmp_path / "000.jpg")]
+    assert error.value.report_paths == []
+    assert str(blocked) in str(error.value)
+    assert (tmp_path / "000.jpg").read_bytes() == b"page"
+
+
+def test_cancel_before_run_does_not_scan(tmp_path, ext_config, mock_image_processor):
+    """已取消的任务不能触发扫描或改名。"""
+    control = TaskControl("rename", lambda event: None)
+    control.cancel()
+    renamer = Renamer(tmp_path, ext_config, mock_image_processor)
+    with patch("koma.core.renamer.Scanner") as scanner, pytest.raises(TaskCancelled):
+        renamer.run(control=control)
+    scanner.assert_not_called()
+
+
+def test_cancel_during_two_phase_rename_finishes_transaction(
+    tmp_path, ext_config, mock_image_processor
+):
+    """取消在两阶段事务结束后生效，并保留已提交映射。"""
+    sources = [tmp_path / "a.jpg", tmp_path / "b.jpg"]
+    for source in sources:
+        source.write_bytes(source.name.encode())
+    control = TaskControl("rename", lambda event: None)
+
+    def progress(current, total, message):
+        if current == 1 and "重命名:" in message:
+            control.cancel()
+
+    renamer = Renamer(tmp_path, ext_config, mock_image_processor)
+    with pytest.raises(TaskCancelled):
+        renamer.run({"export_csv": True}, progress, control=control)
+
+    assert not list(tmp_path.glob(f"{KOMA_TMP_PREFIX}*"))
+    assert (tmp_path / "000.jpg").read_bytes() == b"a.jpg"
+    assert (tmp_path / "001.jpg").read_bytes() == b"b.jpg"
+    assert control.results[-1].path_changes == (
+        PathChange(sources[0], tmp_path / "000.jpg"),
+        PathChange(sources[1], tmp_path / "001.jpg"),
+    )
+    assert len(control.results[-1].report_paths) == 1
+
+
+def test_archive_preserves_unselected_members_and_tracks_publication(
+    tmp_path, ext_config, mock_image_processor
+):
+    """显式保留系统内容时不去嵌套，也不丢失原始成员。"""
+    archive = tmp_path / "comic.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("pages/page.jpg", b"page")
+        zf.writestr("Thumbs.db", b"thumbs")
+        zf.writestr("__MACOSX/meta", b"metadata")
+    renamer = Renamer(tmp_path, ext_config, mock_image_processor)
+    renamer.archive_handler.seven_zip = None
+    changes = []
+    with patch("koma.core.renamer.send2trash"):
+        renamer._process_archive(
+            archive, "cbz", include_system_junk=True, path_changes=changes
+        )
+
+    published = archive.with_suffix(".cbz")
+    assert changes == [PathChange(archive, published)]
+    with zipfile.ZipFile(published) as zf:
+        assert zf.read("pages/000.jpg") == b"page"
+        assert zf.read("Thumbs.db") == b"thumbs"
+        assert zf.read("__MACOSX/meta") == b"metadata"
+
+
+def test_archive_cancel_after_publication_still_finishes_cleanup(
+    tmp_path, ext_config, mock_image_processor
+):
+    """发布后收到取消仍先回收原包，记录实际新包路径。"""
+    archive = tmp_path / "comic.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("page.jpg", b"page")
+    control = TaskControl("rename", lambda event: None)
+    renamer = Renamer(tmp_path, ext_config, mock_image_processor)
+    renamer.archive_handler.seven_zip = None
+
+    def publish_and_cancel(source, target):
+        move_no_replace(source, target)
+        if target.suffix == ".cbz":
+            control.cancel()
+
+    with (
+        patch("koma.core.renamer.move_no_replace", side_effect=publish_and_cancel),
+        patch("koma.core.renamer.send2trash") as trash,
+        pytest.raises(TaskCancelled),
+    ):
+        renamer.run(
+            {"enable_archive_scan": True, "pack_format": "cbz"}, control=control
+        )
+    trash.assert_called_once_with(str(archive))
+    assert control.results[-1].path_changes == (
+        PathChange(archive, archive.with_suffix(".cbz")),
+    )

@@ -4,6 +4,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -12,21 +13,45 @@ from send2trash import send2trash
 
 from koma.config import ExtensionsConfig
 from koma.core.archive import ArchiveHandler
-from koma.core.file_safety import move_no_replace, validate_prefix
+from koma.core.file_safety import atomic_output, move_no_replace, validate_prefix
 from koma.core.image_processor import ImageProcessor
 from koma.core.scanner import Scanner
+from koma.core.task import (
+    Issue,
+    OperationResult,
+    PathChange,
+    TaskCancelled,
+    TaskControl,
+)
 
 logger = logging.getLogger(__name__)
 
 KOMA_TMP_PREFIX = "koma_tmp_"
 
 
+@dataclass
+class RenameResult:
+    """已提交的重命名映射及报告。"""
+
+    rows: list[list[str]]
+    path_changes: list[PathChange]
+    report_paths: list[Path]
+
+
 class RenameBatchError(RuntimeError):
     """批次存在失败；保留已提交操作的映射，供报告和界面展示。"""
 
-    def __init__(self, failures: list[str], rows: list):
+    def __init__(
+        self,
+        failures: list[str],
+        rows: list[list[str]],
+        path_changes: list[PathChange] | None = None,
+        report_paths: list[Path] | None = None,
+    ):
         self.failures = failures
         self.rows = rows
+        self.path_changes = path_changes if path_changes is not None else []
+        self.report_paths = report_paths if report_paths is not None else []
         super().__init__("重命名未全部完成：" + "；".join(failures))
 
 
@@ -54,7 +79,11 @@ class Renamer:
         self,
         options: dict[str, Any] | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
-    ):
+        *,
+        report_dir: Path | None = None,
+        include_system_junk: bool = False,
+        control: TaskControl | None = None,
+    ) -> RenameResult:
         logger.info(f"⚒️ 开始重命名整理: {self.target_dir}")
 
         options = options or {}
@@ -72,29 +101,36 @@ class Renamer:
             raise ValueError("起始序号必须是非负整数")
         if pack_format not in {"zip", "cbz", "7z", "cb7"}:
             raise ValueError("不支持的归档格式")
+        if control:
+            control.checkpoint()
 
         scan_opts = options.copy()
         scan_opts["enable_archive_scan"] = False
-
         scanner = Scanner(
             input_dir=self.target_dir,
             ext_config=self.ext_config,
             image_processor=self.image_processor,
         )
-
-        all_csv_rows = []
-        failures = []
+        all_csv_rows: list[list[str]] = []
+        path_changes: list[PathChange] = []
+        report_paths: list[Path] = []
+        failures: list[str] = []
+        cancelled: TaskCancelled | None = None
 
         def record_failure(error: Exception) -> None:
             logger.error(f"重命名任务失败: {error}")
             if isinstance(error, RenameBatchError):
                 all_csv_rows.extend(error.rows)
+                path_changes.extend(error.path_changes)
+                report_paths.extend(error.report_paths)
                 failures.extend(error.failures)
             else:
                 failures.append(str(error))
 
         try:
-            for root, result in scanner.run(options=scan_opts):
+            for root, result in scanner.run(options=scan_opts, control=control):
+                if control:
+                    control.checkpoint()
                 all_images = result.to_convert + result.to_copy
                 if all_images:
                     try:
@@ -106,13 +142,19 @@ class Renamer:
                                 prefix,
                                 start_index,
                                 progress_callback,
+                                path_changes=path_changes,
+                                control=control,
                             )
                         )
+                    except TaskCancelled:
+                        raise
                     except Exception as e:
                         record_failure(e)
 
                 if enable_archive_scan:
                     for arc_path in result.archives:
+                        if control:
+                            control.checkpoint()
                         try:
                             all_csv_rows.extend(
                                 self._process_archive(
@@ -121,23 +163,48 @@ class Renamer:
                                     prefix,
                                     start_index,
                                     progress_callback,
+                                    path_changes=path_changes,
+                                    include_system_junk=include_system_junk,
+                                    control=control,
                                 )
                             )
+                        except TaskCancelled:
+                            raise
                         except Exception as e:
                             record_failure(e)
+            if control:
+                control.checkpoint()
+        except TaskCancelled as e:
+            cancelled = e
         except Exception as e:
             record_failure(e)
 
+        # 已提交的事务即使取消也要保留报告和映射。
         if export_csv and all_csv_rows:
             try:
-                self._write_csv_report(all_csv_rows)
+                report_paths.append(self._write_csv_report(all_csv_rows, report_dir))
+            except TaskCancelled:
+                raise
             except Exception as e:
                 record_failure(e)
+        if cancelled is not None:
+            if control:
+                control.results.append(
+                    OperationResult(
+                        status="cancelled",
+                        issues=tuple(Issue(None, failure) for failure in failures),
+                        path_changes=tuple(path_changes),
+                        report_paths=tuple(report_paths),
+                        stats={"renamed": len(path_changes)},
+                    )
+                )
+            raise cancelled
         if failures:
-            raise RenameBatchError(failures, all_csv_rows)
+            raise RenameBatchError(failures, all_csv_rows, path_changes, report_paths)
         if progress_callback:
             progress_callback(1, 1, "重命名任务完成")
         logger.info("🎉 所有重命名任务完成！")
+        return RenameResult(all_csv_rows, path_changes, report_paths)
 
     def _process_archive(
         self,
@@ -146,28 +213,48 @@ class Renamer:
         prefix: str = "",
         start_index: int = 0,
         progress_callback: Callable | None = None,
-    ) -> list:
+        *,
+        path_changes: list[PathChange] | None = None,
+        include_system_junk: bool = False,
+        control: TaskControl | None = None,
+    ) -> list[list[str]]:
         """处理单个压缩包；发布成功前不报告映射、不删除原包。"""
         validate_prefix(prefix)
         if pack_format not in {"zip", "cbz", "7z", "cb7"}:
             raise ValueError("不支持的归档格式")
+        if control:
+            control.checkpoint()
         if progress_callback:
             progress_callback(0, 0, f"正在处理压缩包: {archive_path.name}")
 
-        published_rows = []
+        published_rows: list[list[str]] = []
+        published_changes: list[PathChange] = []
         try:
             with tempfile.TemporaryDirectory(prefix="koma_rename_") as temp_dir:
-                content_root = self.archive_handler.extract(
-                    archive_path, Path(temp_dir)
+                extracted = self.archive_handler.extract(
+                    archive_path,
+                    Path(temp_dir),
+                    unwrap_single_directory=not include_system_junk,
+                    control=control,
                 )
-                images = [
-                    path
-                    for path in self.archive_handler._iter_files(content_root)
-                    if path.suffix.lower() in self.ext_config.all_supported_img
-                ]
+                content_root = extracted.root
+                images = []
+                for path in self.archive_handler._iter_files(
+                    content_root, control=control
+                ):
+                    if control:
+                        control.checkpoint()
+                    if path.suffix.lower() in self.ext_config.all_supported_img:
+                        images.append(path)
                 try:
                     changed_rows = self._rename_files_in_dir(
-                        content_root, images, True, prefix, start_index, None
+                        content_root,
+                        images,
+                        True,
+                        prefix,
+                        start_index,
+                        None,
+                        control=control,
                     )
                 except RenameBatchError as e:
                     # 解压副本的未提交修改不能进入用户文件映射报告。
@@ -184,12 +271,19 @@ class Renamer:
                 ) as pack_dir:
                     staged = Path(pack_dir) / f"{archive_path.stem}.{pack_format}"
                     if not self.archive_handler.pack(
-                        content_root, staged, fmt=pack_format, level="normal"
+                        content_root,
+                        staged,
+                        fmt=pack_format,
+                        level="normal",
+                        include_system_junk=include_system_junk,
+                        control=control,
                     ):
                         raise RuntimeError(f"重打包失败: {archive_path}")
                     final_path = archive_path.with_suffix(f".{pack_format}")
                     attempt = 0
                     while True:
+                        if control:
+                            control.checkpoint()
                         try:
                             move_no_replace(staged, final_path)
                             break
@@ -199,19 +293,28 @@ class Renamer:
                                 f"{archive_path.stem}_{uuid.uuid4().hex}_{attempt}"
                                 f".{pack_format}"
                             )
+                    # 发布后不再检查取消，必须先完成原包回收和映射提交。
                     for row in changed_rows:
                         row[0] = f"📦 {archive_path} -> {final_path}"
                     published_rows = changed_rows
+                    published_changes = [
+                        PathChange(archive_path.absolute(), final_path.absolute())
+                    ]
 
             logger.info(f"✅ 压缩包处理完成: {final_path.name}")
             send2trash(str(archive_path))
+        except TaskCancelled:
+            raise
         except Exception as e:
             if published_rows:
                 raise RenameBatchError(
                     [f"新包已生成，但后续清理失败 {archive_path}: {e}"],
                     published_rows,
+                    published_changes,
                 ) from e
             raise
+        if path_changes is not None:
+            path_changes.extend(published_changes)
         return published_rows
 
     def _rename_files_in_dir(
@@ -222,6 +325,9 @@ class Renamer:
         prefix: str = "",
         start_index: int = 0,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        *,
+        path_changes: list[PathChange] | None = None,
+        control: TaskControl | None = None,
     ) -> list:
         """核心重命名逻辑"""
         validate_prefix(prefix)
@@ -231,6 +337,8 @@ class Renamer:
             or start_index < 0
         ):
             raise ValueError("起始序号必须是非负整数")
+        if control:
+            control.checkpoint()
         if not files:
             return []
 
@@ -282,6 +390,9 @@ class Renamer:
             if (target.exists() or target.is_symlink()) and target not in source_paths:
                 raise FileExistsError(f"重命名目标已存在: {target}")
 
+        if control:
+            control.checkpoint()
+        # 两阶段提交及回滚内不响应取消，完整收尾后由调用者检查。
         try:
             for source, target_name in pending_ops:
                 source = source.absolute()
@@ -302,6 +413,9 @@ class Renamer:
                         len(staged),
                         f"重命名: {original_path} -> {final_path.name}",
                     )
+        except TaskCancelled:
+            self._rollback_rename(staged, done, root_path)
+            raise
         except Exception as e:
             remaining = self._rollback_rename(staged, done, root_path)
             rows = [
@@ -309,8 +423,17 @@ class Renamer:
                 for current, _, original in remaining
                 if current != original and current.exists()
             ]
-            raise RenameBatchError([f"文件夹 {root_path}: {e}"], rows) from e
+            changes = [
+                PathChange(original, current)
+                for current, _, original in remaining
+                if current != original and current.exists()
+            ]
+            raise RenameBatchError([f"文件夹 {root_path}: {e}"], rows, changes) from e
 
+        if path_changes is not None:
+            path_changes.extend(
+                PathChange(original, final) for _, final, original in staged
+            )
         if return_csv:
             folder_csv_rows = [
                 [
@@ -348,16 +471,25 @@ class Renamer:
                 )
         return staged
 
-    def _write_csv_report(self, rows: list):
-        """生成 CSV 报告"""
+    def _write_csv_report(
+        self, rows: list[list[str]], report_dir: Path | None = None
+    ) -> Path:
+        """原子生成独立映射报告，失败时保留旧报告并给出准确路径。"""
+        directory = self.target_dir if report_dir is None else Path(report_dir)
+        csv_path = directory.absolute() / (
+            f"rename_report_{int(time.time())}_{uuid.uuid4().hex[:8]}.csv"
+        )
         try:
-            timestamp = int(time.time())
-            csv_path = self.target_dir / f"rename_report_{timestamp}.csv"
-            with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+            with (
+                atomic_output(csv_path) as staged_report,
+                open(staged_report, "w", encoding="utf-8-sig", newline="") as f,
+            ):
                 writer = csv.writer(f)
                 writer.writerow(["文件夹", "原文件名", "新文件名"])
                 writer.writerows(rows)
             logger.info(f"📊 CSV 映射报告已生成: {csv_path}")
-        except Exception as e:
-            logger.error(f"生成 CSV 报告失败: {e}")
+        except TaskCancelled:
             raise
+        except Exception as e:
+            raise OSError(f"生成 CSV 报告失败 {csv_path}: {e}") from e
+        return csv_path
