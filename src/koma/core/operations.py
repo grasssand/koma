@@ -158,7 +158,13 @@ class OperationService:
             if path_stamp(source) != stamp:
                 raise RuntimeError(f"分析期间原包已变化: {source}")
             archive_plans.append(
-                ArchivePlan(source.absolute(), extracted.root, ids, stamp)
+                ArchivePlan(
+                    source.absolute(),
+                    extracted.root,
+                    ids,
+                    stamp,
+                    dict(extracted.members),
+                )
             )
         return CleanPlan(
             root,
@@ -312,6 +318,7 @@ class OperationService:
         *,
         report_dir: Path | None = None,
         include_system_junk: bool = False,
+        owned_root: Path | None = None,
     ) -> OperationResult:
         validate_options(options)
         self.control.checkpoint()
@@ -322,6 +329,7 @@ class OperationService:
                 report_dir=report_dir,
                 include_system_junk=include_system_junk,
                 control=self.control,
+                owned_root=owned_root,
             )
             return self._finish(
                 OperationResult(

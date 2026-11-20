@@ -3,7 +3,7 @@
 import shutil
 import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from koma.config import ExtensionsConfig
@@ -29,6 +29,7 @@ class ArchivePlan:
     extracted_root: Path
     candidate_ids: tuple[str, ...]
     stamp: tuple[int, int, int, int]
+    members: dict[str, Path] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

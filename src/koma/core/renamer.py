@@ -1,5 +1,6 @@
 import csv
 import logging
+import os
 import tempfile
 import time
 import uuid
@@ -13,9 +14,11 @@ from send2trash import send2trash
 
 from koma.config import ExtensionsConfig
 from koma.core.archive import ArchiveHandler
+from koma.core.cleanup import delete_owned_path, require_owned_path
 from koma.core.file_safety import atomic_output, move_no_replace, validate_prefix
 from koma.core.image_processor import ImageProcessor
 from koma.core.scanner import Scanner
+from koma.core.selection import path_stamp
 from koma.core.task import (
     Issue,
     OperationResult,
@@ -83,6 +86,7 @@ class Renamer:
         report_dir: Path | None = None,
         include_system_junk: bool = False,
         control: TaskControl | None = None,
+        owned_root: Path | None = None,
     ) -> RenameResult:
         logger.info(f"⚒️ 开始重命名整理: {self.target_dir}")
 
@@ -166,6 +170,7 @@ class Renamer:
                                     path_changes=path_changes,
                                     include_system_junk=include_system_junk,
                                     control=control,
+                                    owned_root=owned_root,
                                 )
                             )
                         except TaskCancelled:
@@ -217,6 +222,7 @@ class Renamer:
         path_changes: list[PathChange] | None = None,
         include_system_junk: bool = False,
         control: TaskControl | None = None,
+        owned_root: Path | None = None,
     ) -> list[list[str]]:
         """处理单个压缩包；发布成功前不报告映射、不删除原包。"""
         validate_prefix(prefix)
@@ -226,6 +232,9 @@ class Renamer:
             control.checkpoint()
         if progress_callback:
             progress_callback(0, 0, f"正在处理压缩包: {archive_path.name}")
+        if owned_root is not None:
+            require_owned_path(archive_path, owned_root)
+        source_stamp = path_stamp(archive_path)
 
         published_rows: list[list[str]] = []
         published_changes: list[PathChange] = []
@@ -285,7 +294,14 @@ class Renamer:
                         if control:
                             control.checkpoint()
                         try:
-                            move_no_replace(staged, final_path)
+                            if path_stamp(archive_path) != source_stamp:
+                                raise RuntimeError(
+                                    f"归档在处理期间已变化: {archive_path}"
+                                )
+                            if owned_root is not None and final_path == archive_path:
+                                os.replace(staged, final_path)
+                            else:
+                                move_no_replace(staged, final_path)
                             break
                         except FileExistsError:
                             attempt += 1
@@ -302,7 +318,14 @@ class Renamer:
                     ]
 
             logger.info(f"✅ 压缩包处理完成: {final_path.name}")
-            send2trash(str(archive_path))
+            if owned_root is None:
+                if path_stamp(archive_path) != source_stamp:
+                    raise RuntimeError("原包已变化，保留新包和原包")
+                send2trash(str(archive_path))
+            elif final_path != archive_path:
+                if path_stamp(archive_path) != source_stamp:
+                    raise RuntimeError("工作旧包已变化，保留双方路径")
+                delete_owned_path(archive_path, owned_root)
         except TaskCancelled:
             raise
         except Exception as e:
