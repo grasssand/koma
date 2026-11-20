@@ -134,7 +134,8 @@ src/koma/
 ## 代码风格
 
 - 遵循 `ruff` 规则集（E, W, F, I, B, C4, UP, N, SIM, RUF, T20），`line-length = 88`。
-- 提交信息遵循 **conventional commits**（commitizen，`cz check` 在 pre-commit 校验）。
+- 提交信息遵循 **Conventional Commits**（commitizen，`cz check` 在 pre-commit 校验）：保留 `feat` / `fix` 等类型及可选 scope，标题说明和正文使用中文，例如 `fix(qt): 修复深色标题栏`。
+- **`CHANGELOG.md` 由 `uv run cz bump` 自动生成和更新，不手工编辑，也不提前添加未发布条目。** 功能与修复说明写入中文提交信息，由 Commitizen 在版本发布时汇总。
 - 类型注解：公共函数尽量补全注解，`Optional` 接收者解引用前先收窄。
 - ⚠️ **`.md` 里的 Python 代码围栏会被 ruff 格式化**。ruff 只解析语言标注为 `python` 或 `py`
   的围栏；标注为 `bash`、`text`，或完全不写语言标注的围栏，都不受影响。
