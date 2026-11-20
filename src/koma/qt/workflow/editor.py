@@ -27,6 +27,7 @@ from koma.core.workflow.model import (
     validate_structure,
 )
 from koma.qt.forms import OptionsForm
+from koma.qt.icons import icon as feature_icon
 from koma.qt.widgets import PathInput
 from koma.qt.workflow.scene import WorkflowScene, WorkflowView
 
@@ -57,7 +58,7 @@ class _ModuleLibrary(QListWidget):
         super().__init__(parent)
         self.setDragEnabled(True)
         for kind in NODE_OPTIONS:
-            item = QListWidgetItem(TITLES[kind])
+            item = QListWidgetItem(feature_icon(kind), TITLES[kind])
             item.setData(Qt.ItemDataRole.UserRole, kind)
             self.addItem(item)
 

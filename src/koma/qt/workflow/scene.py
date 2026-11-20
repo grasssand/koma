@@ -21,11 +21,11 @@ from PySide6.QtWidgets import (
     QGraphicsScene,
     QGraphicsView,
     QMenu,
-    QStyle,
     QWidget,
 )
 
 from koma.core.workflow.model import WorkflowDefinition, WorkflowNode
+from koma.qt.icons import icon as feature_icon
 
 _NODE_MIME = "application/x-koma-node"
 _INTERNAL_KINDS = {"scan_clean", "rename", "convert", "dedupe", "bind"}
@@ -37,15 +37,6 @@ _NODE_TITLES = {
     "dedupe": "归档查重",
     "bind": "合集装订",
     "output": "结果文件夹",
-}
-_NODE_ICONS = {
-    "input": QStyle.StandardPixmap.SP_DirOpenIcon,
-    "scan_clean": QStyle.StandardPixmap.SP_DialogApplyButton,
-    "rename": QStyle.StandardPixmap.SP_FileDialogDetailedView,
-    "convert": QStyle.StandardPixmap.SP_BrowserReload,
-    "dedupe": QStyle.StandardPixmap.SP_FileDialogContentsView,
-    "bind": QStyle.StandardPixmap.SP_DirIcon,
-    "output": QStyle.StandardPixmap.SP_DialogSaveButton,
 }
 _STATE_TITLES = {
     "pending": "待执行",
@@ -204,7 +195,7 @@ class _NodeCard(QGraphicsObject):
         self._summary = _node_summary(node)
         self._model_position = QPointF(*node.position)
         self._press_position: QPointF | None = None
-        self._icon = QApplication.style().standardIcon(_NODE_ICONS[node.kind])
+        self._icon = feature_icon(node.kind)
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
             | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
@@ -336,13 +327,8 @@ class _NodeCard(QGraphicsObject):
             return
         scene.select_node(self.node_id)
         menu = QMenu(event.widget())
-        style = QApplication.style()
-        up = menu.addAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_ArrowUp), "上移"
-        )
-        down = menu.addAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_ArrowDown), "下移"
-        )
+        up = menu.addAction(feature_icon("up"), "上移")
+        down = menu.addAction(feature_icon("down"), "下移")
         up.setEnabled(self.index > 1)
         down.setEnabled(self.index < len(scene._node_order) - 2)
         menu.addSeparator()
@@ -838,4 +824,7 @@ class WorkflowView(QGraphicsView):
             scene = self.scene()
             if scene is not None:
                 scene.setPalette(QApplication.palette())
+                if isinstance(scene, WorkflowScene):
+                    for card in scene._cards.values():
+                        card._icon = feature_icon(card.kind)
                 scene.update()

@@ -1,6 +1,6 @@
 """Fusion 主题、统一颜色和系统字体回退。"""
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
 from PySide6.QtWidgets import QApplication
 
@@ -105,5 +105,16 @@ def apply_theme(app: QApplication, config: GlobalConfig) -> None:
         QFrame[card="true"] {{ background: {colors["surface"]}; border: 1px solid {colors["border"]}; border-radius: 6px; }}
         QLabel#pageTitle {{ font-size: 18px; font-weight: 600; margin-bottom: 8px; }}
         QTableView, QListView, QTreeView {{ background: {colors["surface"]}; alternate-background-color: {colors["background"]}; }}
+        QListWidget#navigation {{ border: none; background: transparent; outline: none; }}
+        QListWidget#navigation::item {{ min-height: 36px; padding: 2px 10px; border-radius: 6px; }}
+        QListWidget#navigation::item:hover {{ background: {colors["surface"]}; }}
+        QListWidget#navigation::item:selected {{ background: {colors["accent"]}; color: {COLORS["dark" if theme == "light" else "light"]["foreground"]}; }}
         QSplitter::handle {{ background: {colors["border"]}; }}
     """)
+    from koma.qt.icons import refresh_icons
+
+    refresh_icons(app)
+    from koma.qt.platform import refresh_window_chrome
+
+    refresh_window_chrome(app)
+    QTimer.singleShot(0, app, lambda: refresh_window_chrome(app))

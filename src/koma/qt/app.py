@@ -2,7 +2,7 @@
 
 import sys
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -16,7 +16,6 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSplitter,
     QStackedWidget,
-    QStyle,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -24,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from koma.config import ConfigManager, GlobalConfig
+from koma.qt.icons import icon as feature_icon
 from koma.qt.pages.bind import BindPage
 from koma.qt.pages.convert import ConvertPage
 from koma.qt.pages.dedupe import DedupePage
@@ -31,6 +31,7 @@ from koma.qt.pages.rename import RenamePage
 from koma.qt.pages.scan import ScanPage
 from koma.qt.pages.settings import SettingsPage
 from koma.qt.pages.workflow import WorkflowPage
+from koma.qt.platform import initialize_application, set_process_identity
 from koma.qt.preview import has_pending_previews
 from koma.qt.review import ReviewDialog
 from koma.qt.tasks import TaskManager
@@ -42,6 +43,8 @@ from koma.utils import logger
 class MainWindow(QMainWindow):
     def __init__(self, config: GlobalConfig, manager: ConfigManager):
         super().__init__()
+        initialize_application(QApplication.instance())
+        self.setWindowIcon(QApplication.windowIcon())
         self.config = config
         self.config_manager = manager
         self.setWindowTitle("Koma 1.6.0")
@@ -60,22 +63,24 @@ class MainWindow(QMainWindow):
         layout = QHBoxLayout(center)
         layout.setContentsMargins(0, 0, 0, 0)
         self.navigation = QListWidget()
+        self.navigation.setObjectName("navigation")
         self.navigation.setFixedWidth(176)
         self.navigation.setSpacing(8)
+        self.navigation.setIconSize(QSize(22, 22))
         self.stack = QStackedWidget()
         self.workflow = WorkflowPage(config, self.tasks)
-        self.add_page("工作流", self.workflow, QStyle.StandardPixmap.SP_ArrowRight)
+        self.add_page("工作流", self.workflow, "workflow")
         self.scan = ScanPage(config, self.tasks)
-        self.add_page("扫描清理", self.scan, QStyle.StandardPixmap.SP_DirOpenIcon)
+        self.add_page("扫描清理", self.scan, "scan_clean")
         self.rename = RenamePage(config, self.tasks)
         self.convert = ConvertPage(config, self.tasks)
         self.dedupe = DedupePage(config, self.tasks)
         self.bind = BindPage(config, self.tasks)
         for title, page, icon in (
-            ("重命名", self.rename, QStyle.StandardPixmap.SP_FileDialogDetailedView),
-            ("格式转换", self.convert, QStyle.StandardPixmap.SP_BrowserReload),
-            ("归档查重", self.dedupe, QStyle.StandardPixmap.SP_FileDialogContentsView),
-            ("合集装订", self.bind, QStyle.StandardPixmap.SP_DirIcon),
+            ("重命名", self.rename, "rename"),
+            ("格式转换", self.convert, "convert"),
+            ("归档查重", self.dedupe, "dedupe"),
+            ("合集装订", self.bind, "bind"),
         ):
             self.add_page(title, page, icon)
         self.settings = SettingsPage(config, self.tasks, manager)
@@ -97,9 +102,7 @@ class MainWindow(QMainWindow):
             ),
         ):
             button = QPushButton(title)
-            button.setIcon(
-                self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogInfoView)
-            )
+            button.setIcon(feature_icon("settings" if title == "设置" else "about"))
             button.clicked.connect(callback)
             navigation_layout.addWidget(button)
         layout.addWidget(navigation_panel)
@@ -150,9 +153,7 @@ class MainWindow(QMainWindow):
             scroll.setWidget(page)
             self.stack.addWidget(scroll)
         self.navigation.addItem(title)
-        self.navigation.item(self.navigation.count() - 1).setIcon(
-            self.style().standardIcon(icon)
-        )
+        self.navigation.item(self.navigation.count() - 1).setIcon(feature_icon(icon))
 
     def _refresh_tasks(self):
         selected = self._selected_task()
@@ -284,7 +285,9 @@ class MainWindow(QMainWindow):
 
 
 def launch(config: GlobalConfig, manager: ConfigManager) -> int:
+    set_process_identity()
     app = QApplication.instance() or QApplication(sys.argv)
+    initialize_application(app)
     apply_theme(app, config)
     window = MainWindow(config, manager)
     window.show()
