@@ -1,0 +1,70 @@
+Source: https://doc.qt.io/qt-6/qtcore-attribution-zlib.html
+
+---
+meta-description: zlib License
+title: Data Compression Library (zlib), version 1.3.2 | Qt Core | Qt 6.12.0
+meta_omitted: "viewport; read the URL with :raw for their values"
+---
+
+- [Qt 6.12](index.html)
+- [Qt Core](qtcore-index.html)
+- Data Compression Library (zlib), version 1.3.2
+
+# Data Compression Library (zlib), version 1.3.2
+
+zlib is a general purpose data compression library.
+
+Optionally used in Qt Core and development tools. Configure with -system-zlib to avoid.
+
+The sources can be found in qtbase/src/3rdparty/zlib.
+
+[Project Homepage](https://zlib.net/), upstream version: [1.3.2](https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz)
+
+```
+(C) 1995-2026 Jean-loup Gailly and Mark Adler
+```
+
+[zlib License](https://spdx.org/licenses/Zlib.html).
+
+```
+This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+
+  Jean-loup Gailly        Mark Adler
+  jloup@gzip.org          madler@alumni.caltech.edu
+
+If you use the zlib library in a product, we would appreciate *not* receiving
+lengthy legal documents to sign.  The sources are provided for free but without
+warranty of any kind.  The library has been entirely written by Jean-loup
+Gailly and Mark Adler; it does not include third-party code.
+
+If you redistribute modified sources, we would appreciate that you include in
+the file ChangeLog history information documenting your changes.  Please read
+the FAQ for more information on the distribution of modified source versions.
+```
+
+© (Copyright) 2026 The Qt Company Ltd.
+Documentation contributions included herein are the copyrights of
+their respective owners. The documentation provided herein is licensed under the terms of the [GNU Free Documentation License version 1.3](http://www.gnu.org/licenses/fdl.html) as published by the Free Software Foundation. Qt and respective logos are [trademarks](https://doc.qt.io/qt/trademarks.html) of The Qt Company Ltd. in Finland and/or other countries
+worldwide. All other trademarks are property of their respective owners.
+
+[![](/images/qtgroup.svg)](https://www.qt.io/?hsLang=en)
+
+[](https://twitter.com/qtproject) [](https://www.facebook.com/qt/) [](https://www.youtube.com/user/QtStudios) [](https://www.linkedin.com/company/qtgroup/)
+
+[Contact Us](https://www.qt.io/contact-us?hsLang=en)
+
+Qt Group includes The Qt Company Oy and its global subsidiaries and affiliates.

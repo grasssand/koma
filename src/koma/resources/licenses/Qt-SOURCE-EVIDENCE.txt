@@ -1,0 +1,596 @@
+Qt / PySide6 / Shiboken6 许可采集来源记录
+========================================
+采集基准：安装的 PySide6_Essentials 6.12.0、shiboken6 6.12.0；上游固定 v6.12.0 标签。
+本文件是来源索引，不是对原始许可文本的替代，也不是构建产物的完整 SBOM。
+未运行测试、构建、lint、格式化或二进制检查。
+
+安装包检查结果：
+- 两个 .dist-info/licenses 目录实际均只有 LicenseRef-Qt-Commercial.txt，已逐文件保留。
+- 两个 .dist-info/METADATA 声明 LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only，已保留原文。
+- 实际安装的 PySide6/ 和 shiboken6/ 目录中未找到另行命名的 license/copyright/notice/attribution/SBOM 文件。
+- 为补齐实际条款，从官方 Qt/PySide GitHub 镜像的 v6.12.0 标签取得完整许可证和 Qt 第三方归属元数据。
+- 所有上游许可证和 qt_attribution.json 保持原文件名及内容；Qt 官方署名页面则明确另存为文字版。
+- 未复制环境中的其它包、工具、二进制、头文件或应用代码。
+
+实际保存的来源文件（下列路径均相对本目录）：
+
+7zip/License.txt
+  来源：src/koma/resources/7z/License.txt
+  方式：installed component original text
+  字符数：5885
+
+ffmpeg/LICENSE
+  来源：C:/Users/grass/scoop/apps/ffmpeg/9.0.2/LICENSE
+  方式：installed component original text
+  字符数：35147
+
+pyside6_essentials-6.12.0.dist-info/licenses/LicenseRef-Qt-Commercial.txt
+  来源：.venv/Lib/site-packages/pyside6_essentials-6.12.0.dist-info/licenses/LicenseRef-Qt-Commercial.txt
+  方式：installed component original text
+  字符数：470
+
+pyside6_essentials-6.12.0.dist-info/METADATA
+  来源：.venv/Lib/site-packages/pyside6_essentials-6.12.0.dist-info/METADATA
+  方式：installed component original text
+  字符数：3889
+
+qt/LICENSES/Apache-2.0.txt
+  来源：https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/Apache-2.0.txt
+  方式：upstream raw text
+  字符数：10398
+
+qt/LICENSES/Bitstream-Vera.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/Bitstream-Vera.txt
+  方式：upstream original text and filename
+  字符数：8792
+
+qt/LICENSES/blessing.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/blessing.txt
+  方式：upstream original text and filename
+  字符数：244
+
+qt/LICENSES/BSD-2-Clause.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/BSD-2-Clause.txt
+  方式：upstream original text and filename
+  字符数：1276
+
+qt/LICENSES/BSD-3-Clause.txt
+  来源：https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/BSD-3-Clause.txt
+  方式：upstream raw text
+  字符数：1478
+
+qt/LICENSES/BSL-1.0.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/BSL-1.0.txt
+  方式：upstream original text and filename
+  字符数：1340
+
+qt/LICENSES/CC0-1.0.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/CC0-1.0.txt
+  方式：upstream original text and filename
+  字符数：7048
+
+qt/LICENSES/FTL.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/FTL.txt
+  方式：upstream original text and filename
+  字符数：6742
+
+qt/LICENSES/GPL-2.0-only.txt
+  来源：https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/GPL-2.0-only.txt
+  方式：upstream raw text, concatenated exact line ranges
+  字符数：18092
+
+qt/LICENSES/GPL-3.0-only.txt
+  来源：https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/GPL-3.0-only.txt
+  方式：upstream raw text, concatenated exact line ranges
+  字符数：35147
+
+qt/LICENSES/HPND.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/HPND.txt
+  方式：upstream original text and filename
+  字符数：1188
+
+qt/LICENSES/IJG.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/IJG.txt
+  方式：upstream original text and filename
+  字符数：1815
+
+qt/LICENSES/Imlib2.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/Imlib2.txt
+  方式：upstream original text and filename
+  字符数：1986
+
+qt/LICENSES/LGPL-2.1-or-later.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/LGPL-2.1-or-later.txt
+  方式：upstream original text and filename
+  字符数：25906
+
+qt/LICENSES/LGPL-3.0-only.txt
+  来源：https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/LGPL-3.0-only.txt
+  方式：upstream raw text
+  字符数：7651
+
+qt/LICENSES/libpng-2.0.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/libpng-2.0.txt
+  方式：upstream original text and filename
+  字符数：5345
+
+qt/LICENSES/Libpng.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/Libpng.txt
+  方式：upstream original text and filename
+  字符数：4120
+
+qt/LICENSES/LicenseRef-BSD-3-Clause-with-PCRE2-Binary-Like-Packages-Exception.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/LicenseRef-BSD-3-Clause-with-PCRE2-Binary-Like-Packages-Exception.txt
+  方式：upstream original text and filename
+  字符数：1852
+
+qt/LICENSES/LicenseRef-ICC-License.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/LicenseRef-ICC-License.txt
+  方式：upstream original text and filename
+  字符数：463
+
+qt/LICENSES/LicenseRef-Lcs-Telegraphics.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/LicenseRef-Lcs-Telegraphics.txt
+  方式：upstream original text and filename
+  字符数：139
+
+qt/LICENSES/LicenseRef-Qt-Commercial.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/LicenseRef-Qt-Commercial.txt
+  方式：upstream original text and filename
+  字符数：462
+
+qt/LICENSES/LicenseRef-SHA1-Public-Domain.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/LicenseRef-SHA1-Public-Domain.txt
+  方式：upstream original text and filename
+  字符数：144
+
+qt/LICENSES/MIT-Khronos-old.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/MIT-Khronos-old.txt
+  方式：upstream original text and filename
+  字符数：1306
+
+qt/LICENSES/MIT-open-group.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/MIT-open-group.txt
+  方式：upstream original text and filename
+  字符数：897
+
+qt/LICENSES/MIT.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/MIT.txt
+  方式：upstream original text and filename
+  字符数：1111
+
+qt/LICENSES/MPL-2.0.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/MPL-2.0.txt
+  方式：upstream original text and filename
+  字符数：16726
+
+qt/LICENSES/Qt-GPL-exception-1.0.txt
+  来源：https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/Qt-GPL-exception-1.0.txt
+  方式：upstream raw text
+  字符数：965
+
+qt/LICENSES/Unicode-3.0.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/Unicode-3.0.txt
+  方式：upstream original text and filename
+  字符数：1994
+
+qt/LICENSES/X11.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/X11.txt
+  方式：upstream original text and filename
+  字符数：1338
+
+qt/LICENSES/Xerox.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/Xerox.txt
+  方式：upstream original text and filename
+  字符数：965
+
+qt/LICENSES/Zlib.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/LICENSES/Zlib.txt
+  方式：upstream original text and filename
+  字符数：1465
+
+qt/qtbase/src/3rdparty/blake2/COPYING
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/blake2/COPYING
+  方式：upstream original filename and text
+  字符数：17914
+
+qt/qtbase/src/3rdparty/blake2/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/blake2/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：926
+
+qt/qtbase/src/3rdparty/D3D12MemoryAllocator/LICENSE.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/D3D12MemoryAllocator/LICENSE.txt
+  方式：upstream original filename and text
+  字符数：1099
+
+qt/qtbase/src/3rdparty/D3D12MemoryAllocator/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/D3D12MemoryAllocator/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：693
+
+qt/qtbase/src/3rdparty/double-conversion/LICENSE
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/double-conversion/LICENSE
+  方式：upstream original filename and text
+  字符数：1527
+
+qt/qtbase/src/3rdparty/double-conversion/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/double-conversion/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：771
+
+qt/qtbase/src/3rdparty/easing/LICENSE
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/easing/LICENSE
+  方式：upstream original filename and text
+  字符数：1505
+
+qt/qtbase/src/3rdparty/easing/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/easing/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：471
+
+qt/qtbase/src/3rdparty/emoji-segmenter/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/emoji-segmenter/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：682
+
+qt/qtbase/src/3rdparty/forkfd/LICENSE
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/forkfd/LICENSE
+  方式：upstream original filename and text
+  字符数：1147
+
+qt/qtbase/src/3rdparty/forkfd/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/forkfd/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：492
+
+qt/qtbase/src/3rdparty/freetype/BDF-LICENSE.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/freetype/BDF-LICENSE.txt
+  方式：upstream original filename and text
+  字符数：2305
+
+qt/qtbase/src/3rdparty/freetype/LICENSE.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/freetype/LICENSE.txt
+  方式：upstream original filename and text
+  字符数：26232
+
+qt/qtbase/src/3rdparty/freetype/PCF-LICENSE.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/freetype/PCF-LICENSE.txt
+  方式：upstream original filename and text
+  字符数：2218
+
+qt/qtbase/src/3rdparty/freetype/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/freetype/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：5326
+
+qt/qtbase/src/3rdparty/freetype/ZLIB-LICENSE.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/freetype/ZLIB-LICENSE.txt
+  方式：upstream original filename and text
+  字符数：962
+
+qt/qtbase/src/3rdparty/harfbuzz-ng/COPYING
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/harfbuzz-ng/COPYING
+  方式：upstream original filename and text
+  字符数：1954
+
+qt/qtbase/src/3rdparty/harfbuzz-ng/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/harfbuzz-ng/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：1629
+
+qt/qtbase/src/3rdparty/icc/LICENSE.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/icc/LICENSE.txt
+  方式：upstream original filename and text
+  字符数：463
+
+qt/qtbase/src/3rdparty/icc/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/icc/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：775
+
+qt/qtbase/src/3rdparty/libjpeg/COPYRIGHT.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/libjpeg/COPYRIGHT.txt
+  方式：upstream original filename and text
+  字符数：605
+
+qt/qtbase/src/3rdparty/libjpeg/ijg-license.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/libjpeg/ijg-license.txt
+  方式：upstream original filename and text
+  字符数：1815
+
+qt/qtbase/src/3rdparty/libjpeg/LICENSE
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/libjpeg/LICENSE
+  方式：upstream original filename and text
+  字符数：6077
+
+qt/qtbase/src/3rdparty/libjpeg/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/libjpeg/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：859
+
+qt/qtbase/src/3rdparty/libpng/LICENSE
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/libpng/LICENSE
+  方式：upstream original filename and text
+  字符数：5345
+
+qt/qtbase/src/3rdparty/libpng/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/libpng/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：1763
+
+qt/qtbase/src/3rdparty/libpsl/PSL-LICENSE.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/libpsl/PSL-LICENSE.txt
+  方式：upstream original filename and text
+  字符数：16726
+
+qt/qtbase/src/3rdparty/libpsl/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/libpsl/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：2458
+
+qt/qtbase/src/3rdparty/libpsl/src/LICENSE.chromium
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/libpsl/src/LICENSE.chromium
+  方式：upstream original text and filename
+  字符数：1664
+
+qt/qtbase/src/3rdparty/md4/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/md4/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：574
+
+qt/qtbase/src/3rdparty/md4c/LICENSE.md
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/md4c/LICENSE.md
+  方式：upstream original filename and text
+  字符数：1085
+
+qt/qtbase/src/3rdparty/md4c/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/md4c/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：670
+
+qt/qtbase/src/3rdparty/md5/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/md5/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：446
+
+qt/qtbase/src/3rdparty/pcre2/LICENCE.md
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/pcre2/LICENCE.md
+  方式：upstream original filename and text
+  字符数：4011
+
+qt/qtbase/src/3rdparty/pcre2/LICENSE-SLJIT
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/pcre2/LICENSE-SLJIT
+  方式：upstream original filename and text
+  字符数：1444
+
+qt/qtbase/src/3rdparty/pcre2/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/pcre2/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：1829
+
+qt/qtbase/src/3rdparty/rfc6234/LICENSE
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/rfc6234/LICENSE
+  方式：upstream original filename and text
+  字符数：1568
+
+qt/qtbase/src/3rdparty/rfc6234/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/rfc6234/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：660
+
+qt/qtbase/src/3rdparty/sha1/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/sha1/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：618
+
+qt/qtbase/src/3rdparty/sha3/BRG_ENDIAN_LICENSE
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/sha3/BRG_ENDIAN_LICENSE
+  方式：upstream original filename and text
+  字符数：645
+
+qt/qtbase/src/3rdparty/sha3/CC0_LICENSE
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/sha3/CC0_LICENSE
+  方式：upstream original filename and text
+  字符数：7013
+
+qt/qtbase/src/3rdparty/sha3/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/sha3/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：2321
+
+qt/qtbase/src/3rdparty/siphash/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/siphash/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：793
+
+qt/qtbase/src/3rdparty/tinycbor/LICENSE
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/tinycbor/LICENSE
+  方式：upstream original filename and text
+  字符数：1074
+
+qt/qtbase/src/3rdparty/tinycbor/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/tinycbor/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：685
+
+qt/qtbase/src/3rdparty/VulkanMemoryAllocator/LICENSE.txt
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/VulkanMemoryAllocator/LICENSE.txt
+  方式：upstream original filename and text
+  字符数：1099
+
+qt/qtbase/src/3rdparty/VulkanMemoryAllocator/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/VulkanMemoryAllocator/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：699
+
+qt/qtbase/src/3rdparty/wintab/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/wintab/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：602
+
+qt/qtbase/src/3rdparty/zlib/LICENSE
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/zlib/LICENSE
+  方式：upstream original filename and text
+  字符数：1465
+
+qt/qtbase/src/3rdparty/zlib/qt_attribution.json
+  来源：https://raw.githubusercontent.com/qt/qtbase/v6.12.0/src/3rdparty/zlib/qt_attribution.json
+  方式：upstream original filename and text
+  字符数：731
+
+qt/thirdparty/qtcore-attribution-doubleconversion.txt
+  来源：https://doc.qt.io/qt-6.12/qtcore-attribution-doubleconversion.html
+  方式：official Qt attribution page; text rendering
+  字符数：3392
+
+qt/thirdparty/qtcore-attribution-zlib.txt
+  来源：https://doc.qt.io/qt-6/qtcore-attribution-zlib.html
+  方式：official Qt attribution text
+  字符数：3203
+
+qt/thirdparty/qtgui-attribution-emoji-segmenter.txt
+  来源：https://doc.qt.io/qt-6.12/qtgui-attribution-emoji-segmenter.html
+  方式：official Qt attribution page; text rendering
+  字符数：12060
+
+qt/thirdparty/qtgui-attribution-harfbuzz-ng.txt
+  来源：https://doc.qt.io/qt-6.12/qtgui-attribution-harfbuzz-ng.html
+  方式：official Qt attribution page; text rendering
+  字符数：4356
+
+qt/thirdparty/qtgui-attribution-libpng.txt
+  来源：https://doc.qt.io/qt-6.12/qtgui-attribution-libpng.html
+  方式：official Qt attribution page; text rendering
+  字符数：7831
+
+qt/thirdparty/qtimageformats-attribution-libwebp.txt
+  来源：https://doc.qt.io/qt-6.12/qtimageformats-attribution-libwebp.html
+  方式：official Qt attribution page; text rendering
+  字符数：3288
+
+shiboken6-6.12.0.dist-info/licenses/LicenseRef-Qt-Commercial.txt
+  来源：.venv/Lib/site-packages/shiboken6-6.12.0.dist-info/licenses/LicenseRef-Qt-Commercial.txt
+  方式：installed component original text
+  字符数：470
+
+shiboken6-6.12.0.dist-info/METADATA
+  来源：.venv/Lib/site-packages/shiboken6-6.12.0.dist-info/METADATA
+  方式：installed component original text
+  字符数：2594
+
+本次未成功保存的 Qt 官方署名页面：
+----------------------------------
+以下记录是采集失败诊断，不是占位许可证；相同组件可能已通过以上原始源码路径取得真实许可及署名。
+尚不能仅凭这些已取得文件断言所有模块、平台可选代码和 imageformats 插件署名齐全；尤其 TIFF 插件的 libtiff 署名页面未取得。
+最终发行还须针对实际所带插件核对。
+https://doc.qt.io/qt-6.12/qtcore-attribution-forkfd.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtnetwork-attribution-psl-data.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtgui-attribution-xcb-xinput.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-pixman.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-android-native-style.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtcore-attribution-sha3-keccak.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtcore-attribution-siphash.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtgui-attribution-webgradients.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtcore-attribution-blake2.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtcore-attribution-md4.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtcore-attribution-pcre2-sljit.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtcore-attribution-md5.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-dejayvu.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-freetype-pcf.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtgui-attribution-icc-srgb-color-profile.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtgui-attribution-freetype.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtcore-attribution-sha3-endian.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtgui-attribution-opengl-headers.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtgui-attribution-freetype-bdf.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtcore-attribution-qeventdispatcher-cf.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtcore-attribution-rfc6234.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-vulkan-xml-spec.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtgui-attribution-wintab.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-freetype-zlib.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-rhi-miniengine-d3d12-mipmap.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-xserverhelper.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtgui-attribution-aglfn.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtcore-attribution-tlexpected.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtimageformats-attribution-libtiff.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtgui-attribution-cocoa-platform-plugin.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtcore-attribution-unicode-cldr.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtcore-attribution-pcre2.html
+  结果：页面返回，但超过读取窗口；未将不完整文本保存成许可证
+https://doc.qt.io/qt-6.12/qtgui-attribution-vulkanmemoryallocator.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-smooth-scaling-algorithm.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtcore-attribution-tinycbor.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtcore-attribution-unicode-character-database.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtcore-attribution-easing.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-d3d12memoryallocator.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-libjpeg.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtnetwork-attribution-libpsl.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-opengl-es2-headers.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtcore-attribution-tika-mimetypes.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-md4c.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtgui-attribution-grayraster.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtcore-attribution-sha1.html
+  结果：HTTP 403
+https://doc.qt.io/qt-6.12/qtcore-attribution-zlib.html
+  结果：HTTP 403
+
+其它组件来源证据：
+7-Zip：原 resources/7z/License.txt；版权所有人/年份、BSD 条款及 unRAR 限制均保留。
+FFmpeg：实际 Scoop apps/ffmpeg/9.0.2/LICENSE。
+已读取的 FFmpeg 发行说明原文标明版本 9.0.2-full_build-www.gyan.dev，License: GPL v3。
+发行说明给出的源码：https://github.com/FFmpeg/FFmpeg/commit/946fcce07b
+已读取的 Scoop manifest.json 给出的压缩包地址：
+https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-full_build.7z
+Scoop manifest 原始 SHA256：f0e46253c70dfe902bac915dfb4224f0cf1b7c6eeab9da2ccc9a5581f9a71b13
+这里只记录随包提供的许可与来源，未执行二进制或散列验证；未另建 README。
+
+父执行器补齐：
+qt/qtimageformats/src/3rdparty/libtiff/COPYRIGHT
+  原始来源：https://raw.githubusercontent.com/qt/qtimageformats/v6.12.0/src/3rdparty/libtiff/COPYRIGHT
+  结果：已取得实际上游许可原文（替代未成功的官方署名页面）。
+qt/qtimageformats/src/3rdparty/libtiff/qt_attribution.json
+  原始来源：https://raw.githubusercontent.com/qt/qtimageformats/v6.12.0/src/3rdparty/libtiff/qt_attribution.json
+  结果：已取得 libtiff 4.7.2 的上游署名与许可元数据。

@@ -16,9 +16,9 @@ KOMA 是一个**本地漫画/同人本整理工具**（GUI 桌面应用）。核
 
 ## 技术栈
 
-- **语言**：Python `>=3.12`（`.python-version` 为 3.14）
+- **语言**：Python `>=3.12,<3.16`（`.python-version` 为 3.14）
 - **依赖管理**：`uv`（src 布局，`pythonpath = "src"`）
-- **GUI**：Tkinter + `tkinterdnd2`（拖拽）
+- **GUI**：PySide6-Essentials / Qt Widgets，Fusion，原生 URL 路径拖放
 - **图像处理**：OpenCV、Pillow、`onnxruntime`（仅封面相似度查重需要）、`natsort`（自然排序）
 - **外部二进制**：FFmpeg（转换）、7-Zip（归档，缺失时回退 Python 原生 zip）
 - **安全删除**：`send2trash`（进回收站，非 `os.remove`）
@@ -56,7 +56,7 @@ uv run pyinstaller build.spec   # 打单文件 exe
 
 ```
 src/koma/
-├── main.py              # 入口：启动 TkinterDnD + KomaGUI
+├── main.py              # 唯一入口：加载配置/日志后惰性启动 Qt
 ├── config.py            # 配置模型：GlobalConfig / ConfigManager / 各 *Config dataclass / TOML 模版
 ├── utils.py             # 全局 logger（logging.getLogger("koma")）
 ├── core/                # 业务逻辑（无 GUI 依赖，可独立测试）
@@ -67,18 +67,20 @@ src/koma/
 │   ├── command_generator.py # CommandGenerator：生成 FFmpeg 命令行参数（_opts_avif 等）
 │   ├── deduplicator.py      # Deduplicator / DuplicateItem：文件名正则 + 封面相似度查重
 │   ├── binder.py            # Binder：合集装订（合并/重命名/归档）
-│   └── archive.py           # ArchiveHandler：7-Zip / 原生 zip 归档与解压
-├── ui/                  # Tkinter GUI（Tab 结构）
-│   ├── app.py               # KomaGUI 主窗口
-│   ├── base_tab.py          # Tab 基类（含 safe_update_status 跨线程封装）
-│   ├── scan_tab.py          # 扫描清理 Tab
-│   ├── convert_tab.py       # 格式转换 Tab
-│   ├── rename_tab.py        # 重命名 Tab
-│   ├── dedupe_tab.py        # 查重 Tab
-│   ├── dedupe_window.py     # 查重结果窗口
-│   ├── binder_tab.py        # 合集装订 Tab
-│   ├── settings.py          # 设置对话框
-│   └── utils.py             # UI 字体/文本辅助
+│   ├── archive.py           # ArchiveHandler / ExtractResult：安全归档与成员映射
+│   ├── task.py              # GUI 无关的事件、取消、审核与结果契约
+│   ├── operations.py        # 独占配置快照的五工具操作服务
+│   ├── cleanup.py           # 清理候选分析/审核数据和安全归档发布
+│   ├── selection.py         # 实体合并、最新项策略及跨组删除保护
+│   └── workflow/            # 严格定义/原子存储/源保护执行器/节点适配
+├── qt/                  # 唯一桌面界面
+│   ├── app.py               # MainWindow / launch
+│   ├── tasks.py             # 唯一持久 QThread 文件任务串行调度
+│   ├── forms.py             # 工具与工作流共用参数表单
+│   ├── widgets.py           # 原生路径/共享候选模型/缩略图/队列日志
+│   ├── preview.py           # 后台 QImage / 主线程 QPixmap 预览
+│   ├── pages/               # 工作流、五工具与设置/关于
+│   └── workflow/            # 单链图元、事务编辑及统一撤销栈
 └── resources/           # 内置资源：7z/、onnx/（模型）、wechat_qrcode/、koma.ico
 ```
 
@@ -88,12 +90,12 @@ src/koma/
 
 ## 架构约定
 
-- **core 与 ui 分离**：`core/*` 不依赖 Tkinter，只做纯逻辑，因此可被 `tests/` 直接单测。改业务逻辑时优先在 `core/` 改，UI 只负责调用与展示。
+- **core 与 Qt 分离**：`core/*` 不依赖 Qt，只做纯逻辑，单测保持 GUI-free；界面通过 TaskManager → OperationService/WorkflowRunner 调用。
 - **配置经 `GlobalConfig` 传递**：各 core 类在 `__init__` 接收对应 `*Config`（如 `ExtensionsConfig`、`ConverterConfig`、`ScannerConfig`、`DeduplicatorConfig`），不要直接读全局单例。
 - **顺序一律用 `natsorted`**：图片/文件排序用 `natsort.natsorted`（自然序，`2 < 10`），不要用裸 `sorted`。
-- **删除用 `send2trash`**：不要直接 `os.remove` / `shutil.rmtree` 用户文件。
+- **删除边界**：独立工具用户文件用 `send2trash`；工作流只允许在本次拥有、无链接的独占副本根内直接删除，拒绝根本身及外部路径。
 - **外部二进制惰性/容错**：FFmpeg、7-Zip 可能缺失，代码需有回退与 `logger.warning`（见 `ArchiveHandler._find_7z`）。
-- **重型依赖惰性导入**：`onnxruntime` 只能在真正用到时导入（见 `Deduplicator._init_onnx`）。`core/__init__.py` 聚合导出了所有 core 类，而 `ui/app.py` 会经 `dedupe_tab → dedupe_window → koma.core` 间接导入，**顶层 import 会让每次启动白付约 0.22s**，即使从不使用查重。
+- **重型依赖惰性导入**：`onnxruntime` 只能在真正用到封面查重时导入；工作流在复制前准备模型，初始化失败不处理来源。
 - **日志用项目 logger**：`from koma.utils import logger` 或 `logging.getLogger(__name__)`，不要在库代码里 `print`（ruff T20 会拦）。
 - **注释/文档用中文**：现有代码注释、docstring、UI 文案均为中文，保持一致。
 
@@ -116,7 +118,7 @@ src/koma/
 
 ## 测试与覆盖率
 
-- 覆盖率**故意排除** `main.py`、`utils.py`、`__init__.py`、`ui/*`（见 `pyproject.toml`
+- 覆盖率**故意排除** `main.py`、`utils.py`、`__init__.py`、`qt/*`（见 `pyproject.toml`
   的 `[tool.coverage.run] omit`）——不要为这些文件补测试或标记缺失。
 - `conftest.py` 提供 fixture：`global_config`、`ext_config`、`scanner_config`、
   `converter_config`、`dedupe_config`、`mock_image_processor`。
@@ -154,5 +156,5 @@ src/koma/
 1. `uv run ruff check .` 与 `uv run ruff format --check .` 均通过
 2. `uv run pytest` 全绿，且 `core/` 的新行为有新测试
 3. 若改动了文件删除/重命名/移动/覆盖逻辑：走查失败路径，确认不会残留导致数据丢失的状态
-4. 若改动了 UI 的 `_run_thread`：确认没有从后台线程直接碰 Tkinter
+4. Qt worker 不访问控件；关闭等待审核/文件事务安全结束，不在 GUI 线程 wait/join，不强杀子进程。
 5. 若新增了 `.md`：确认语言标注为 `python` / `py` 的代码围栏符合 ruff 格式

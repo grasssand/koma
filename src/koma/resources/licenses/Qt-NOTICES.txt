@@ -1,0 +1,84 @@
+Koma 所用 Qt / Qt for Python 许可与源码说明
+========================================
+
+本目录包含实际取得的许可证原文和第三方署名，不以 Koma 自身的 MIT
+许可证替代任何依赖项许可证。各文件的来源见 Qt-SOURCE-EVIDENCE.txt。
+
+Qt / PySide6 / Shiboken6
+----------------------
+本次采集所依据的安装包为 PySide6_Essentials 6.12.0 和 shiboken6 6.12.0。
+两者安装包 METADATA 声明的开源许可选项均为：
+LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only。
+原始 METADATA 及安装包实际附带的 licenses/ 文件均按原文件名保存。
+安装包的 licenses/ 中只提供 LicenseRef-Qt-Commercial.txt；保留该文件
+不表示 Koma 或使用者获得了商业授权，也不排除 METADATA 声明的开源选项。
+
+Koma 对适用的 Qt、PySide6、Shiboken6 动态运行库采用 LGPLv3 开源许可选项。
+Qt 和 Qt for Python 为 The Qt Company Ltd. 及其贡献者的作品；第三方部分
+保留各自著作权人、许可和例外条款，不能一概视为 LGPL 或 Koma 的 MIT 代码。
+
+完整 GNU LGPLv3 和它引用的 GNU GPLv3 原文位于：
+  qt/LICENSES/LGPL-3.0-only.txt
+  qt/LICENSES/GPL-3.0-only.txt
+另保留 GPLv2 和上游 Qt GPL exception 原文：
+  qt/LICENSES/GPL-2.0-only.txt
+  qt/LICENSES/Qt-GPL-exception-1.0.txt
+Qt GPL exception 仅适用于上游明确赋予该例外的文件，不是全部 Qt 代码的
+通用链接例外，也不是对 LGPLv3 义务的替代。
+
+修改、替换及重新链接
+--------------------
+Qt / PySide6 / Shiboken6 在运行时以独立的动态库 / Python 扩展模块加载。
+在相应 LGPL 条款下，使用者可以取得这些库的对应源码，修改、重新编译，
+并将应用与接口兼容的修改版本重新组合或重新链接。为调试这些库的修改而
+进行的逆向工程不受 Koma 自身许可的限制。具体条件以随附 LGPLv3 和 GPLv3
+原文为准，包括适用时所需的对应应用代码、构建材料和安装信息。
+
+对于 PyInstaller 单文件发行形式，动态依赖会在运行时解包；将 DLL 放在
+EXE 旁边不一定会替换解包的库。使用修改版本的可行路径是取得 Koma 的
+应用源码与构建配置，在构建环境安装接口兼容的修改版 PySide6/Shiboken6/Qt，
+再运行应用或重新打包；不得通过发行条款或技术措施剥夺上述重新组合权利。
+本说明提供上游源码位置，不将“附上网址”宣称为已完成所有源码交付义务。
+
+对应 6.12.0 版本的 Qt 项目源码位置：
+  https://code.qt.io/cgit/pyside/pyside-setup.git/?h=v6.12.0
+  https://code.qt.io/cgit/qt/qtbase.git/?h=v6.12.0
+  https://code.qt.io/cgit/qt/qtsvg.git/?h=v6.12.0
+  https://code.qt.io/cgit/qt/qtimageformats.git/?h=v6.12.0
+  https://download.qt.io/official_releases/QtForPython/pyside6/
+  https://download.qt.io/official_releases/qt/6.12/6.12.0/submodules/
+本目录许可证原文另从上述项目的官方 GitHub 镜像、相同 v6.12.0 标签取得；
+逐文件原始 URL 记录于 Qt-SOURCE-EVIDENCE.txt。
+
+第三方组件
+----------
+qt/qtbase/src/3rdparty/ 下保留了实际取得的上游许可证和 qt_attribution.json
+原文；JSON 包含组件版本、著作权、许可标识、适用模块和源码位置。
+qt/LICENSES/ 下保留相应完整许可文本，包括 CC0、FreeType、Unicode、MIT、
+BSD、PNG、MPL、Wintab、Khronos 等上游提供的条款。
+qt/thirdparty/ 下是实际取得的 Qt 官方组件署名页面的文字版，含原始来源 URL
+及页面提供的许可证文字。FreeType 的原始署名和许可见 freetype/ 子目录；
+本软件的字体渲染可能使用 FreeType 项目代码（www.freetype.org）。
+此目录也包含源代码中可选组件的许可备份；文件存在本身不表示每一可选组件
+都被打入 Koma。已取得文件的范围及未取得的来源明确列于来源记录，不能将
+本目录视为未经产物核对的完整 SBOM 或合规认证。
+
+另行随附的工具
+--------------
+7zip/License.txt 原样来自 Koma 已有的 resources/7z/License.txt，保留其
+LGPL、BSD 和 unRAR 限制说明。完整 LGPL 2.1 原文另见
+qt/LICENSES/LGPL-2.1-or-later.txt。7-Zip 项目及源码：https://www.7-zip.org/ 。
+这些条款与 Qt 的许可证分别适用。
+
+ffmpeg/LICENSE 原样来自本机实际安装的 Scoop FFmpeg 9.0.2 full_build，
+为该发行包提供的完整 GPLv3 原文。其发行说明标明：
+  Version: 9.0.2-full_build-www.gyan.dev
+  License: GPL v3
+  Source Code: https://github.com/FFmpeg/FFmpeg/commit/946fcce07b
+对应取得来源：
+  https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-full_build.7z
+该文件只说明上述实际取得的 FFmpeg 发行包，不将其误称为 LGPL-only；
+不包含 FFmpeg 可执行文件的 Lite 发行版不因保留许可说明而额外捆绑 FFmpeg。
+若 Full 构建改用其它 FFmpeg 发行包，须以实际所用包的许可、配置、第三方
+声明及对应源码重新核对；此处未将一个 GPL 文件宣称为全部外部编解码库的
+完整许可证集合。

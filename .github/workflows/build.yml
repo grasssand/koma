@@ -60,18 +60,36 @@ jobs:
       env:
         BUILD_WITH_FFMPEG: "false"
       run: |
-        uv run pyinstaller build.spec --clean --noconfirm
+        uv run --with "pyinstaller>=6.22,<6.23" pyinstaller build.spec --clean --noconfirm
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         New-Item -ItemType Directory -Force -Path "staging/Lite"
         Move-Item -Path "dist/Koma.exe" -Destination "staging/Lite/Koma.exe"
+
+    - name: Smoke actual staged Lite EXE
+      timeout-minutes: 20
+      run: uv run --with pywinauto python scripts/exe_smoke.py --exe staging/Lite/Koma.exe --variant lite --artifacts smoke-artifacts/Lite
 
     - name: Build Full Version (With FFmpeg)
       env:
         BUILD_WITH_FFMPEG: "true"
       run: |
         Remove-Item -Path "dist" -Recurse -ErrorAction SilentlyContinue
-        uv run pyinstaller build.spec --clean --noconfirm
+        uv run --with "pyinstaller>=6.22,<6.23" pyinstaller build.spec --clean --noconfirm
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         New-Item -ItemType Directory -Force -Path "staging/Full"
         Move-Item -Path "dist/Koma.exe" -Destination "staging/Full/Koma.exe"
+
+    - name: Smoke actual staged Full EXE
+      timeout-minutes: 20
+      run: uv run --with pywinauto python scripts/exe_smoke.py --exe staging/Full/Koma.exe --variant full --artifacts smoke-artifacts/Full
+
+    - name: Upload real EXE acceptance evidence
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: Koma-EXE-Smoke-Evidence
+        path: smoke-artifacts/
+        if-no-files-found: warn
 
     - name: Package Application
       id: package
