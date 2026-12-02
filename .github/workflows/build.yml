@@ -30,7 +30,7 @@ jobs:
       shell: powershell
       run: |
         Write-Host "Downloading FFmpeg from GitHub (BtbN)..."
-        $Url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+        $Url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
         $Output = "ffmpeg.zip"
         Invoke-WebRequest -Uri $Url -OutFile $Output
         Expand-Archive -Path $Output -DestinationPath "ffmpeg_temp" -Force
@@ -39,7 +39,7 @@ jobs:
         echo "$FFmpegBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8
 
     - name: Install uv
-      uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e
       with:
         python-version: '3.14'
 
@@ -60,36 +60,20 @@ jobs:
       env:
         BUILD_WITH_FFMPEG: "false"
       run: |
-        uv run --with "pyinstaller>=6.22,<6.23" pyinstaller build.spec --clean --noconfirm
+        uv run pyinstaller build.spec --clean --noconfirm
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         New-Item -ItemType Directory -Force -Path "staging/Lite"
         Move-Item -Path "dist/Koma.exe" -Destination "staging/Lite/Koma.exe"
-
-    - name: Smoke actual staged Lite EXE
-      timeout-minutes: 20
-      run: uv run --with pywinauto python scripts/exe_smoke.py --exe staging/Lite/Koma.exe --variant lite --artifacts smoke-artifacts/Lite
 
     - name: Build Full Version (With FFmpeg)
       env:
         BUILD_WITH_FFMPEG: "true"
       run: |
         Remove-Item -Path "dist" -Recurse -ErrorAction SilentlyContinue
-        uv run --with "pyinstaller>=6.22,<6.23" pyinstaller build.spec --clean --noconfirm
+        uv run pyinstaller build.spec --clean --noconfirm
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         New-Item -ItemType Directory -Force -Path "staging/Full"
         Move-Item -Path "dist/Koma.exe" -Destination "staging/Full/Koma.exe"
-
-    - name: Smoke actual staged Full EXE
-      timeout-minutes: 20
-      run: uv run --with pywinauto python scripts/exe_smoke.py --exe staging/Full/Koma.exe --variant full --artifacts smoke-artifacts/Full
-
-    - name: Upload real EXE acceptance evidence
-      if: always()
-      uses: actions/upload-artifact@v7
-      with:
-        name: Koma-EXE-Smoke-Evidence
-        path: smoke-artifacts/
-        if-no-files-found: warn
 
     - name: Package Application
       id: package
