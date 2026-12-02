@@ -73,7 +73,7 @@ src/koma/
 │   ├── cleanup.py           # 清理候选分析/审核数据和安全归档发布
 │   ├── selection.py         # 实体合并、最新项策略及跨组删除保护
 │   └── workflow/            # 严格定义/原子存储/源保护执行器/节点适配
-├── qt/                  # 唯一桌面界面
+├── ui/                  # 唯一桌面界面
 │   ├── app.py               # MainWindow / launch
 │   ├── tasks.py             # 唯一持久 QThread 文件任务串行调度
 │   ├── forms.py             # 工具与工作流共用参数表单
@@ -81,7 +81,7 @@ src/koma/
 │   ├── preview.py           # 后台 QImage / 主线程 QPixmap 预览
 │   ├── pages/               # 工作流、五工具与设置/关于
 │   └── workflow/            # 单链图元、事务编辑及统一撤销栈
-└── resources/           # 内置资源：7z/、onnx/（模型）、wechat_qrcode/、koma.ico
+└── resources/           # 内置资源：7z/、onnx/（模型）、licenses/、koma.ico
 ```
 
 `tests/` 与 `core/` 模块基本一一对应：`conftest.py`、`test_scanner.py`、`test_converter.py`、
@@ -101,24 +101,19 @@ src/koma/
 
 ## 过滤规则语义
 
-- **`system_junk`**（系统垃圾文件）：显式列出的名字**优先于一切判断**，即使扩展名在支持列表里
-  也判为垃圾（见 `Scanner._is_junk`）。命中的**目录**会被整体列为待清理项并跳过递归
-  （如 `__MACOSX`），因此不要往里塞正常目录名。
-- **`misc_whitelist`**（杂项白名单）：优先级低于 `system_junk`，用于保留 `comicinfo.xml`、
-  `readme.txt` 这类非图片但需要保留的文件。
-- **`qr_whitelist`**（二维码白名单）：按二维码 URL 的 **host 域名**匹配（主域或子域），
-  **不是子串匹配**（见 `ImageProcessor._is_whitelisted`）。子串匹配会误放行
+- `misc_whitelist` 按完整文件名、不区分大小写匹配，保留 `comicinfo.xml`、`readme.txt` 等非图片文件。
+- 扫描清理只在目录/归档内容内按图片扩展名和 `misc_whitelist` 判断文件：非图片且不在白名单中的文件为垃圾。目录不因名称被整体判垃圾；归档格式由扫描选项单独处理。普通重命名、转换、装订和归档打包不应用这条清理规则。
+- 已有配置中的旧 `system_junk` 键会被忽略；新配置不再写出该键。
+- **`qr_whitelist`**（二维码白名单）：按二维码 URL 的 **host 域名**匹配（主域或子域），**不是子串匹配**（见 `ImageProcessor._is_whitelisted`）。子串匹配会误放行
   `https://notpixiv.net/ad` 和 `https://evil.com/?ref=qq.com` 这类绕过，别改回去。
-  该列表有**三处副本**：`config.py` 的 `ScannerConfig` 默认值、`config.example.toml`、
+  该列表有**三处副本**：`config.py` 的 `ScannerConfig` 默认值、`config.toml.example`、
   用户的 `config.toml`（后者会覆盖前者，改默认值对已存在配置文件的环境不生效）。
   `tests/test_config.py` 有防漂移用例，改动务必同步。
-- 两者都是**按文件名小写全等匹配**，不是 glob/正则。
-- 未命中任何规则且扩展名不在支持列表里的文件，一律判为杂项 —— 新增支持格式时记得同步
-  `[extensions]` 配置。
+- 图片扩展名由 `[extensions].convert` 与 `[extensions].passthrough` 共同定义；新增格式时检查设置与示例文件。
 
 ## 测试与覆盖率
 
-- 覆盖率**故意排除** `main.py`、`utils.py`、`__init__.py`、`qt/*`（见 `pyproject.toml`
+- 覆盖率**故意排除** `main.py`、`utils.py`、`__init__.py`、`ui/*`（见 `pyproject.toml`
   的 `[tool.coverage.run] omit`）——不要为这些文件补测试或标记缺失。
 - `conftest.py` 提供 fixture：`global_config`、`ext_config`、`scanner_config`、
   `converter_config`、`dedupe_config`、`mock_image_processor`。
