@@ -85,8 +85,8 @@ for filename in (
     "onnx/mobilenet_v3_small_features.onnx.data",
     "koma.ico",
     "licenses/Qt-NOTICES.txt",
-    "licenses/qt/LICENSES/LGPL-3.0-only.txt",
-    "licenses/qt/LICENSES/GPL-3.0-only.txt",
+    "licenses/THIRD-PARTY-NOTICES.txt",
+    "licenses/Qt-SOURCE-EVIDENCE.txt",
 ):
     if not (RESOURCES / filename).is_file() or not (RESOURCES / filename).stat().st_size:
         raise RuntimeError(f"构建资源缺失或为空：{RESOURCES / filename}")
