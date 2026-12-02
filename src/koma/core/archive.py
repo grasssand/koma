@@ -6,6 +6,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -20,6 +22,45 @@ from koma.core.task import TaskCancelled, TaskControl
 
 logger = logging.getLogger(__name__)
 
+_EXTRACT_CLEANUP_LOCK = threading.Lock()
+_LAST_EXTRACT_CLEANUP = 0.0
+_EXTRACT_WORKSPACE_MAX_AGE = 30 * 24 * 60 * 60
+
+
+def cleanup_stale_extract_workspaces(
+    now: float | None = None, *, root: Path | None = None
+) -> int:
+    """删除超过七天的本工具中断解压目录；系统临时目录每日最多巡检一次。"""
+    global _LAST_EXTRACT_CLEANUP
+    current = time.time() if now is None else now
+    with _EXTRACT_CLEANUP_LOCK:
+        periodic = root is None
+        if periodic and current - _LAST_EXTRACT_CLEANUP < 24 * 60 * 60:
+            return 0
+        scan_root = Path(tempfile.gettempdir() if root is None else root)
+        if not scan_root.is_dir() or scan_root.is_symlink() or scan_root.is_junction():
+            return 0
+        scan_root = scan_root.resolve()
+        removed = 0
+        try:
+            for path in scan_root.glob("koma_extract_*"):
+                try:
+                    if path.is_symlink() or path.is_junction() or not path.is_dir():
+                        continue
+                    if path.parent.resolve() != scan_root:
+                        continue
+                    if current - path.stat().st_mtime < _EXTRACT_WORKSPACE_MAX_AGE:
+                        continue
+                    shutil.rmtree(path)
+                    removed += 1
+                except OSError as error:
+                    logger.debug("无法清理过期解压目录 %s: %s", path, error)
+        finally:
+            if periodic:
+                _LAST_EXTRACT_CLEANUP = current
+        return removed
+
+
 type CompressionLevel = Literal["normal", "store"]
 
 
@@ -27,6 +68,7 @@ type CompressionLevel = Literal["normal", "store"]
 class ExtractResult:
     root: Path
     members: dict[str, Path]
+    workspace: Path | None = None
 
 
 class ArchiveHandler:
@@ -86,6 +128,8 @@ class ArchiveHandler:
         if any(self._is_link(p) for p in (output_root, *output_root.parents)):
             raise RuntimeError("解压工作区不能是链接目录")
         output_root.mkdir(parents=True, exist_ok=True)
+        cleanup_stale_extract_workspaces(root=output_root)
+        cleanup_stale_extract_workspaces()
         workspace = Path(tempfile.mkdtemp(prefix="koma_extract_", dir=output_root))
         container_dir = workspace / archive_path.stem
         try:
@@ -108,11 +152,7 @@ class ArchiveHandler:
             # 不跟随链接，也不允许提取结果逃离独占工作区。
             for _ in self._iter_files(container_dir, control=control):
                 pass
-            items = [
-                x
-                for x in container_dir.iterdir()
-                if x.name.lower() not in self.config.system_junk
-            ]
+            items = list(container_dir.iterdir())
             root = container_dir
             if (
                 unwrap_single_directory
@@ -123,7 +163,7 @@ class ArchiveHandler:
                 root = items[0]
             if control:
                 control.checkpoint()
-            return ExtractResult(root.resolve(), members)
+            return ExtractResult(root.resolve(), members, workspace)
         except TaskCancelled:
             shutil.rmtree(workspace)
             raise
@@ -138,94 +178,125 @@ class ArchiveHandler:
         fmt: str = "zip",
         level: CompressionLevel = "normal",
         *,
-        include_system_junk: bool = False,
+        include_directories: bool = False,
         control: TaskControl | None = None,
     ) -> bool:
-        """
-        打包目录
-        Args:
-            fmt: zip, cbz, 7z, cb7
-            level: "store" (仅存储) 或 "normal" (标准压缩)
-        """
+        """打包目录，不按系统垃圾名称过滤成员。"""
         if control:
             control.checkpoint()
-        # 格式映射
-        if fmt == "cbz":
-            real_fmt = "zip"
-        elif fmt == "cb7":
-            real_fmt = "7z"
-        else:
-            real_fmt = fmt
-
-        # 解析压缩等级参数
+        real_fmt = {"cbz": "zip", "cb7": "7z"}.get(fmt, fmt)
         compression_arg = self._resolve_level(level)
-
-        # 执行打包
         if self.seven_zip:
             return self._pack_7z(
                 source_dir,
                 output_path,
                 real_fmt,
                 compression_arg,
-                include_system_junk=include_system_junk,
                 control=control,
             )
-
         if real_fmt == "7z":
             logger.error("未找到 7-Zip，无法创建 .7z/.cb7 格式归档")
             return False
-
         logger.info(f"使用 Python 原生打包: {output_path.name} (Level: {level})")
         return self._pack_zipfile(
             source_dir,
             output_path,
             compression_arg,
-            include_system_junk=include_system_junk,
+            include_directories=include_directories,
             control=control,
         )
+
+    @staticmethod
+    def _read_cover_image(stream, *, control: TaskControl | None = None) -> Image.Image:
+        """解码并脱离来源流，保留 EXIF；取消时释放已复制的图片。"""
+        with Image.open(stream) as source:
+            source.load()
+            if control:
+                control.checkpoint()
+            image = source.copy()
+            try:
+                if control:
+                    control.checkpoint()
+            except TaskCancelled:
+                image.close()
+                raise
+            return image
 
     def extract_cover(
         self, archive_path: Path, *, control: TaskControl | None = None
     ) -> Image.Image | None:
-        """从归档文件中提取封面"""
+        """按自然顺序读取首张可解码图片；返回值由调用者关闭，不写出成员。"""
         if control:
             control.checkpoint()
         if archive_path.suffix.lower() in [".zip", ".cbz"]:
             try:
                 with zipfile.ZipFile(archive_path, "r") as zf:
                     images = []
-                    for name in zf.namelist():
+                    for info in zf.infolist():
                         if control:
                             control.checkpoint()
                         if (
-                            not name.endswith("/")
-                            and Path(name).suffix.lower()
+                            not info.is_dir()
+                            and Path(info.filename).suffix.lower()
                             in self.config.all_supported_img
                         ):
-                            images.append(name)
-                    images = natsorted(images)
-                    if images:
-                        with zf.open(images[0]) as f:
-                            image = Image.open(f).copy()
+                            if not self._is_safe_member(
+                                archive_path.parent.resolve(), info.filename
+                            ) or stat.S_ISLNK(info.external_attr >> 16):
+                                logger.warning(
+                                    "跳过不安全的封面成员 %s: %s",
+                                    archive_path,
+                                    info.filename,
+                                )
+                                continue
+                            images.append(info)
+                    for info in natsorted(images, key=lambda entry: entry.filename):
                         if control:
                             control.checkpoint()
-                        return image
+                        try:
+                            with zf.open(info) as stream:
+                                return self._read_cover_image(stream, control=control)
+                        except TaskCancelled:
+                            raise
+                        except Exception as e:
+                            if control:
+                                control.checkpoint()
+                            logger.warning(
+                                "无法读取封面候选 %s [%s]: %s",
+                                archive_path,
+                                info.filename,
+                                e,
+                            )
+                    logger.warning("归档没有可解码封面: %s", archive_path)
+                    return None
             except TaskCancelled:
                 raise
             except Exception as e:
-                logger.debug(f"原生 zipfile 提取封面失败 {archive_path.name}: {e}")
+                if control:
+                    control.checkpoint()
+                logger.warning("原生 ZIP 提取封面失败 %s: %s", archive_path, e)
 
         if not self.seven_zip:
+            logger.warning("无法读取归档封面，缺少 7-Zip: %s", archive_path)
             return None
 
         try:
             if control:
                 control.checkpoint()
-            list_cmd = [self.seven_zip, "l", "-slt", str(archive_path)]
+            list_cmd = [
+                self.seven_zip,
+                "l",
+                "-slt",
+                "-ba",
+                "-sccUTF-8",
+                "--",
+                str(archive_path.resolve()),
+            ]
             list_res = subprocess.run(
                 list_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 errors="ignore",
                 creationflags=self._get_creation_flags(),
             )
@@ -233,6 +304,7 @@ class ArchiveHandler:
                 control.checkpoint()
 
             if list_res.returncode != 0:
+                logger.warning("7-Zip 无法列出封面候选: %s", archive_path)
                 return None
 
             paths = []
@@ -240,7 +312,15 @@ class ArchiveHandler:
                 if control:
                     control.checkpoint()
                 if line.startswith("Path = "):
-                    paths.append(line.split(" = ", 1)[1])
+                    name = line.split(" = ", 1)[1]
+                    if self._is_safe_member(
+                        archive_path.parent.resolve(), name.replace("\\", "/")
+                    ):
+                        paths.append(name)
+                    else:
+                        logger.warning(
+                            "跳过不安全的封面成员 %s: %s", archive_path, name
+                        )
 
             images = natsorted(
                 [
@@ -251,27 +331,55 @@ class ArchiveHandler:
             )
 
             if not images:
+                logger.warning("归档没有可解码封面: %s", archive_path)
                 return None
 
-            target_file = images[0]
-
-            ext_cmd = [self.seven_zip, "e", str(archive_path), target_file, "-so"]
-            ext_res = subprocess.run(
-                ext_cmd, capture_output=True, creationflags=self._get_creation_flags()
-            )
-            if control:
-                control.checkpoint()
-
-            if ext_res.returncode == 0 and ext_res.stdout:
-                image = Image.open(io.BytesIO(ext_res.stdout)).copy()
+            for target_file in images:
                 if control:
                     control.checkpoint()
-                return image
+                # 禁用通配符并通过包含参数传入字面成员名，避免开关/列表文件歧义。
+                ext_cmd = [
+                    self.seven_zip,
+                    "e",
+                    "-so",
+                    "-spd",
+                    "-ssc",
+                    "-r-",
+                    f"-i!{target_file}",
+                    "--",
+                    str(archive_path.resolve()),
+                ]
+                try:
+                    ext_res = subprocess.run(
+                        ext_cmd,
+                        capture_output=True,
+                        creationflags=self._get_creation_flags(),
+                    )
+                    if control:
+                        control.checkpoint()
+                    if ext_res.returncode != 0 or not ext_res.stdout:
+                        logger.warning(
+                            "7-Zip 无法读取封面候选 %s [%s]", archive_path, target_file
+                        )
+                        continue
+                    with io.BytesIO(ext_res.stdout) as stream:
+                        return self._read_cover_image(stream, control=control)
+                except TaskCancelled:
+                    raise
+                except Exception as e:
+                    if control:
+                        control.checkpoint()
+                    logger.warning(
+                        "无法读取封面候选 %s [%s]: %s", archive_path, target_file, e
+                    )
+            logger.warning("归档没有可解码封面: %s", archive_path)
 
         except TaskCancelled:
             raise
         except Exception as e:
-            logger.debug(f"7-Zip 提取封面失败 {archive_path.name}: {e}")
+            if control:
+                control.checkpoint()
+            logger.warning("7-Zip 提取封面失败 %s: %s", archive_path, e)
 
         return None
 
@@ -408,7 +516,6 @@ class ArchiveHandler:
         fmt: str,
         mx_level: int,
         *,
-        include_system_junk: bool = False,
         control: TaskControl | None = None,
     ) -> bool:
         output_path = output_path.resolve()
@@ -419,12 +526,6 @@ class ArchiveHandler:
             logger.error(f"无法完整读取打包目录: {e}")
             return False
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        exclude_args = (
-            []
-            if include_system_junk
-            else [f"-xr!{name}" for name in self.config.system_junk]
-        )
-
         cmd = [
             self.seven_zip,
             "a",
@@ -435,7 +536,6 @@ class ArchiveHandler:
             "-mmt=on",
             "-bsp0",
             "-bso0",
-            *exclude_args,
         ]
         if control:
             control.checkpoint()
@@ -450,20 +550,17 @@ class ArchiveHandler:
         output_path: Path,
         zip_method: int,
         *,
-        include_system_junk: bool = False,
+        include_directories: bool = False,
         control: TaskControl | None = None,
     ) -> bool:
         try:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(output_path, "w", zip_method) as zf:
                 for file_path in self._iter_files(
-                    source_dir, include_directories=include_system_junk, control=control
+                    source_dir,
+                    include_directories=include_directories,
+                    control=control,
                 ):
-                    if not include_system_junk and any(
-                        part.lower() in self.config.system_junk
-                        for part in file_path.relative_to(source_dir).parts
-                    ):
-                        continue
                     zf.write(file_path, file_path.relative_to(source_dir))
             if control:
                 control.checkpoint()

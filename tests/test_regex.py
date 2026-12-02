@@ -52,10 +52,6 @@ def test_regex_extraction(filename, expected):
     regex = re.compile(DEFAULT_COMIC_REGEX)
     match = regex.search(filename)
 
-    if expected is None:
-        assert match is None
-        return
-
     assert match is not None, f"正则未能匹配文件名: {filename}"
 
     groups = match.groupdict()

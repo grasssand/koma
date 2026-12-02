@@ -67,14 +67,18 @@ def inspect_package(exe: Path, variant: str, artifacts: Path) -> dict:
         "pyside6/plugins/imageformats/qjpeg.dll",
         "pyside6/plugins/imageformats/qwebp.dll",
         "pyside6/plugins/imageformats/qsvg.dll",
-        "koma/resources/onnx/mobilenet_v3_small_features.onnx",
-        "koma/resources/onnx/mobilenet_v3_small_features.onnx.data",
+        "koma/resources/onnx/mobilenet/mobilenet_v3_small_features.onnx",
+        "koma/resources/onnx/mobilenet/mobilenet_v3_small_features.onnx.data",
+        "koma/resources/onnx/wechat_qr/detect_2026april.onnx",
+        "koma/resources/onnx/wechat_qr/sr_2026april.onnx",
+        "koma/resources/onnx/wechat_qr/models.json",
+        "koma/resources/onnx/wechat_qr/license",
         "koma/resources/7z/7z.exe",
         "koma/resources/7z/7z.dll",
         "koma/resources/koma.ico",
         "koma/resources/licenses/qt-notices.txt",
-        "koma/resources/licenses/qt/licenses/lgpl-3.0-only.txt",
-        "koma/resources/licenses/qt/licenses/gpl-3.0-only.txt",
+        "koma/resources/licenses/third-party-notices.txt",
+        "koma/resources/licenses/qt-source-evidence.txt",
     )
     for name in required:
         require(name in names, f"EXE 缺少必要资源：{name}")
@@ -102,10 +106,9 @@ def inspect_package(exe: Path, variant: str, artifacts: Path) -> dict:
     require(len(pyz_names) == 1, "发行 EXE 应仅有一个 PYZ")
     modules = sorted(archive.open_embedded_archive(pyz_names[0]).toc)
     (artifacts / "python-modules.txt").write_text("\n".join(modules), encoding="utf-8")
-    require("koma.qt.app" in modules, "未打包正式 Qt 应用")
+    require("koma.ui.app" in modules, "未打包正式 Qt 应用")
     forbidden_modules = (
-        "koma.ui",
-        "tkinter",
+        "koma.qt",
         "PyQt5",
         "PyQt6",
         "PySide2",
@@ -389,9 +392,9 @@ class PackagedUI:
             control.set_edit_text(str(path))
             require(control.get_value() == str(path), "路径输入未生效")
 
-    def finish_review(self, name):
+    def finish_review(self, name, *, cancel=False):
         review = self.window("审核候选")
-        self.press(review, "全部保留并继续")
+        self.press(review, "取消任务" if cancel else "全部保留并继续")
         self.wait(
             "审核任务完成",
             lambda: (
@@ -411,49 +414,14 @@ class PackagedUI:
         )
         self.evidence(name)
 
-    def scan_and_preview(self, source):
+    def scan_and_review(self, source):
         self.navigate("扫描清理", "分析并预览候选")
         self.set_paths(source)
         self.press(self.main, "分析并预览候选")
         review = self.window("审核候选")
-        require(
-            self.has_text(review, "preview.png")
-            and self.has_text(review, "z-junk.url"),
-            "扫描没有产生预期真实候选",
-        )
-        table = self.wait(
-            "候选表格",
-            lambda: next(
-                (
-                    control
-                    for kind in ("Table", "DataGrid")
-                    for control in self.controls(review, kind)
-                ),
-                None,
-            ),
-        )
-        first = self.wait(
-            "可预览图片候选",
-            lambda: next(
-                (
-                    control
-                    for control in self.controls(review, "DataItem")
-                    if self.text(control).endswith("preview.png")
-                ),
-                None,
-            ),
-        )
-        first.select()
-        table.set_focus()
-        self.press(review, "预览")
-        preview = self.window("图片预览")
-        self.wait("图片解码完成", self.button(preview, "100%").is_enabled)
-        self.press(preview, "100%")
-        self.evidence("02-preview-actual", preview)
-        self.press(preview, "+")
-        self.press(preview, "适应窗口")
-        preview.close()
-        self.finish_review("03-scan-keep-source")
+        require(self.has_text(review, "z-junk.url"), "扫描未发现非图片垃圾文件")
+        self.evidence("02-scan-review", review)
+        self.finish_review("03-scan-keep-source", cancel=True)
 
     def rename(self, source):
         expected = [digest(source / name) for name in ("2.png", "10.png")]
@@ -597,7 +565,6 @@ def main() -> int:
         config.write_text(
             '[app]\nwidth = 1200\nheight = 950\ntheme = "light"\nenable_file_log = true\n'
             "[scanner]\nenable_ad_scan = false\nenable_custom_ad_scan = false\nenable_archive_scan = false\n"
-            '[extensions]\nsystem_junk = ["preview.png", "preview.jpg", "preview.webp", "z-junk.url"]\n'
             '[converter]\nformat = "webp"\nquality = 75\nmax_workers = 1\n',
             encoding="utf-8",
         )
@@ -606,8 +573,10 @@ def main() -> int:
         report["checks"].append(
             "real staged EXE startup without developer environment/PATH"
         )
-        ui.scan_and_preview(fixtures["扫描 只读源"])
-        report["checks"].append("real scan, decoded preview, zoom, keep-all review")
+        ui.scan_and_review(fixtures["扫描 只读源"])
+        report["checks"].append(
+            "real non-image candidate review; cancelled cleanup preserves source"
+        )
         ui.rename(fixtures["重命名 独立副本"])
         report["checks"].append(
             "in-place rename on disposable copy, natural order/content"

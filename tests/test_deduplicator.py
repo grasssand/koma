@@ -1,4 +1,7 @@
+import io
+import logging
 import math
+import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -188,17 +191,10 @@ def test_volumes_are_not_grouped(tmp_path, ext_config, dedupe_config):
 
 @patch("koma.core.deduplicator.Deduplicator._init_onnx")
 @patch("koma.core.deduplicator.Deduplicator._extract_embedding")
-def test_cover_mode_updates_cluster_centroid(
+def test_cover_mode_requires_similarity_to_every_cluster_member(
     mock_extract, mock_init, tmp_path, ext_config, dedupe_config
 ):
-    """
-    簇质心必须随成员更新（归一化的运行均值），否则链式相似会漏。
-
-    构造三个等角距的向量：A=0°、B=18°、C=36°，阈值 85%：
-      sim(A,B)=cos18°≈0.951  → B 并入 A
-      sim(C,A)=cos36°≈0.809  → 低于阈值（旧实现到此为止，C 自成一簇）
-      sim(C,质心)=cos27°≈0.891 → 高于阈值（质心更新后 C 能并入）
-    """
+    """质心不能让低于阈值的候选并入包含不相似成员的簇。"""
     input_dir = tmp_path / "chain"
     input_dir.mkdir()
     for name in ("a.zip", "b.zip", "c.zip"):
@@ -220,7 +216,7 @@ def test_cover_mode_updates_cluster_centroid(
 
     assert len(results) == 1
     key = next(iter(results))
-    assert len(results[key]) == 3
+    assert {item.path.name for item in results[key]} == {"a.zip", "b.zip"}
 
 
 def test_overlapping_roots_and_hardlinks_are_collected_once(
@@ -413,3 +409,317 @@ def test_embedding_pre_cancel_does_not_open_archive(
             control=control,
         )
     extract.assert_not_called()
+
+
+@pytest.fixture
+def pixel_deduper(ext_config, dedupe_config):
+    """固定模型输出，同时保留真实解码、像素预处理和输出归一化。"""
+    deduper = Deduplicator(ext_config, dedupe_config)
+    session = MagicMock()
+    session.get_inputs.return_value = [MagicMock(name="input")]
+    session.get_inputs.return_value[0].name = "input"
+    session.run.return_value = [np.array([[1.0, 3.0, 7.0, 11.0]], dtype=np.float32)]
+    deduper.ort_session = session
+    return deduper
+
+
+def _expected_cover_tensor(pixels):
+    values = np.asarray(pixels, dtype=np.float32) / np.float32(255.0)
+    values -= np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    values /= np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    return values.transpose(2, 0, 1)[None, ...]
+
+
+@pytest.mark.parametrize("source_kind", ["directory", "zip", "7z"])
+def test_cover_exif_matches_displayed_pixels(tmp_path, pixel_deduper, source_kind):
+    """同一显示方向的非方形图片必须产生相同的实际模型输入。"""
+    pixels = np.arange(9 * 5 * 3, dtype=np.uint8).reshape(5, 9, 3)
+    reference_dir = tmp_path / "reference"
+    reference_dir.mkdir()
+    with Image.fromarray(pixels) as reference:
+        reference.save(reference_dir / "page.png")
+        with reference.resize((224, 224)) as resized:
+            expected = _expected_cover_tensor(resized)
+        with reference.transpose(Image.Transpose.ROTATE_90) as raw:
+            exif = Image.Exif()
+            exif[274] = 6
+            with io.BytesIO() as stream:
+                raw.save(stream, format="PNG", exif=exif)
+                encoded = stream.getvalue()
+
+    reference_embedding = pixel_deduper._extract_embedding(
+        DuplicateItem(reference_dir, False)
+    )
+    reference_tensor = pixel_deduper.ort_session.run.call_args.args[1]["input"]
+    np.testing.assert_allclose(reference_tensor, expected, rtol=0, atol=1e-6)
+
+    source = tmp_path / "oriented"
+    if source_kind == "directory":
+        source.mkdir()
+        (source / "page.png").write_bytes(encoded)
+    elif source_kind == "zip":
+        source = source.with_suffix(".zip")
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("page.png", encoded)
+    else:
+        source = source.with_suffix(".7z")
+        source.touch()
+        pixel_deduper.archive_handler.seven_zip = "7z"
+
+    with patch("koma.core.archive.subprocess.run") as run:
+        run.side_effect = [
+            MagicMock(returncode=0, stdout="Path = page.png\n"),
+            MagicMock(returncode=0, stdout=encoded),
+        ]
+        embedding = pixel_deduper._extract_embedding(
+            DuplicateItem(source, source_kind != "directory")
+        )
+    tensor = pixel_deduper.ort_session.run.call_args.args[1]["input"]
+    assert tensor.dtype == np.float32
+    assert tensor.shape == (1, 3, 224, 224)
+    np.testing.assert_allclose(tensor, reference_tensor, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(embedding, reference_embedding, rtol=0, atol=1e-7)
+    output = np.array([1.0, 3.0, 7.0, 11.0], dtype=np.float32)
+    output = (output - output.mean()) / (output.std() + 1e-8)
+    np.testing.assert_allclose(embedding, output / np.linalg.norm(output))
+
+
+@pytest.mark.parametrize(
+    ("mode", "color", "displayed"),
+    [
+        ("RGB", (12, 34, 56), (12, 34, 56)),
+        ("L", 64, (64, 64, 64)),
+        ("RGBA", (240, 20, 60, 128), (247, 137, 157)),
+        ("LA", (80, 64), (211, 211, 211)),
+        ("P", 0, (255, 255, 255)),
+    ],
+)
+def test_cover_grayscale_and_transparency_use_displayed_rgb(
+    tmp_path, pixel_deduper, mode, color, displayed
+):
+    """验证灰度和透明图片的实际输入值，而非仅验证张量维数。"""
+    folder = tmp_path / mode
+    folder.mkdir()
+    with Image.new(mode, (7, 3), color) as image:
+        if mode == "P":
+            image.putpalette([0, 0, 0] * 256)
+            image.info["transparency"] = 0
+        image.save(folder / "page.png")
+    assert pixel_deduper._extract_embedding(DuplicateItem(folder, False)) is not None
+    tensor = pixel_deduper.ort_session.run.call_args.args[1]["input"]
+    expected = _expected_cover_tensor(np.full((224, 224, 3), displayed, dtype=np.uint8))
+    assert tensor.dtype == np.float32
+    np.testing.assert_allclose(tensor, expected, rtol=0, atol=1e-6)
+
+
+def test_directory_cover_skips_bad_first_image_naturally(
+    tmp_path, pixel_deduper, caplog
+):
+    with Image.new("RGB", (7, 3), "blue") as image, io.BytesIO() as stream:
+        image.save(stream, format="PNG")
+        encoded = stream.getvalue()
+    # 保留 PNG 头，仅截断像素数据，确保连延迟解码失败也会尝试下一张。
+    (tmp_path / "1.png").write_bytes(encoded[: encoded.index(b"IDAT") + 5])
+    for name, color in [("10.png", "blue"), ("2.png", "red"), ("cover.png", "green")]:
+        with Image.new("RGB", (7, 3), color) as image:
+            image.save(tmp_path / name)
+    with caplog.at_level(logging.WARNING):
+        embedding = pixel_deduper._extract_embedding(DuplicateItem(tmp_path, False))
+    assert embedding is not None
+    tensor = pixel_deduper.ort_session.run.call_args.args[1]["input"]
+    expected = _expected_cover_tensor(
+        np.full((224, 224, 3), (255, 0, 0), dtype=np.uint8)
+    )
+    np.testing.assert_allclose(tensor, expected, rtol=0, atol=1e-6)
+    assert "1.png" in caplog.text
+
+
+@pytest.mark.parametrize("has_broken_images", [False, True])
+def test_directory_without_readable_cover_is_reported(
+    tmp_path, pixel_deduper, caplog, has_broken_images
+):
+    if has_broken_images:
+        for name in ("1.png", "2.png"):
+            (tmp_path / name).write_bytes(b"broken")
+    with caplog.at_level(logging.WARNING):
+        assert pixel_deduper._extract_embedding(DuplicateItem(tmp_path, False)) is None
+    pixel_deduper.ort_session.run.assert_not_called()
+    assert "未找到可解码封面" in caplog.text
+    assert str(tmp_path) in caplog.text
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+def test_archive_cover_is_closed_after_inference(
+    tmp_path, pixel_deduper, caplog, outcome
+):
+    """返回图片的所有权交给特征提取器，成功、失败和取消均释放。"""
+    image = Image.new("RGB", (5, 7), "red")
+    control = TaskControl("cover", lambda event: None)
+    if outcome == "failure":
+        pixel_deduper.ort_session.run.side_effect = RuntimeError("推理失败")
+    elif outcome == "cancel":
+
+        def cancel_inference(*args):
+            control.cancel()
+            return [np.array([[1.0, 2.0, 3.0]], dtype=np.float32)]
+
+        pixel_deduper.ort_session.run.side_effect = cancel_inference
+    item = DuplicateItem(tmp_path / "book.zip", True)
+    with (
+        patch.object(
+            pixel_deduper.archive_handler, "extract_cover", return_value=image
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        if outcome == "cancel":
+            with pytest.raises(TaskCancelled):
+                pixel_deduper._extract_embedding(item, control=control)
+        else:
+            embedding = pixel_deduper._extract_embedding(item, control=control)
+            assert (embedding is None) == (outcome == "failure")
+    with pytest.raises(ValueError):
+        image.getpixel((0, 0))
+    if outcome == "failure":
+        assert "推理失败" in caplog.text
+        assert str(item.path) in caplog.text
+
+
+def test_directory_decode_failure_does_not_hide_cancellation(tmp_path, pixel_deduper):
+    (tmp_path / "1.png").touch()
+    control = TaskControl("cover", lambda event: None)
+
+    def fail_decode(*args):
+        control.cancel()
+        raise OSError("解码中断")
+
+    with (
+        patch("koma.core.deduplicator.Image.open", side_effect=fail_decode) as decode,
+        pytest.raises(TaskCancelled),
+    ):
+        pixel_deduper._extract_embedding(
+            DuplicateItem(tmp_path, False), control=control
+        )
+    decode.assert_called_once()
+    pixel_deduper.ort_session.run.assert_not_called()
+
+
+def test_cover_short_circuit_preserves_full_pairwise_groups(
+    tmp_path, ext_config, dedupe_config
+):
+    """对照旧的逐簇最小点积结果，拒绝某簇后不再比较其余成员。"""
+    vectors = [
+        np.array([math.cos(math.radians(angle)), math.sin(math.radians(angle))])
+        for angle in (0, 5, 60, 65, 120, 10, 70, 125, 30, 180, 185, 55)
+    ]
+    items = [
+        DuplicateItem(tmp_path / f"book{index}.zip", True)
+        for index in range(len(vectors))
+    ]
+    original_dot = np.dot
+    reference = []
+    full_comparisons = 0
+    for index, vector in enumerate(vectors):
+        best_index, best_similarity = -1, -1.0
+        for cluster_index, cluster in enumerate(reference):
+            similarity = min(
+                original_dot(vector, vectors[member]) for member in cluster
+            )
+            full_comparisons += len(cluster)
+            if similarity > best_similarity:
+                best_index, best_similarity = cluster_index, similarity
+        if best_similarity >= 0.85:
+            reference[best_index].append(index)
+        else:
+            reference.append([index])
+    expected = {
+        frozenset(items[index].path for index in cluster)
+        for cluster in reference
+        if len(cluster) > 1
+    }
+    deduper = Deduplicator(ext_config, dedupe_config)
+    with (
+        patch.object(deduper, "_extract_embedding", side_effect=vectors),
+        patch("koma.core.deduplicator.np.dot", wraps=original_dot) as dot,
+    ):
+        results = deduper._run_cover_mode(items, 85)
+    assert {
+        frozenset(item.path for item in group) for group in results.values()
+    } == expected
+    assert dot.call_count < full_comparisons
+    compared = {(id(call.args[0]), id(call.args[1])) for call in dot.call_args_list}
+    assert (id(vectors[2]), id(vectors[0])) in compared
+    assert (id(vectors[2]), id(vectors[1])) not in compared
+
+
+@pytest.mark.parametrize(
+    ("candidate", "chosen"),
+    [([0.6, 0.6, math.sqrt(0.28)], "book2.zip"), ([0.6, 0.8, 0.0], "book10.zip")],
+)
+def test_cover_natural_order_keeps_best_score_and_first_tie(
+    tmp_path, ext_config, dedupe_config, candidate, chosen
+):
+    for name in ("book10.zip", "book20.zip", "book2.zip"):
+        (tmp_path / name).touch()
+    vectors = {
+        "book2.zip": np.array([1.0, 0.0, 0.0]),
+        "book10.zip": np.array([0.0, 1.0, 0.0]),
+        "book20.zip": np.array(candidate),
+    }
+    deduper = Deduplicator(ext_config, dedupe_config)
+    with (
+        patch.object(deduper, "_init_onnx"),
+        patch.object(
+            deduper,
+            "_extract_embedding",
+            side_effect=lambda item: vectors.get(item.path.name),
+        ),
+    ):
+        results = deduper.run([tmp_path], mode="cover", similarity_threshold=50)
+    assert [{item.path.name for item in group} for group in results.values()] == [
+        {chosen, "book20.zip"}
+    ]
+
+
+def test_cover_comparison_cancellation_stops_within_cluster(
+    tmp_path, ext_config, dedupe_config
+):
+    control = TaskControl("cover", lambda event: None)
+    deduper = Deduplicator(ext_config, dedupe_config)
+    items = [DuplicateItem(tmp_path / f"book{index}.zip", True) for index in range(4)]
+    vectors = [np.array([1.0, 0.0]) for _ in items]
+    original_dot = np.dot
+    comparisons = 0
+
+    def cancel_during_comparison(left, right):
+        nonlocal comparisons
+        comparisons += 1
+        if comparisons == 3:
+            control.cancel()
+        return original_dot(left, right)
+
+    with (
+        patch.object(deduper, "_extract_embedding", side_effect=vectors) as extract,
+        patch("koma.core.deduplicator.np.dot", side_effect=cancel_during_comparison),
+        pytest.raises(TaskCancelled),
+    ):
+        deduper._run_cover_mode(items, 85, control=control)
+    assert comparisons == 3
+    assert extract.call_count == 3
+
+
+def test_cover_non_finite_similarity_cannot_join_cluster(
+    tmp_path, ext_config, dedupe_config
+):
+    """非数点积不算过阈值，也不能阻挡后续有效封面正常成组。"""
+    items = [DuplicateItem(tmp_path / f"book{index}.zip", True) for index in range(3)]
+    vectors = [
+        np.array([1.0, 0.0]),
+        np.array([np.nan, 0.0]),
+        np.array([1.0, 0.0]),
+    ]
+    deduper = Deduplicator(ext_config, dedupe_config)
+    with patch.object(deduper, "_extract_embedding", side_effect=vectors):
+        results = deduper._run_cover_mode(items, 85)
+    assert [{item.path for item in group} for group in results.values()] == [
+        {items[0].path, items[2].path}
+    ]

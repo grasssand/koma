@@ -14,12 +14,15 @@ wheels/
 .pytest_cache/
 htmlcov/
 .coverage
+/smoke-artifacts/
 
 # Ignore 7-zip binaries
 src/koma/resources/7z/
 
 # Project-specific files
-data/
 custom_ads/
+data/
 logs/
+workflows/
 config.toml
+HANDOFF.md

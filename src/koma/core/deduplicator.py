@@ -13,6 +13,7 @@ from PIL import Image
 
 from koma.config import DeduplicatorConfig, ExtensionsConfig
 from koma.core.archive import ArchiveHandler
+from koma.core.image_matching import normalized_rgb
 from koma.core.task import TaskCancelled, TaskControl
 
 logger = logging.getLogger(__name__)
@@ -55,7 +56,11 @@ class Deduplicator:
         else:
             base_path = Path(__file__).parent.parent
         model_path = (
-            base_path / "resources" / "onnx" / "mobilenet_v3_small_features.onnx"
+            base_path
+            / "resources"
+            / "onnx"
+            / "mobilenet"
+            / "mobilenet_v3_small_features.onnx"
         )
 
         if not model_path.exists():
@@ -124,6 +129,7 @@ class Deduplicator:
             return {}
 
         if mode == "cover":
+            all_items = natsorted(all_items, key=lambda item: str(item.path))
             if control:
                 control.checkpoint()
             self._init_onnx()
@@ -220,23 +226,28 @@ class Deduplicator:
             for c_idx, cluster in enumerate(clusters):
                 if control:
                     control.checkpoint()
-                sim = np.dot(emb, cluster["center_emb"])
-                if sim > best_sim:
-                    best_sim = sim
-                    best_match_idx = c_idx
+                sim = float("inf")
+                for member in cluster["embeddings"]:
+                    if control:
+                        control.checkpoint()
+                    member_sim = np.dot(emb, member)
+                    if control:
+                        control.checkpoint()
+                    if not (member_sim >= threshold):
+                        break
+                    sim = min(sim, member_sim)
+                else:
+                    # 只有全部成员过阈值的簇才参与择优；同分仍保留较早的簇。
+                    if sim > best_sim:
+                        best_sim = sim
+                        best_match_idx = c_idx
 
             if best_sim >= threshold:
                 cluster = clusters[best_match_idx]
                 cluster["items"].append(item)
-                # 质心更新为「已归一化的运行均值」。
-                # 旧实现永远拿簇内第一个样本当中心、新成员不参与，
-                # 阈值判定会随簇增长而漂移，链式相似（A≈B≈C）也容易漏。
-                count = len(cluster["items"])
-                center = (cluster["center_emb"] * (count - 1) + emb) / count
-                norm = np.linalg.norm(center)
-                cluster["center_emb"] = center / norm if norm > 0 else center
+                cluster["embeddings"].append(emb)
             else:
-                clusters.append({"center_emb": emb, "items": [item]})
+                clusters.append({"embeddings": [emb], "items": [item]})
 
         grouped_clusters: dict[str, list[dict]] = defaultdict(list)
         for cluster in clusters:
@@ -342,10 +353,10 @@ class Deduplicator:
         self, item: DuplicateItem, *, control: TaskControl | None = None
     ) -> np.ndarray | None:
         """从文件提取封面并转化为 1D 特征向量"""
+        img = None
         try:
             if control:
                 control.checkpoint()
-            img = None
             if not item.is_archive:
                 for f in natsorted(item.path.iterdir(), key=lambda x: str(x)):
                     if control:
@@ -354,7 +365,21 @@ class Deduplicator:
                         f.is_file()
                         and f.suffix.lower() in self.ext_config.all_supported_img
                     ):
-                        img = Image.open(f)
+                        try:
+                            img = Image.open(f)
+                            img.load()
+                            if control:
+                                control.checkpoint()
+                        except TaskCancelled:
+                            raise
+                        except Exception as e:
+                            if img is not None:
+                                img.close()
+                                img = None
+                            if control:
+                                control.checkpoint()
+                            logger.warning("无法读取封面候选 %s: %s", f, e)
+                            continue
                         break
             else:
                 img = (
@@ -364,28 +389,17 @@ class Deduplicator:
                 )
 
             if img is None:
+                logger.warning("未找到可解码封面: %s", item.path)
                 return None
 
-            if img.mode in ("P", "RGBA", "LA") or (
-                img.mode == "P" and "transparency" in img.info
-            ):
-                img = img.convert("RGBA")
-                bg = Image.new("RGB", img.size, (255, 255, 255))
-                bg.paste(img, mask=img.split()[3])
-                img = bg
-            else:
-                img = img.convert("RGB")
-
-            img = img.resize((224, 224))
-            img_data = np.array(img).astype("float32") / 255.0
-
-            mean = np.array([0.485, 0.456, 0.406])
-            std = np.array([0.229, 0.224, 0.225])
-            img_data = (img_data - mean) / std
-
-            img_data = np.transpose(img_data, (2, 0, 1))
-            img_data = np.expand_dims(img_data, axis=0)
-            img_data = img_data.astype(np.float32)
+            with normalized_rgb(img) as rgb, rgb.resize((224, 224)) as resized:
+                img_data = np.array(resized, dtype=np.float32)
+            img_data /= np.float32(255.0)
+            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+            std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+            img_data -= mean
+            img_data /= std
+            img_data = np.expand_dims(np.transpose(img_data, (2, 0, 1)), axis=0)
 
             ort_inputs = {self.ort_session.get_inputs()[0].name: img_data}
             if control:
@@ -404,5 +418,10 @@ class Deduplicator:
         except TaskCancelled:
             raise
         except Exception as e:
-            logger.debug(f"❌ 无法提取特征 {item.path.name}: {e}")
+            if control:
+                control.checkpoint()
+            logger.warning("无法提取封面特征 %s: %s", item.path, e)
             return None
+        finally:
+            if img is not None:
+                img.close()

@@ -9,18 +9,30 @@ from typing import Any
 from natsort import natsorted
 from PIL import Image
 
-from koma.config import ExtensionsConfig
+from koma.config import ARCHIVE_OUTPUT_FORMATS, ExtensionsConfig
 from koma.core.archive import ArchiveHandler
+from koma.core.image_matching import normalized_rgb
 from koma.core.image_processor import ImageProcessor
 from koma.core.task import TaskCancelled, TaskControl
 
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class _CustomAdFeatures:
+    dhash: int
+    brightness: float
+    aspect_ratio: float
+    detail: bytes
+    color: bytes
+    ambiguous: bool
+
+
 @dataclass
 class ScanResult:
     to_convert: list[Path] = field(default_factory=list)
     to_copy: list[Path] = field(default_factory=list)
+    misc: list[Path] = field(default_factory=list)
     ads: list[Path] = field(default_factory=list)
     junk: list[Path] = field(default_factory=list)
     archives: list[Path] = field(default_factory=list)
@@ -49,9 +61,7 @@ class Scanner:
         self.archive_handler = ArchiveHandler(self.ext_config)
 
         self.supported_img = self.ext_config.all_supported_img
-        self.valid_extensions = (
-            self.supported_img | self.ext_config.archive | self.ext_config.document
-        )
+        self.custom_ad_features: list[_CustomAdFeatures] = []
 
     def run(
         self,
@@ -65,21 +75,23 @@ class Scanner:
             control.checkpoint()
         enable_ad_scan = options.get("enable_ad_scan", False)
         enable_custom_ad_scan = options.get("enable_custom_ad_scan", False)
+        clean_non_images = options.get("clean_non_images", False)
         custom_ad_dir = options.get("custom_ad_dir")
-        enable_archive_scan = options.get("enable_archive_scan", False)
+        display_archive_source = options.get("display_archive_source")
+        include_archives = options.get("include_archives", False)
         out_dir_str = options.get("archive_out_path")
         exclude_path = Path(out_dir_str).resolve() if out_dir_str else None
-        if enable_archive_scan and exclude_path:
+        if include_archives and exclude_path:
             source = self.input_dir.resolve()
             if source == exclude_path or source.is_relative_to(exclude_path):
                 raise ValueError("压缩包输出目录不能是输入目录或其上级目录")
 
         if enable_ad_scan and enable_custom_ad_scan:
-            self.custom_ad_hashes = self._load_custom_ads(
+            self.custom_ad_features = self._load_custom_ads(
                 custom_ad_dir, control=control
             )
         else:
-            self.custom_ad_hashes = []
+            self.custom_ad_features = []
 
         try:
             for root, dirs, files in self.input_dir.walk():
@@ -97,22 +109,15 @@ class Scanner:
                         pass
 
                 root_path = Path(root)
+                if progress_callback:
+                    progress_callback(0, 0, f"正在扫描目录：{root_path.name}")
                 result = ScanResult()
 
-                # 排除隐藏文件夹
-                keep_dirs = []
-                for d in dirs:
-                    if control:
-                        control.checkpoint()
-                    if d.startswith("."):
-                        continue
-                    if d.lower() in self.ext_config.system_junk:
-                        junk_dir = root_path / d
-                        logger.info(f"⚠️ 发现系统垃圾目录: {junk_dir}")
-                        result.junk.append(junk_dir)
-                        continue
-                    keep_dirs.append(d)
-                dirs[:] = keep_dirs
+                # 普通扫描跳过隐藏目录；清理扫描遍历其中的文件并逐项分类。
+                if not clean_non_images:
+                    dirs[:] = [
+                        directory for directory in dirs if not directory.startswith(".")
+                    ]
 
                 files = natsorted(files)
 
@@ -127,7 +132,9 @@ class Scanner:
                     if self._is_archive(f_path):
                         result.archives.append(f_path)
 
-                        if enable_archive_scan:
+                        if include_archives:
+                            if progress_callback:
+                                progress_callback(0, 0, f"正在分析归档：{f_path.name}")
                             outcome = self._process_archive(
                                 f_path, options, control=control
                             )
@@ -138,12 +145,18 @@ class Scanner:
 
                         continue
 
-                    # 常规文件扫描
-                    is_junk_file = self._is_junk(f_path)
-
-                    if is_junk_file:
-                        logger.info(f"⚠️ 发现杂项文件: {f_path}")
+                    # 垃圾分类只属于扫描清理；其他工具只消费图片和白名单类别。
+                    if clean_non_images and self._is_junk(
+                        f_path, clean_non_images=True
+                    ):
+                        logger.info(
+                            f"⚠️ 发现杂项文件: "
+                            f"{self._display_path(f_path, display_archive_source)}"
+                        )
                         result.junk.append(f_path)
+                        continue
+                    if f_path.name.lower() in self.ext_config.misc_whitelist:
+                        result.misc.append(f_path)
                         continue
 
                     if f_path.suffix.lower() in self.supported_img:
@@ -156,17 +169,24 @@ class Scanner:
                         root_path,
                         image_candidates,
                         enable_custom_ad_scan,
+                        display_archive_source=display_archive_source,
                         control=control,
                     )
 
                 # 结果归类
                 self._categorize_files(
-                    root_path, image_candidates, confirmed_ads, result, control=control
+                    root_path,
+                    image_candidates,
+                    confirmed_ads,
+                    result,
+                    display_archive_source=display_archive_source,
+                    control=control,
                 )
 
                 if (
                     result.to_convert
                     or result.to_copy
+                    or result.misc
                     or result.ads
                     or result.junk
                     or result.archives
@@ -176,7 +196,7 @@ class Scanner:
 
         finally:
             if progress_callback:
-                progress_callback(1, 1, "扫描分析完成")
+                progress_callback(0, 0, "扫描分析完成")
 
     def _process_archive(
         self, archive_path: Path, options: dict, *, control: TaskControl | None = None
@@ -209,9 +229,11 @@ class Scanner:
                 temp_root = Path(temp_dir)
 
                 # 解压
-                content_root = self.archive_handler.extract(
+                extracted = self.archive_handler.extract(
                     archive_path, temp_root, control=control
-                ).root
+                )
+                content_root = extracted.root
+                deleted_paths = []
 
                 # 清理
                 deleted_count = self._clean_directory_recursive(
@@ -219,6 +241,7 @@ class Scanner:
                     options.get("enable_ad_scan", False),
                     options.get("enable_custom_ad_scan", False),
                     control=control,
+                    deleted_paths=deleted_paths,
                 )
                 if deleted_count == 0:
                     logger.info(f"⏩ 跳过干净压缩包: {archive_path.name}")
@@ -226,18 +249,33 @@ class Scanner:
 
                 logger.info(f"🚫 发现杂项或广告: {archive_path.name}")
 
-                # 旧自动模式与审核清理共用安全发布逻辑。
+                # 归档清理始终发布可读取的新包；来源不变。
                 from koma.core.cleanup import publish_cleaned_archive
 
+                suffix = archive_path.suffix.lower().lstrip(".")
+                pack_format = suffix if suffix in ARCHIVE_OUTPUT_FORMATS else "zip"
                 final_path = publish_cleaned_archive(
                     content_root,
                     archive_path,
                     self.input_dir,
                     Path(output_dir),
-                    repack=options.get("repack", True),
-                    pack_format=options.get("pack_format", "zip"),
+                    pack_format=pack_format,
                     control=control,
                 )
+                for deleted in deleted_paths:
+                    member = next(
+                        (
+                            name
+                            if path == deleted
+                            else name.removesuffix(
+                                "/" + path.relative_to(deleted).as_posix()
+                            )
+                            for name, path in extracted.members.items()
+                            if path.is_relative_to(deleted)
+                        ),
+                        deleted.relative_to(content_root).as_posix(),
+                    )
+                    logger.info("已删除归档成员: %s!/%s", archive_path, member)
                 logger.info(
                     f"✅ 已清理 {deleted_count} 个文件: {archive_path.name} -> {final_path}"
                 )
@@ -265,25 +303,21 @@ class Scanner:
         enable_custom_ad_scan: bool,
         *,
         control: TaskControl | None = None,
+        deleted_paths: list[Path] | None = None,
     ) -> int:
-        """递归清理临时目录中的垃圾和广告"""
+        """递归清理临时目录中的垃圾和广告，成功发布后才记录成员删除。"""
         deleted_count = 0
+        if deleted_paths is None:
+            deleted_paths = []
 
         def fail_walk(error: OSError) -> None:
             raise error
 
-        for root, dirs, files in target_dir.walk(on_error=fail_walk):
+        for root, _dirs, files in target_dir.walk(on_error=fail_walk):
             if control:
                 control.checkpoint()
             root_path = Path(root)
             files = natsorted(files)
-            for name in list(dirs):
-                if control:
-                    control.checkpoint()
-                if name.lower() in self.ext_config.system_junk:
-                    shutil.rmtree(root_path / name)
-                    dirs.remove(name)
-                    deleted_count += 1
 
             image_candidates = []
 
@@ -292,10 +326,10 @@ class Scanner:
                 if control:
                     control.checkpoint()
                 f_path = root_path / f
-                if self._is_junk(f_path):
+                if self._is_junk(f_path, clean_non_images=True):
                     f_path.unlink()
                     deleted_count += 1
-                    logger.debug(f"[TempClean] 删除杂项: {f}")
+                    deleted_paths.append(f_path)
                 elif f_path.suffix.lower() in self.supported_img:
                     image_candidates.append(f)
 
@@ -309,27 +343,17 @@ class Scanner:
                         control.checkpoint()
                     (root_path / ad).unlink()
                     deleted_count += 1
-                    logger.debug(f"[TempClean] 删除广告: {ad}")
+                    deleted_paths.append(root_path / ad)
 
         return deleted_count
 
-    def _is_junk(self, path: Path) -> bool:
-        """判断是否为杂项文件"""
-        name = path.name
-
-        # 隐藏文件
-        if name.startswith("."):
-            return True
-
-        # 系统垃圾文件：显式配置优先，即使扩展名在支持列表里也一律视为垃圾
-        if name.lower() in self.ext_config.system_junk:
-            return True
-
-        # 白名单文件
-        if name.lower() in self.ext_config.misc_whitelist:
+    def _is_junk(self, path: Path, *, clean_non_images: bool = False) -> bool:
+        """仅扫描清理将非图片、非白名单文件视为垃圾。"""
+        if not clean_non_images:
             return False
-
-        return path.suffix.lower() not in self.valid_extensions
+        if path.name.lower() in self.ext_config.misc_whitelist:
+            return False
+        return path.suffix.lower() not in self.supported_img
 
     def _is_archive(self, path: Path) -> bool:
         return path.suffix.lower() in self.ext_config.archive
@@ -340,6 +364,7 @@ class Scanner:
         images: list[str],
         enable_custom_ad_scan: bool = False,
         *,
+        display_archive_source: Path | None = None,
         control: TaskControl | None = None,
     ) -> set[str]:
         """检测结尾二维码和自定义广告图"""
@@ -370,7 +395,7 @@ class Scanner:
                 break
 
         # 检测首2尾3自定义图
-        if enable_custom_ad_scan and self.custom_ad_hashes:
+        if enable_custom_ad_scan and self.custom_ad_features:
             # 排除掉已经被刚才判定为二维码的图片
             remaining = [img for img in images if img not in confirmed]
             first_2 = remaining[:2]
@@ -381,19 +406,34 @@ class Scanner:
                 if control:
                     control.checkpoint()
                 img_path = root / img_name
-                img_data = self._calc_dhash(img_path)
+                features = self._custom_ad_features(img_path)
+                if features is None:
+                    continue
+                if features.ambiguous:
+                    logger.info(
+                        "自定义广告候选信息不足，不自动确认，保留供人工判断: %s",
+                        self._display_path(img_path, display_archive_source),
+                    )
+                    continue
 
-                if img_data is not None:
-                    img_hash, img_brightness = img_data
-                    for ad_hash, ad_brightness in self.custom_ad_hashes:
-                        distance = bin(img_hash ^ ad_hash).count("1")
-
-                        if distance <= 5 and abs(img_brightness - ad_brightness) <= 30:
-                            logger.info(f"🚫 发现自定义广告: {img_path}")
-                            confirmed.add(img_name)
-                            break
+                for template in self.custom_ad_features:
+                    if control:
+                        control.checkpoint()
+                    if self._matches_custom_ad(features, template):
+                        logger.debug(
+                            "发现自定义广告: %s",
+                            self._display_path(img_path, display_archive_source),
+                        )
+                        confirmed.add(img_name)
+                        break
 
         return confirmed
+
+    def _display_path(self, path: Path, archive_source: Path | None) -> str:
+        if archive_source is None:
+            return str(path)
+        relative = path.absolute().relative_to(self.input_dir.absolute()).as_posix()
+        return f"{archive_source}!/{relative}"
 
     def _categorize_files(
         self,
@@ -402,6 +442,7 @@ class Scanner:
         ads: set[str],
         result: ScanResult,
         *,
+        display_archive_source: Path | None = None,
         control: TaskControl | None = None,
     ):
         for f_name in images:
@@ -409,56 +450,126 @@ class Scanner:
                 control.checkpoint()
             file_path = root / f_name
             suffix = file_path.suffix.lower()
-
             if f_name in ads:
+                logger.info(
+                    f"🚫 发现广告图片: "
+                    f"{self._display_path(file_path, display_archive_source)}"
+                )
                 result.ads.append(file_path)
             elif suffix in self.ext_config.convert:
                 result.to_convert.append(file_path)
             elif suffix in self.ext_config.passthrough:
                 result.to_copy.append(file_path)
 
-    def _calc_dhash(self, img_path: Path) -> tuple[int, float] | None:
-        """计算差异哈希和平均亮度"""
+    def _custom_ad_features(self, img_path: Path) -> _CustomAdFeatures | None:
+        """一次解码提取小尺寸特征；不保留原图，纯色或稀疏标记不自动确认。"""
         try:
-            with Image.open(img_path) as img:
-                img = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
-                pixels = list(img.tobytes())
-                mean_brightness = sum(pixels) / len(pixels)
+            with Image.open(img_path) as source, normalized_rgb(source) as rgb:
+                with rgb.convert("L") as gray:
+                    with gray.resize((9, 8), Image.Resampling.LANCZOS) as small:
+                        pixels = small.tobytes()
+                    with gray.resize((64, 64), Image.Resampling.LANCZOS) as detail:
+                        histogram = detail.histogram()
+                        detail_pixels = detail.tobytes()
+                with rgb.resize((8, 8), Image.Resampling.LANCZOS) as color:
+                    color_pixels = color.tobytes()
 
-                diff = []
+                count = len(detail_pixels)
+                brightness = sum(i * n for i, n in enumerate(histogram)) / count
+                variance = (
+                    sum(i * i * n for i, n in enumerate(histogram)) / count
+                    - brightness * brightness
+                )
+                # 两端各忽略 2% 像素，避免小黑标、噪点或 JPEG 振铃冒充有效结构。
+                cumulative = 0
+                low = high = 0
+                for value, frequency in enumerate(histogram):
+                    cumulative += frequency
+                    if cumulative <= count * 0.02:
+                        low = value + 1
+                    if cumulative < count * 0.98:
+                        high = value + 1
+
+                dhash = 0
                 for row in range(8):
                     for col in range(8):
-                        idx = row * 9 + col
-                        diff.append(1 if pixels[idx] > pixels[idx + 1] else 0)
+                        index = row * 9 + col
+                        if pixels[index] > pixels[index + 1]:
+                            dhash |= 1 << (row * 8 + col)
 
-                hash_val = sum(v << i for i, v in enumerate(diff))
-
-                return hash_val, mean_brightness
+                return _CustomAdFeatures(
+                    dhash=dhash,
+                    brightness=brightness,
+                    aspect_ratio=rgb.width / rgb.height,
+                    detail=detail_pixels,
+                    color=color_pixels,
+                    ambiguous=variance < 144 or high - low < 48,
+                )
         except TaskCancelled:
             raise
-        except Exception as e:
-            logger.debug(f"哈希计算失败 {img_path.name}: {e}")
+        except Exception as exc:
+            logger.debug("自定义广告特征提取失败 %s: %s", img_path.name, exc)
             return None
+
+    @staticmethod
+    def _matches_custom_ad(
+        image: _CustomAdFeatures, template: _CustomAdFeatures
+    ) -> bool:
+        """dHash 只召回；比例、颜色和局部像素结构共同确认，不尝试裁边。"""
+        if image.ambiguous or template.ambiguous:
+            return False
+        if (image.dhash ^ template.dhash).bit_count() > 5:
+            return False
+        if abs(image.brightness - template.brightness) > 30:
+            return False
+        if abs(image.aspect_ratio - template.aspect_ratio) > (
+            0.02 * max(image.aspect_ratio, template.aspect_ratio)
+        ):
+            return False
+        if sum(
+            abs(a - b) for a, b in zip(image.color, template.color, strict=True)
+        ) > 10 * len(image.color):
+            return False
+
+        total = outliers = 0
+        blocks = [0] * 64
+        for index, (a, b) in enumerate(zip(image.detail, template.detail, strict=True)):
+            difference = abs(a - b)
+            total += difference
+            outliers += difference > 24
+            blocks[(index // 512) * 8 + (index % 64) // 8] += difference
+        # 除整体误差外限制局部差异，避免正文相近但局部标记不同的误删。
+        return (
+            total <= 8 * len(image.detail)
+            and outliers <= 0.04 * len(image.detail)
+            and max(blocks) <= 14 * 64
+        )
 
     def _load_custom_ads(
         self, custom_ad_dir: str | None, *, control: TaskControl | None = None
-    ) -> list[tuple[int, float]]:
-        """计算自定义广告的特征库"""
-        ad_hashes = []
+    ) -> list[_CustomAdFeatures]:
+        """每次扫描加载一次图库；低信息模板只提示人工判断，不参与确认。"""
+        features = []
         if not custom_ad_dir:
-            return ad_hashes
+            return features
 
         path = Path(custom_ad_dir)
         if not path.exists() or not path.is_dir():
             path.mkdir(parents=True, exist_ok=True)
-            return ad_hashes
+            return features
 
-        for f in path.iterdir():
+        for file in path.iterdir():
             if control:
                 control.checkpoint()
-            if f.is_file() and f.suffix.lower() in self.supported_img:
-                h = self._calc_dhash(f)
-                if h is not None:
-                    ad_hashes.append(h)
-
-        return ad_hashes
+            if file.is_file() and file.suffix.lower() in self.supported_img:
+                template = self._custom_ad_features(file)
+                if template is None:
+                    continue
+                if template.ambiguous:
+                    logger.info(
+                        "自定义广告图库图像信息不足，不自动确认，保留相关页面供人工判断: %s",
+                        file,
+                    )
+                    continue
+                features.append(template)
+        return features

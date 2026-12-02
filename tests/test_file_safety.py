@@ -1,8 +1,15 @@
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
-from koma.core.file_safety import atomic_output, move_no_replace, validate_prefix
+from koma.core.file_safety import (
+    atomic_output,
+    available_directory,
+    move_no_replace,
+    output_directory,
+    output_name,
+    validate_prefix,
+)
 
 
 def test_atomic_output_replaces_only_after_complete_write(tmp_path: Path):
@@ -57,3 +64,95 @@ def test_validate_prefix_rejects_path_components(prefix: str):
 
 def test_validate_prefix_accepts_normal_unicode_text():
     validate_prefix("第 1 册-作者_")
+
+
+@pytest.mark.parametrize(
+    ("name", "input_name", "expected"),
+    [
+        ("  中文 工作流  ", "输入 空格", "(工作流-中文 工作流) 输入 空格"),
+        (' ../分组\\页:<>"|?* ', "漫画", "(工作流-.._分组_页_______) 漫画"),
+        ("页\x00\x1f\x7f\x85\x9f尾", "漫画", "(工作流-页_____尾) 漫画"),
+        (" .. ", "漫画", "(工作流-..) 漫画"),
+        ("CON", "漫画", "(工作流-CON) 漫画"),
+        ("整理", "[作者] 漫画", "(工作流-整理) [作者] 漫画"),
+        ("整理", "../分组\\页:尾.", "(工作流-整理) .._分组_页_尾"),
+        ("整理", "", "(工作流-整理)"),
+        ("整理", "..", "(工作流-整理)"),
+    ],
+)
+def test_output_name_is_one_safe_directory(tmp_path, name, input_name, expected):
+    result = output_name(f"工作流-{name.strip()}", input_name)
+    assert result == expected
+    assert PureWindowsPath(result).name == result
+    assert (tmp_path / result).parent == tmp_path
+
+
+@pytest.mark.parametrize(
+    ("kind", "source_kind", "unique"),
+    [
+        ("转换", "directory", False),
+        ("转换", "file", True),
+        ("工作流-整理", "file", False),
+        ("工作流-整理", "missing", True),
+        ("合集", "missing", False),
+        ("合集", "directory", True),
+    ],
+)
+def test_output_directory_uses_type_input_and_unoccupied_sibling(
+    tmp_path, kind, source_kind, unique
+):
+    source = tmp_path / ("漫画.v2.zip" if source_kind == "file" else "漫画.v2")
+    if source_kind == "directory":
+        source.mkdir()
+    elif source_kind == "file":
+        source.write_bytes(b"archive")
+    base = tmp_path / f"({kind}) 漫画.v2"
+    base.mkdir()
+    retained = base / "readme.txt"
+    retained.write_bytes(b"previous output")
+    second = base.with_name(f"{base.name} (2)")
+    second.write_bytes(b"existing file")
+    before = set(tmp_path.iterdir())
+
+    target = output_directory(kind, source, unique=unique)
+
+    assert target == (base.with_name(f"{base.name} (3)") if unique else base)
+    assert set(tmp_path.iterdir()) == before
+    assert retained.read_bytes() == b"previous output"
+    assert second.read_bytes() == b"existing file"
+
+
+@pytest.mark.parametrize("create", [False, True])
+def test_available_directory_preserves_occupied_names_and_reserves_exclusively(
+    tmp_path, create
+):
+    base = tmp_path / "输出"
+    base.mkdir()
+    (base / "page.webp").write_bytes(b"previous output")
+    second = base.with_name("输出 (2)")
+    second.write_bytes(b"not a directory")
+    base.with_name("输出 (3)").mkdir()
+    before = set(tmp_path.iterdir())
+
+    target = available_directory(base, create=create)
+
+    assert target == base.with_name("输出 (4)")
+    if create:
+        assert target.is_dir() and not list(target.iterdir())
+        assert available_directory(base, create=True) == base.with_name("输出 (5)")
+    else:
+        assert not target.exists()
+        assert set(tmp_path.iterdir()) == before
+    assert (base / "page.webp").read_bytes() == b"previous output"
+    assert second.read_bytes() == b"not a directory"
+
+
+def test_available_directory_propagates_invalid_parent_without_creating_output(
+    tmp_path,
+):
+    parent = tmp_path / "existing-file"
+    parent.write_bytes(b"retained")
+    with pytest.raises(OSError):
+        available_directory(parent / "output", create=True)
+    assert parent.read_bytes() == b"retained"
+    assert set(tmp_path.iterdir()) == {parent}

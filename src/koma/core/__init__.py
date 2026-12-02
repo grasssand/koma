@@ -1,7 +1,1 @@
-from .binder import Binder
-from .converter import Converter
-from .deduplicator import Deduplicator
-from .renamer import Renamer
-from .scanner import Scanner
-
-__all__ = ["Binder", "Converter", "Deduplicator", "Renamer", "Scanner"]
+"""无界面依赖的业务模块；使用方按需导入具体工具。"""

@@ -1,4 +1,6 @@
+import shutil
 import zipfile
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -6,6 +8,8 @@ import pytest
 
 from koma.core.archive import ArchiveHandler, ExtractResult
 from koma.core.binder import Binder, BindResult
+from koma.core.file_safety import move_no_replace
+from koma.core.operation_models import BindOptions, validate_options
 from koma.core.task import PathChange, TaskCancelled, TaskControl
 
 
@@ -33,6 +37,27 @@ def test_binder_rejects_invalid_start_index(binder_setup, start_index):
     assert not out_dir.exists()
 
 
+def test_bind_whitelist_defaults_enabled():
+    options = BindOptions()
+    assert options.preserve_whitelist is True
+    validate_options(options)
+
+
+@pytest.mark.parametrize("value", [1, "true", None])
+def test_bind_whitelist_option_requires_bool(binder_setup, value):
+    binder, tmp, output, _ = binder_setup
+    image = tmp / "page.jpg"
+    image.write_bytes(b"image")
+
+    with pytest.raises(ValueError, match="preserve_whitelist"):
+        validate_options(BindOptions(preserve_whitelist=value))
+    with pytest.raises(ValueError, match="preserve_whitelist"):
+        binder.run([image], {"preserve_whitelist": value})
+
+    assert not output.exists()
+    assert image.read_bytes() == b"image"
+
+
 def test_binder_rejects_output_over_input(binder_setup):
     binder, tmp, _, _ = binder_setup
     source = tmp / "000.jpg"
@@ -53,8 +78,8 @@ def test_binder_staging_failure_preserves_all_old_results(binder_setup):
     first.write_bytes(b"first input")
     second.write_bytes(b"second input")
     out_dir.mkdir()
-    old_first = out_dir / "000.jpg"
-    old_second = out_dir / "001.jpg"
+    old_first = out_dir / "previous-first.jpg"
+    old_second = out_dir / "previous-second.jpg"
     old_first.write_bytes(b"old first")
     old_second.write_bytes(b"old second")
     calls = 0
@@ -75,6 +100,8 @@ def test_binder_staging_failure_preserves_all_old_results(binder_setup):
 
     assert old_first.read_bytes() == b"old first"
     assert old_second.read_bytes() == b"old second"
+    assert not (out_dir / "000.jpg").exists()
+    assert not (out_dir / "001.jpg").exists()
     assert not list(out_dir.glob(".koma-binder-*"))
 
 
@@ -140,6 +167,106 @@ def test_scan_folder_images(binder_setup):
     assert names == ["002.png", "10.jpg"]
 
 
+def test_binder_recursively_collects_images_in_natural_path_order(binder_setup):
+    """相同页名不丢目录来源，按章节和页码自然序进入原有扁平输出。"""
+    binder, tmp, out_dir, handler = binder_setup
+    folder = tmp / "漫画"
+    relative_paths = [
+        "第2话/2.jpg",
+        "第2话/10.jpg",
+        "第10话/内页/2.jpg",
+    ]
+    for relative in reversed(relative_paths):
+        image = folder / relative
+        image.parent.mkdir(parents=True, exist_ok=True)
+        image.write_text(relative, encoding="utf-8")
+    for relative in ("第2话/说明.txt", "第2话/.hidden.jpg", ".缓存/page.jpg"):
+        ignored = folder / relative
+        ignored.parent.mkdir(parents=True, exist_ok=True)
+        ignored.write_text("忽略", encoding="utf-8")
+
+    result = binder.run([folder], {"prefix": "page_", "start_index": 7})
+
+    assert result.path_changes == [
+        PathChange(folder / relative, out_dir / f"page_{index:03d}.jpg")
+        for index, relative in enumerate(relative_paths, start=7)
+    ]
+    for change, relative in zip(result.path_changes, relative_paths, strict=True):
+        assert change.new_path.read_text(encoding="utf-8") == relative
+        assert change.old_path.read_text(encoding="utf-8") == relative
+    handler.extract.assert_not_called()
+
+
+def test_binder_directory_includes_nested_archive_images_and_metadata(
+    tmp_path, ext_config
+):
+    folder = tmp_path / "漫画"
+    folder.mkdir()
+    direct = folder / "10.jpg"
+    direct.write_bytes(b"direct page")
+    archive = folder / "chapter.cbz"
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr("pages/2.jpg", b"archive page")
+        stream.writestr("pages/ComicInfo.xml", b"archive metadata")
+    handler = ArchiveHandler(ext_config)
+    handler.seven_zip = None
+    output = tmp_path / "output"
+
+    result = Binder(output, ext_config, handler).run([folder])
+
+    archived_image = next(
+        change
+        for change in result.path_changes
+        if change.source_member == "pages/2.jpg"
+    )
+    archived_metadata = next(
+        change
+        for change in result.path_changes
+        if change.source_member == "pages/ComicInfo.xml"
+    )
+    assert archived_image.old_path == archive
+    assert archived_image.new_path.read_bytes() == b"archive page"
+    assert archived_metadata.old_path == archive
+    assert archived_metadata.new_path == output / "ComicInfo.xml"
+    assert archived_metadata.new_path.read_bytes() == b"archive metadata"
+    assert direct.read_bytes() == b"direct page"
+
+
+def test_bind_list_sequence_tracks_model_reordering(tmp_path, monkeypatch):
+    """序号取自当前行，移动素材和移除素材后均重新编号。"""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6.QtWidgets")
+    from PySide6.QtCore import QModelIndex
+    from PySide6.QtWidgets import QApplication
+
+    from koma.ui.pages.bind import _BindPathList
+
+    application = QApplication.instance() or QApplication([])
+    widget = _BindPathList()
+    paths = [tmp_path / name for name in ("2.jpg", "10.jpg", "封面.jpg")]
+    widget.add_paths(paths)
+    model = widget.model()
+    delegate = widget.itemDelegate()
+
+    def displayed_order():
+        return [
+            (delegate.sequence_text(model.index(row, 0)), path)
+            for row, path in enumerate(widget.paths())
+        ]
+
+    assert displayed_order() == list(zip(("1", "2", "3"), paths, strict=True))
+    assert model.moveRows(QModelIndex(), 2, 1, QModelIndex(), 0)
+    assert displayed_order() == [("1", paths[2]), ("2", paths[0]), ("3", paths[1])]
+    item = widget.takeItem(2)
+    widget.insertItem(0, item)
+    assert displayed_order() == [("1", paths[1]), ("2", paths[2]), ("3", paths[0])]
+    widget.takeItem(1)
+    assert displayed_order() == [("1", paths[1]), ("2", paths[0])]
+    assert delegate.sequence_text(QModelIndex()) == ""
+    widget.close()
+    application.processEvents()
+
+
 def test_binder_run_mixed_inputs(binder_setup):
     """测试核心流程：混合输入源 (图片 + 文件夹 + 压缩包)"""
     binder, tmp, out_dir, mock_handler = binder_setup
@@ -189,47 +316,59 @@ def test_binder_non_existent_path(binder_setup):
     assert not list(out_dir.iterdir())
 
 
-def test_binder_overwrite_existing(binder_setup):
-    """测试目标文件已存在时，应自动覆盖"""
+@pytest.mark.parametrize("name", ["000.jpg", "readme.txt"])
+def test_binder_rejects_existing_destination_before_staging(binder_setup, name):
+    """最后来源仅替代队列中的同名元数据，绝不覆盖用户已有输出。"""
     binder, tmp, out_dir, _ = binder_setup
-    img = tmp / "new.jpg"
-    img.write_text("New")
-
+    image = tmp / "new.jpg"
+    first = tmp / "first/readme.txt"
+    second = tmp / "second/readme.txt"
+    image.write_bytes(b"image")
+    for metadata in (first, second):
+        metadata.parent.mkdir()
+        metadata.write_text(metadata.parent.name)
     out_dir.mkdir()
-    (out_dir / "000.jpg").write_text("Old")
+    existing = out_dir / name
+    existing.write_bytes(b"old result")
 
-    binder.run([img])
-    assert (out_dir / "000.jpg").read_text() == "New"
+    with (
+        patch("koma.core.binder.shutil.copy2") as copy,
+        pytest.raises(FileExistsError, match="输出目标已存在"),
+    ):
+        binder.run([image, first, second])
+
+    copy.assert_not_called()
+    assert existing.read_bytes() == b"old result"
+    assert list(out_dir.iterdir()) == [existing]
+    assert image.read_bytes() == b"image"
+    assert first.read_text() == "first"
+    assert second.read_text() == "second"
 
 
-def test_binder_publish_failure_restores_previous_outputs(binder_setup, monkeypatch):
-    """后续发布失败时，已覆盖的旧输出必须恢复。"""
-    import os
-
+def test_binder_publish_failure_rolls_back_new_outputs(binder_setup, monkeypatch):
+    """后续发布失败时，移除本次已发布文件并保留无关旧输出。"""
     binder, tmp, out_dir, _ = binder_setup
     first = tmp / "first.jpg"
     second = tmp / "second.jpg"
     first.write_bytes(b"new first")
     second.write_bytes(b"new second")
     out_dir.mkdir()
-    (out_dir / "000.jpg").write_bytes(b"old first")
-    (out_dir / "001.jpg").write_bytes(b"old second")
-    real_replace = os.replace
+    previous = out_dir / "previous.jpg"
+    previous.write_bytes(b"old result")
 
     def fail_second_publish(source, target):
-        source = Path(source)
-        target = Path(target)
-        if source.name == "00000002.jpg" and target.name == "001.jpg":
+        if Path(target).name == "001.jpg":
             raise PermissionError("publication failed")
-        return real_replace(source, target)
+        return move_no_replace(source, target)
 
-    monkeypatch.setattr("koma.core.binder.os.replace", fail_second_publish)
+    monkeypatch.setattr("koma.core.binder.move_no_replace", fail_second_publish)
     with pytest.raises(PermissionError, match="publication failed"):
         binder.run([first, second])
 
-    assert (out_dir / "000.jpg").read_bytes() == b"old first"
-    assert (out_dir / "001.jpg").read_bytes() == b"old second"
-    assert not list(out_dir.glob(".koma-binder-*"))
+    assert previous.read_bytes() == b"old result"
+    assert list(out_dir.iterdir()) == [previous]
+    assert first.read_bytes() == b"new first"
+    assert second.read_bytes() == b"new second"
 
 
 def test_binder_rejects_hard_link_to_input(binder_setup):
@@ -265,7 +404,7 @@ def test_binder_cancel_during_staging_keeps_previous_outputs(binder_setup):
     for page in pages:
         page.write_bytes(b"new")
     out_dir.mkdir()
-    (out_dir / "000.jpg").write_bytes(b"old")
+    (out_dir / "previous.jpg").write_bytes(b"old")
     control = TaskControl("bind", lambda event: None)
 
     def progress(current, total, message):
@@ -274,7 +413,8 @@ def test_binder_cancel_during_staging_keeps_previous_outputs(binder_setup):
 
     with pytest.raises(TaskCancelled):
         binder.run(pages, progress_callback=progress, control=control)
-    assert (out_dir / "000.jpg").read_bytes() == b"old"
+    assert (out_dir / "previous.jpg").read_bytes() == b"old"
+    assert not (out_dir / "000.jpg").exists()
     assert not (out_dir / "001.jpg").exists()
     assert not list(out_dir.glob(".koma-binder-*"))
 
@@ -336,30 +476,474 @@ def test_binder_cancelled_archive_collection_does_not_create_output(binder_setup
 def test_binder_cancel_during_failed_publish_completes_rollback(
     binder_setup, monkeypatch
 ):
-    """发布失败和取消同时发生时，先恢复所有旧结果再传播失败。"""
-    import os
-
+    """发布失败和取消同时发生时，先回滚本次输出再传播失败。"""
     binder, tmp, out_dir, _ = binder_setup
     pages = [tmp / "first.jpg", tmp / "second.jpg"]
     for page in pages:
         page.write_bytes(b"new")
     out_dir.mkdir()
-    (out_dir / "000.jpg").write_bytes(b"old first")
-    (out_dir / "001.jpg").write_bytes(b"old second")
+    previous = out_dir / "previous.jpg"
+    previous.write_bytes(b"old result")
     control = TaskControl("bind", lambda event: None)
-    real_replace = os.replace
 
     def fail_second_publish(source, target):
         if Path(source).name == "00000002.jpg":
             control.cancel()
             raise PermissionError("publish failed")
-        return real_replace(source, target)
+        return move_no_replace(source, target)
 
-    monkeypatch.setattr("koma.core.binder.os.replace", fail_second_publish)
+    monkeypatch.setattr("koma.core.binder.move_no_replace", fail_second_publish)
     with pytest.raises(PermissionError, match="publish failed"):
         binder.run(pages, control=control)
-    assert (out_dir / "000.jpg").read_bytes() == b"old first"
-    assert (out_dir / "001.jpg").read_bytes() == b"old second"
+    assert previous.read_bytes() == b"old result"
+    assert list(out_dir.iterdir()) == [previous]
     assert not list(out_dir.glob(".koma-binder-*"))
     with pytest.raises(TaskCancelled):
         control.checkpoint()
+
+
+def test_binder_preserves_nested_whitelist_files(binder_setup):
+    """白名单按文件名扁平输出；不同目录的同名文件也只保留最后来源。"""
+    binder, tmp, out_dir, _ = binder_setup
+    folder = tmp / "来源"
+    for relative in (
+        "第2话/page.jpg",
+        "ComicInfo.xml",
+        "第2话/README.TXT",
+        "第2话/other.txt",
+        "__MACOSX/readme.txt",
+    ):
+        source = folder / relative
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(relative, encoding="utf-8")
+
+    result = binder.run([folder])
+
+    assert (out_dir / "000.jpg").read_text(encoding="utf-8") == "第2话/page.jpg"
+    assert (out_dir / "ComicInfo.xml").read_text(encoding="utf-8") == "ComicInfo.xml"
+    assert (out_dir / "README.TXT").read_text(encoding="utf-8") == "第2话/README.TXT"
+    assert not (out_dir / "第2话").exists()
+    assert not (out_dir / "__MACOSX").exists()
+    assert len(result.path_changes) == 3
+    assert (
+        PathChange(folder / "第2话/README.TXT", out_dir / "README.TXT")
+        in result.path_changes
+    )
+    assert (folder / "__MACOSX/readme.txt").read_text(
+        encoding="utf-8"
+    ) == "__MACOSX/readme.txt"
+
+
+def test_binder_preserves_archive_whitelist_members(tmp_path, ext_config):
+    """只含白名单成员的归档也能完整发布并保留原包来源。"""
+    archive = tmp_path / "来源.zip"
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr("章节/ComicInfo.xml", b"metadata")
+    handler = ArchiveHandler(ext_config)
+    handler.seven_zip = None
+    output = tmp_path / "output"
+
+    result = Binder(output, ext_config, handler).run([archive])
+
+    assert (output / "ComicInfo.xml").read_bytes() == b"metadata"
+    assert result.path_changes == [
+        PathChange(archive, output / "ComicInfo.xml", "章节/ComicInfo.xml")
+    ]
+
+
+@pytest.mark.parametrize("kind", ["directory", "file", "archive"])
+@pytest.mark.parametrize("order", [(0, 1), (1, 0), (0, 1, 0)])
+def test_binder_last_selected_metadata_wins(binder_setup, kind, order):
+    """真实目录、文件与归档允许重复入队，只发布队列最后来源及其映射。"""
+    binder, tmp, out_dir, _ = binder_setup
+    binder.archive_handler = ArchiveHandler(binder.ext_config)
+    binder.archive_handler.seven_zip = None
+    inputs = []
+    for name in ("first", "second"):
+        folder = tmp / name
+        folder.mkdir()
+        metadata = folder / "readme.txt"
+        metadata.write_text(name)
+        if kind == "directory":
+            inputs.append(folder)
+        elif kind == "file":
+            inputs.append(metadata)
+        else:
+            archive = folder / "book.zip"
+            with zipfile.ZipFile(archive, "w") as stream:
+                stream.writestr("readme.txt", name.encode())
+            inputs.append(archive)
+    inputs = [inputs[index] for index in order]
+    winner = inputs[-1]
+    original_archives = {
+        path: path.read_bytes() for path in inputs if path.suffix == ".zip"
+    }
+
+    result = binder.run(inputs)
+
+    expected_source = winner / "readme.txt" if kind == "directory" else winner
+    assert result.path_changes == [
+        PathChange(
+            expected_source,
+            out_dir / "readme.txt",
+            "readme.txt" if kind == "archive" else None,
+        )
+    ]
+    assert result.report_paths == []
+    expected_content = ("first", "second")[order[-1]]
+    assert (out_dir / "readme.txt").read_text() == expected_content
+    assert not list(out_dir.glob(".koma-binder-*"))
+    for name in ("first", "second"):
+        assert (tmp / name / "readme.txt").read_text() == name
+    for path, original in original_archives.items():
+        assert path.read_bytes() == original
+
+
+def test_binder_metadata_case_alias_uses_last_selected_path(binder_setup):
+    binder, tmp, out_dir, _ = binder_setup
+    first = tmp / "first/README.TXT"
+    second = tmp / "second/readme.txt"
+    for path in (first, second):
+        path.parent.mkdir()
+        path.write_text(path.parent.name)
+
+    result = binder.run([first, second])
+
+    assert result.path_changes == [PathChange(second, out_dir / second.name)]
+    assert (out_dir / second.name).read_text() == "second"
+    assert [path.name for path in out_dir.iterdir()] == [second.name]
+
+
+def test_binder_metadata_winner_cannot_overwrite_another_input(binder_setup):
+    binder, tmp, _, _ = binder_setup
+    folders = [tmp / "first", tmp / "second"]
+    for folder in folders:
+        folder.mkdir()
+        (folder / "readme.txt").write_text(folder.name)
+    binder.output_dir = folders[0]
+
+    with pytest.raises(ValueError, match="输出目标与输入文件冲突"):
+        binder.run(folders)
+
+    for folder in folders:
+        assert (folder / "readme.txt").read_text() == folder.name
+    assert not list(folders[0].glob(".koma-binder-*"))
+
+
+@pytest.mark.parametrize("kind", ["directory", "file", "archive"])
+def test_binder_can_disable_whitelist_copy(binder_setup, kind):
+    binder, tmp, out_dir, _ = binder_setup
+    folder = tmp / "source"
+    folder.mkdir()
+    image = folder / "page.jpg"
+    image.write_bytes(b"image")
+    metadata_paths = [
+        folder / "ComicInfo.xml",
+        folder / "第2话/comicinfo.xml",
+        folder / "第10话/COMICINFO.XML",
+    ]
+    for metadata in metadata_paths:
+        metadata.parent.mkdir(parents=True, exist_ok=True)
+        metadata.write_bytes(b"metadata")
+    if kind == "directory":
+        inputs = [folder]
+    elif kind == "file":
+        inputs = [image, *metadata_paths]
+    else:
+        archive = tmp / "source.zip"
+        with zipfile.ZipFile(archive, "w") as stream:
+            stream.writestr("page.jpg", b"image")
+            for metadata in metadata_paths:
+                stream.writestr(metadata.relative_to(folder).as_posix(), b"metadata")
+        binder.archive_handler = ArchiveHandler(binder.ext_config)
+        binder.archive_handler.seven_zip = None
+        original_archive = archive.read_bytes()
+        inputs = [archive]
+    out_dir.mkdir()
+    previous = out_dir / "ComicInfo.xml"
+    previous.write_bytes(b"old metadata")
+
+    result = binder.run(inputs, {"preserve_whitelist": False})
+
+    assert len(result.path_changes) == 1
+    assert result.report_paths == []
+    assert (out_dir / "000.jpg").read_bytes() == b"image"
+    assert previous.read_bytes() == b"old metadata"
+    assert {path.name for path in out_dir.iterdir()} == {"000.jpg", "ComicInfo.xml"}
+    assert image.read_bytes() == b"image"
+    for metadata in metadata_paths:
+        assert metadata.read_bytes() == b"metadata"
+    if kind == "archive":
+        assert archive.read_bytes() == original_archive
+
+
+def test_binder_metadata_winner_publish_failure_rolls_back(binder_setup):
+    """只暂存最终元数据，后续发布失败时回滚胜出项且不改已有文件。"""
+    binder, tmp, out_dir, _ = binder_setup
+    folders = [tmp / "first", tmp / "second"]
+    for folder in folders:
+        folder.mkdir()
+        (folder / "readme.txt").write_text(folder.name)
+    extra = folders[-1] / "nested/ComicInfo.xml"
+    extra.parent.mkdir()
+    extra.write_bytes(b"extra metadata")
+    out_dir.mkdir()
+    previous = out_dir / "previous.txt"
+    previous.write_bytes(b"old result")
+
+    def fail_extra(staged, destination):
+        if destination.name == extra.name:
+            raise OSError("metadata publish failed")
+        return move_no_replace(staged, destination)
+
+    with (
+        patch("koma.core.binder.shutil.copy2", wraps=shutil.copy2) as copy,
+        patch("koma.core.binder.move_no_replace", side_effect=fail_extra),
+        pytest.raises(OSError, match="metadata publish failed"),
+    ):
+        binder.run(folders)
+
+    assert [call.args[0] for call in copy.call_args_list] == [
+        folders[-1] / "readme.txt",
+        extra,
+    ]
+    assert previous.read_bytes() == b"old result"
+    assert list(out_dir.iterdir()) == [previous]
+    for folder in folders:
+        assert (folder / "readme.txt").read_text() == folder.name
+    assert extra.read_bytes() == b"extra metadata"
+
+
+def test_binder_whitelist_publish_failure_rolls_back_images(binder_setup):
+    """白名单发布失败时移除本次图片，保留无关旧输出与全部来源。"""
+    binder, tmp, out_dir, _ = binder_setup
+    folder = tmp / "source"
+    (folder / "nested").mkdir(parents=True)
+    (folder / "page.jpg").write_bytes(b"new image")
+    (folder / "nested/readme.txt").write_bytes(b"metadata")
+    out_dir.mkdir()
+    previous = out_dir / "previous.jpg"
+    previous.write_bytes(b"old image")
+
+    def fail_metadata(staged, destination):
+        if destination.name == "readme.txt":
+            raise OSError("metadata publish failed")
+        return move_no_replace(staged, destination)
+
+    with (
+        patch("koma.core.binder.move_no_replace", side_effect=fail_metadata),
+        pytest.raises(OSError, match="metadata publish failed"),
+    ):
+        binder.run([folder])
+
+    assert previous.read_bytes() == b"old image"
+    assert list(out_dir.iterdir()) == [previous]
+    assert (folder / "page.jpg").read_bytes() == b"new image"
+    assert (folder / "nested/readme.txt").read_bytes() == b"metadata"
+
+
+def test_binder_flat_whitelist_ignores_original_parent_conflicts(binder_setup):
+    """原相对目录不再成为输出父路径，不与用户已有同名文件冲突。"""
+    binder, tmp, out_dir, _ = binder_setup
+    folder = tmp / "source"
+    (folder / "nested").mkdir(parents=True)
+    metadata = folder / "nested/readme.txt"
+    metadata.write_bytes(b"metadata")
+    out_dir.mkdir()
+    (out_dir / "nested").write_bytes(b"keep")
+
+    result = binder.run([folder])
+
+    assert result.path_changes == [PathChange(metadata, out_dir / "readme.txt")]
+    assert (out_dir / "nested").read_bytes() == b"keep"
+    assert (out_dir / "readme.txt").read_bytes() == b"metadata"
+    assert not list(out_dir.glob(".koma-binder-*"))
+
+
+@pytest.mark.parametrize("kind", ["directory", "archive"])
+def test_binder_nested_metadata_uses_natural_order_not_creation_order(
+    binder_setup, kind
+):
+    """不同子路径、不同大小写的白名单同名文件按自然序只选最后一个。"""
+    binder, tmp, out_dir, _ = binder_setup
+    entries = {
+        "第10话/CoMiCiNfO.XmL": b"last",
+        "第2话/comicinfo.xml": b"second",
+        "ComicInfo.xml": b"first",
+    }
+    if kind == "directory":
+        source = tmp / "source"
+        for relative, content in entries.items():
+            path = source / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        expected_source = source / "第10话/CoMiCiNfO.XmL"
+        member = None
+    else:
+        source = tmp / "source.zip"
+        with zipfile.ZipFile(source, "w") as stream:
+            for relative, content in entries.items():
+                stream.writestr(relative, content)
+        original_archive = source.read_bytes()
+        binder.archive_handler = ArchiveHandler(binder.ext_config)
+        binder.archive_handler.seven_zip = None
+        expected_source = source
+        member = "第10话/CoMiCiNfO.XmL"
+
+    with patch("koma.core.binder.shutil.copy2", wraps=shutil.copy2) as copy:
+        result = binder.run([source])
+
+    assert copy.call_count == 1
+    assert result.path_changes == [
+        PathChange(expected_source, out_dir / "CoMiCiNfO.XmL", member)
+    ]
+    assert result.report_paths == []
+    assert [path.name for path in out_dir.iterdir()] == ["CoMiCiNfO.XmL"]
+    assert (out_dir / "CoMiCiNfO.XmL").read_bytes() == b"last"
+    if kind == "directory":
+        for relative, content in entries.items():
+            assert (source / relative).read_bytes() == content
+    else:
+        assert source.read_bytes() == original_archive
+
+
+@pytest.mark.parametrize("order", tuple(permutations(("directory", "archive", "file"))))
+def test_binder_mixed_metadata_sources_follow_input_queue(binder_setup, order):
+    """目录、归档及显式文件没有类型优先级，队列最后来源胜出。"""
+    binder, tmp, out_dir, _ = binder_setup
+    folder = tmp / "directory"
+    directory_metadata = folder / "nested/comicinfo.xml"
+    directory_metadata.parent.mkdir(parents=True)
+    directory_metadata.write_bytes(b"directory")
+    archive = tmp / "archive.zip"
+    member = "metadata/COMICINFO.XML"
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr(member, b"archive")
+    original_archive = archive.read_bytes()
+    explicit = tmp / "ComicInfo.xml"
+    explicit.write_bytes(b"file")
+    inputs = {"directory": folder, "archive": archive, "file": explicit}
+    sources = {
+        "directory": (directory_metadata, None, directory_metadata.name),
+        "archive": (archive, member, "COMICINFO.XML"),
+        "file": (explicit, None, explicit.name),
+    }
+    binder.archive_handler = ArchiveHandler(binder.ext_config)
+    binder.archive_handler.seven_zip = None
+
+    result = binder.run([inputs[kind] for kind in order])
+
+    source, source_member, name = sources[order[-1]]
+    assert result.path_changes == [PathChange(source, out_dir / name, source_member)]
+    assert result.report_paths == []
+    assert (out_dir / name).read_text() == order[-1]
+    assert [path.name for path in out_dir.iterdir()] == [name]
+    assert directory_metadata.read_bytes() == b"directory"
+    assert explicit.read_bytes() == b"file"
+    assert archive.read_bytes() == original_archive
+
+
+@pytest.mark.parametrize("last_kind", ["directory", "archive"])
+def test_binder_directory_interleaves_archive_metadata_by_natural_path(
+    binder_setup, last_kind
+):
+    """目录与其中的归档共同按路径自然序挑选元数据，不改变图片排序编号。"""
+    binder, tmp, out_dir, _ = binder_setup
+    folder = tmp / "source"
+    directory_label = "第10话" if last_kind == "directory" else "第2话"
+    archive_label = "第2话" if last_kind == "directory" else "第10话"
+    direct = folder / directory_label / "ComicInfo.xml"
+    direct.parent.mkdir(parents=True)
+    direct.write_bytes(b"directory metadata")
+    page = direct.with_name("2.jpg")
+    page.write_bytes(b"directory page")
+    archive = folder / f"{archive_label}.cbz"
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr("第10话/COMICINFO.XML", b"archive metadata")
+        stream.writestr("第2话/comicinfo.xml", b"earlier metadata")
+        stream.writestr("10.jpg", b"archive page 10")
+        stream.writestr("2.jpg", b"archive page 2")
+    original_archive = archive.read_bytes()
+    binder.archive_handler = ArchiveHandler(binder.ext_config)
+    binder.archive_handler.seven_zip = None
+
+    result = binder.run([folder], {"prefix": "page_", "start_index": 12})
+
+    image_changes = result.path_changes[:3]
+    expected_pages = [b"archive page 2", b"archive page 10", b"directory page"]
+    if last_kind == "archive":
+        expected_pages = [expected_pages[-1], *expected_pages[:-1]]
+    assert [change.new_path.name for change in image_changes] == [
+        "page_012.jpg",
+        "page_013.jpg",
+        "page_014.jpg",
+    ]
+    assert [change.new_path.read_bytes() for change in image_changes] == expected_pages
+    expected_metadata = (
+        PathChange(direct, out_dir / "ComicInfo.xml")
+        if last_kind == "directory"
+        else PathChange(archive, out_dir / "COMICINFO.XML", "第10话/COMICINFO.XML")
+    )
+    assert result.path_changes[3:] == [expected_metadata]
+    assert expected_metadata.new_path.read_bytes() == f"{last_kind} metadata".encode()
+    assert direct.read_bytes() == b"directory metadata"
+    assert page.read_bytes() == b"directory page"
+    assert archive.read_bytes() == original_archive
+
+
+def test_binder_metadata_appearing_during_publication_is_not_overwritten(binder_setup):
+    """预检后出现的用户目标也由无覆盖发布保护，已发布图片随失败回滚。"""
+    binder, tmp, out_dir, _ = binder_setup
+    image = tmp / "page.jpg"
+    image.write_bytes(b"image")
+    first = tmp / "first/readme.txt"
+    second = tmp / "second/readme.txt"
+    for metadata in (first, second):
+        metadata.parent.mkdir()
+        metadata.write_text(metadata.parent.name)
+
+    def progress(current, total, message):
+        if message == "导出: 000.jpg":
+            (out_dir / "readme.txt").write_bytes(b"external metadata")
+
+    with pytest.raises(FileExistsError):
+        binder.run([image, first, second], progress_callback=progress)
+
+    assert (out_dir / "readme.txt").read_bytes() == b"external metadata"
+    assert [path.name for path in out_dir.iterdir()] == ["readme.txt"]
+    assert image.read_bytes() == b"image"
+    assert first.read_text() == "first"
+    assert second.read_text() == "second"
+
+
+def test_binder_failed_rollback_retains_staged_metadata(binder_setup, monkeypatch):
+    """回滚失败保留暂存文件并明确报错，不误报成功或清除剩余资料。"""
+    binder, tmp, out_dir, _ = binder_setup
+    image = tmp / "page.jpg"
+    metadata = tmp / "readme.txt"
+    image.write_bytes(b"image")
+    metadata.write_bytes(b"metadata")
+    unlink = Path.unlink
+
+    def fail_metadata(staged, destination):
+        if destination.name == "readme.txt":
+            raise OSError("metadata publish failed")
+        return move_no_replace(staged, destination)
+
+    def fail_rollback(path, *args, **kwargs):
+        if path == out_dir / "000.jpg":
+            raise PermissionError("rollback failed")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr("koma.core.binder.move_no_replace", fail_metadata)
+    monkeypatch.setattr(Path, "unlink", fail_rollback)
+    with pytest.raises(RuntimeError, match="发布失败且回滚未完成；暂存文件保留在"):
+        binder.run([image, metadata])
+
+    stages = list(out_dir.glob(".koma-binder-*"))
+    assert len(stages) == 1
+    assert (stages[0] / "00000002.txt").read_bytes() == b"metadata"
+    assert (out_dir / "000.jpg").read_bytes() == b"image"
+    assert not (out_dir / "readme.txt").exists()
+    assert image.read_bytes() == b"image"
+    assert metadata.read_bytes() == b"metadata"

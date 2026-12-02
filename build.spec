@@ -1,5 +1,7 @@
 """唯一 Qt 入口的 Lite / Full 单文件构建；依赖缺失必须在打包前失败。"""
 
+import hashlib
+import json
 import logging
 import os
 import re
@@ -33,7 +35,9 @@ def resolve_executable(value, filename):
             if Path(target).name.casefold() != filename.casefold():
                 tokens = re.findall(r'"([^"]+)"|(\S+)', fields.get("args", ""))
                 targets = [a or b for a, b in tokens]
-                targets = [p for p in targets if Path(p).name.casefold() == filename.casefold()]
+                targets = [
+                    p for p in targets if Path(p).name.casefold() == filename.casefold()
+                ]
                 if len(targets) != 1:
                     raise RuntimeError(f"无法从 {shim} 解析 {filename} 的真实路径")
                 target = targets[0]
@@ -66,12 +70,16 @@ def find_executable(filename, local=None):
         for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
             for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
                 try:
-                    with winreg.OpenKey(hive, r"SOFTWARE\7-Zip", 0, winreg.KEY_READ | view) as key:
+                    with winreg.OpenKey(
+                        hive, r"SOFTWARE\7-Zip", 0, winreg.KEY_READ | view
+                    ) as key:
                         folder, _ = winreg.QueryValueEx(key, "Path")
                     return resolve_executable(Path(folder) / filename, filename)
                 except OSError:
                     continue
-    raise RuntimeError(f"构建依赖缺失：未找到真实 {filename}（项目资源 / PATH / 安装注册表）")
+    raise RuntimeError(
+        f"构建依赖缺失：未找到真实 {filename}（项目资源 / PATH / 安装注册表）"
+    )
 
 
 # 资源目录里的可执行文件只能经下方显式选择，避免 Lite 混入 FFmpeg。
@@ -81,15 +89,34 @@ datas = [
     if path.is_file() and path.suffix.casefold() not in {".exe", ".dll"}
 ]
 for filename in (
-    "onnx/mobilenet_v3_small_features.onnx",
-    "onnx/mobilenet_v3_small_features.onnx.data",
+    "onnx/mobilenet/mobilenet_v3_small_features.onnx",
+    "onnx/mobilenet/mobilenet_v3_small_features.onnx.data",
+    "onnx/wechat_qr/detect_2026april.onnx",
+    "onnx/wechat_qr/sr_2026april.onnx",
+    "onnx/wechat_qr/models.json",
+    "onnx/wechat_qr/LICENSE",
     "koma.ico",
     "licenses/Qt-NOTICES.txt",
     "licenses/THIRD-PARTY-NOTICES.txt",
     "licenses/Qt-SOURCE-EVIDENCE.txt",
 ):
-    if not (RESOURCES / filename).is_file() or not (RESOURCES / filename).stat().st_size:
+    if (
+        not (RESOURCES / filename).is_file()
+        or not (RESOURCES / filename).stat().st_size
+    ):
         raise RuntimeError(f"构建资源缺失或为空：{RESOURCES / filename}")
+
+# 新增 QR 权重与目录许可按固定来源清单校验，不改动封面模型。
+qr_resources = RESOURCES / "onnx" / "wechat_qr"
+qr_manifest = json.loads((qr_resources / "models.json").read_text(encoding="utf-8"))
+for entry in [*qr_manifest["models"], qr_manifest["license"]]:
+    path = qr_resources / entry["filename"]
+    if path.stat().st_size != entry["size_bytes"]:
+        raise RuntimeError(f"二维码资源大小校验失败：{path}")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != entry["sha256"]:
+        raise RuntimeError(f"二维码资源 SHA256 校验失败：{path}")
 
 local_7z = RESOURCES / "7z" / "7z.exe"
 local_dll = local_7z.with_suffix(".dll")
@@ -121,14 +148,27 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        "tkinter", "_tkinter", "tkinterdnd2", "PIL.ImageTk",
-        "PyQt5", "PyQt6", "PySide2",
-        "PySide6.QtQml", "PySide6.QtQmlCore", "PySide6.QtQmlMeta",
-        "PySide6.QtQmlModels", "PySide6.QtQmlWorkerScript",
-        "PySide6.QtQuick", "PySide6.QtQuickWidgets", "PySide6.QtQuickControls2",
-        "PySide6.QtQuick3D", "PySide6.QtWebEngineCore",
-        "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick",
-        "PySide6.QtPdf", "PySide6.QtPdfWidgets",
+        "tkinter",
+        "_tkinter",
+        "tkinterdnd2",
+        "PIL.ImageTk",
+        "PyQt5",
+        "PyQt6",
+        "PySide2",
+        "PySide6.QtQml",
+        "PySide6.QtQmlCore",
+        "PySide6.QtQmlMeta",
+        "PySide6.QtQmlModels",
+        "PySide6.QtQmlWorkerScript",
+        "PySide6.QtQuick",
+        "PySide6.QtQuickWidgets",
+        "PySide6.QtQuickControls2",
+        "PySide6.QtQuick3D",
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtWebEngineQuick",
+        "PySide6.QtPdf",
+        "PySide6.QtPdfWidgets",
         "PySide6.QtTest",
     ],
     noarchive=False,

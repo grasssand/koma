@@ -3,6 +3,7 @@
 import ctypes
 import errno
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -16,6 +17,40 @@ def validate_prefix(prefix: str) -> None:
         char in '<>:"/\\|?*' or ord(char) < 32 for char in prefix
     ):
         raise ValueError("文件名前缀不能包含路径分隔符或非法文件名字符")
+
+
+def output_name(kind: str, input_name: str) -> str:
+    """以工具标识和输入名称生成单一安全名称，保留中文和内部空格。"""
+    return re.sub(
+        r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f]', "_", f"({kind.strip()}) {input_name}"
+    ).rstrip(" .")
+
+
+def available_directory(path: Path, *, create: bool = False) -> Path:
+    """预览或独占创建空闲目录；重名从 (2) 递增，不合并已有内容。"""
+    candidate = path
+    index = 2
+    while True:
+        if create:
+            try:
+                candidate.mkdir(parents=True)
+            except FileExistsError:
+                if not os.path.lexists(candidate):
+                    raise
+            else:
+                return candidate
+        elif not os.path.lexists(candidate):
+            return candidate
+        candidate = path.with_name(f"{path.name} ({index})")
+        index += 1
+
+
+def output_directory(kind: str, source: Path, *, unique: bool = True) -> Path:
+    """由工具标识与输入生成同级输出目录；unique=False 仅生成稳定基名。"""
+    source = source.expanduser().absolute()
+    input_name = source.stem if source.is_file() else source.name
+    base = source.parent / output_name(kind, input_name or "结果")
+    return available_directory(base) if unique else base
 
 
 @contextmanager

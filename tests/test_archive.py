@@ -1,11 +1,16 @@
+import io
+import logging
+import os
 import shutil
+import stat
 import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from PIL import Image
 
-from koma.core.archive import ArchiveHandler
+from koma.core.archive import ArchiveHandler, cleanup_stale_extract_workspaces
 from koma.core.task import TaskCancelled, TaskControl
 
 MINIMAL_PNG = (
@@ -39,25 +44,41 @@ def test_init_detection(ext_config):
         assert h.seven_zip == "/bin/7z"
 
 
-def test_extract_smart_folder_nested(tmp_path, handler_no_7z):
-    """测试智能解压：嵌套结构"""
+@pytest.mark.parametrize(
+    "extra_members",
+    [
+        pytest.param({}, id="single-directory"),
+        pytest.param(
+            {"__MACOSX/info": b"junk", "Thumbs.db": b"junk"},
+            id="with-siblings",
+        ),
+    ],
+)
+def test_extract_smart_folder_nested(tmp_path, handler_no_7z, extra_members):
+    """仅展开纯单目录；存在同级成员时保留外层及所有成员。"""
     archive_path = tmp_path / "comic.zip"
     temp_root = tmp_path / "temp"
+    contents = {"InnerFolder/01.jpg": b"image", **extra_members}
 
     with zipfile.ZipFile(archive_path, "w") as zf:
-        zf.writestr("InnerFolder/01.jpg", b"image")
-        zf.writestr("__MACOSX/info", b"junk")
-        zf.writestr("Thumbs.db", b"junk")
+        for name, content in contents.items():
+            zf.writestr(name, content)
 
     result = handler_no_7z.extract(archive_path, temp_root)
     result_path = result.root
-    assert set(result.members) == {"InnerFolder/01.jpg", "__MACOSX/info", "Thumbs.db"}
-    assert result.members["InnerFolder/01.jpg"] == result_path / "01.jpg"
+    image_root = result_path / "InnerFolder" if extra_members else result_path
+    assert set(result.members) == set(contents)
+    assert result.members["InnerFolder/01.jpg"] == image_root / "01.jpg"
     assert all(path.is_absolute() for path in result.members.values())
 
-    assert result_path.name == "InnerFolder"
+    assert result_path.name == ("comic" if extra_members else "InnerFolder")
     assert result_path.is_relative_to(temp_root)
-    assert (result_path / "01.jpg").read_bytes() == b"image"
+    for name, content in contents.items():
+        member = result.members[name]
+        assert member.is_relative_to(result_path)
+        assert member.read_bytes() == content
+    for name in extra_members:
+        assert result.members[name] == result_path / name
 
 
 def test_extract_smart_folder_flat(tmp_path, handler_no_7z):
@@ -95,32 +116,32 @@ def test_7z_command_generation(tmp_path, handler_with_7z):
         assert kwargs["cwd"] == str(src)
 
 
-def test_real_zip_pack_filtering(tmp_path, handler_no_7z):
-    """测试真实打包：验证垃圾文件过滤功能"""
+def test_real_zip_pack_preserves_all_files(tmp_path, handler_no_7z):
+    """真实打包保留所有成员；清理过滤仅由扫描清理负责。"""
     src_dir = tmp_path / "source"
     src_dir.mkdir()
 
-    (src_dir / "01.jpg").write_bytes(b"image")
-    (src_dir / "info.txt").write_text("info")
-    (src_dir / "Thumbs.db").touch()
-    (src_dir / "desktop.ini").touch()
-    (src_dir / ".ds_store").touch()
+    for name, content in {
+        "01.jpg": b"image",
+        "info.txt": b"info",
+        "Thumbs.db": b"database",
+        "desktop.ini": b"settings",
+        ".ds_store": b"metadata",
+    }.items():
+        (src_dir / name).write_bytes(content)
 
     out_cbz = tmp_path / "output.cbz"
+    assert handler_no_7z.pack(src_dir, out_cbz, fmt="cbz")
 
-    success = handler_no_7z.pack(src_dir, out_cbz, fmt="cbz")
-
-    assert success is True
-    assert out_cbz.exists()
-
-    with zipfile.ZipFile(out_cbz, "r") as zf:
-        names = zf.namelist()
-        assert "01.jpg" in names
-        assert "info.txt" in names
-        # 确认垃圾文件没被打包进去
-        assert "Thumbs.db" not in names
-        assert "desktop.ini" not in names
-        assert ".ds_store" not in names
+    with zipfile.ZipFile(out_cbz) as archive:
+        assert set(archive.namelist()) == {
+            "01.jpg",
+            "info.txt",
+            "Thumbs.db",
+            "desktop.ini",
+            ".ds_store",
+        }
+        assert archive.read("Thumbs.db") == b"database"
 
 
 def test_real_zip_extract(tmp_path, handler_no_7z):
@@ -153,6 +174,7 @@ def test_extract_cover_native_zip(tmp_path, handler_no_7z):
     assert img is not None
     assert img.size == (1, 1)  # 成功解析出真实的图像属性
     assert img.format in ("PNG", None)
+    img.close()
 
 
 def test_extract_cover_7z_fallback(tmp_path, handler_with_7z):
@@ -187,10 +209,13 @@ def test_extract_cover_7z_fallback(tmp_path, handler_with_7z):
         args_ext = mock_run.call_args_list[1][0][0]
         assert "e" in args_ext
         assert "-so" in args_ext
-        assert "01.png" in args_ext
+        assert "-i!01.png" in args_ext
+        assert "-spd" in args_ext
+        assert "--" in args_ext
+        img.close()
 
 
-def test_extract_cover_no_images(tmp_path, handler_no_7z):
+def test_extract_cover_no_images(tmp_path, handler_no_7z, caplog):
     """测试当压缩包内没有合法图片时返回 None"""
     zip_path = tmp_path / "no_images.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
@@ -199,6 +224,7 @@ def test_extract_cover_no_images(tmp_path, handler_no_7z):
 
     img = handler_no_7z.extract_cover(zip_path)
     assert img is None
+    assert "归档没有可解码封面" in caplog.text
 
 
 has_7z = shutil.which("7z") is not None
@@ -458,15 +484,17 @@ def test_extract_preserves_full_tree_and_original_members(tmp_path, handler_no_7
             assert path.read_bytes() == contents[name]
 
 
-def test_pack_preserves_junk_and_empty_directories(tmp_path, handler_no_7z):
-    """精确保留模式不会过滤未选中的垃圾或空目录。"""
+def test_pack_preserves_unselected_members_and_empty_directories(
+    tmp_path, handler_no_7z
+):
+    """归档打包默认保留输入中的所有成员和空目录。"""
     source = tmp_path / "source"
     (source / "__MACOSX" / "empty").mkdir(parents=True)
     (source / "空目录").mkdir()
     (source / "Thumbs.db").write_bytes(b"keep")
     (source / "01.jpg").write_bytes(b"page")
     output = tmp_path / "result.zip"
-    assert handler_no_7z.pack(source, output, include_system_junk=True)
+    assert handler_no_7z.pack(source, output, include_directories=True)
     with zipfile.ZipFile(output) as zf:
         assert set(zf.namelist()) == {
             "__MACOSX/",
@@ -555,15 +583,13 @@ def test_7z_member_mapping_retains_original_separators(tmp_path, handler_with_7z
     assert members == {"pages\\01.jpg": output / "pages" / "01.jpg"}
 
 
-def test_7z_precise_pack_has_no_junk_exclusions(tmp_path, handler_with_7z):
-    """精确模式不能向 7z 传隐式垃圾排除参数。"""
+def test_7z_pack_does_not_add_name_based_exclusions(tmp_path, handler_with_7z):
+    """7-Zip 打包不根据文件名添加排除规则。"""
     source = tmp_path / "source"
     (source / "__MACOSX").mkdir(parents=True)
     with patch.object(handler_with_7z, "_run_subprocess", return_value=True) as run:
-        assert handler_with_7z.pack(
-            source, tmp_path / "result.7z", fmt="7z", include_system_junk=True
-        )
-    assert not any(arg.startswith("-xr!") for arg in run.call_args.args[0])
+        assert handler_with_7z.pack(source, tmp_path / "result.7z", fmt="7z")
+    assert not any(arg.startswith("-x") for arg in run.call_args.args[0])
 
 
 def test_7z_cancel_waits_for_extract_command_return(tmp_path, handler_with_7z):
@@ -604,3 +630,297 @@ def test_cover_extraction_does_not_swallow_cancellation(tmp_path, handler_no_7z)
         pytest.raises(TaskCancelled),
     ):
         handler_no_7z.extract_cover(archive, control=control)
+
+
+def test_stale_extract_cleanup_removes_only_old_workspace_directories(tmp_path):
+    now = 2_000_000_000.0
+    stale = tmp_path / "koma_extract_stale"
+    recent = tmp_path / "koma_extract_recent"
+    unrelated = tmp_path / "other-session"
+    for path in (stale, recent, unrelated):
+        path.mkdir()
+    os.utime(stale, (now - 31 * 24 * 60 * 60, now - 31 * 24 * 60 * 60))
+    os.utime(recent, (now - 60, now - 60))
+    os.utime(unrelated, (now - 9 * 24 * 60 * 60, now - 9 * 24 * 60 * 60))
+
+    removed = cleanup_stale_extract_workspaces(now, root=tmp_path)
+
+    assert removed == 1
+    assert not stale.exists()
+    assert recent.is_dir()
+    assert unrelated.is_dir()
+
+
+def test_extract_result_tracks_workspace(tmp_path, handler_no_7z):
+    archive = tmp_path / "book.zip"
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("page.jpg", b"page")
+
+    extracted = handler_no_7z.extract(archive, tmp_path / "sessions")
+
+    assert extracted.workspace is not None
+    assert extracted.workspace.is_dir()
+    assert extracted.root.is_relative_to(extracted.workspace)
+
+
+def _cover_png(color):
+    with Image.new("RGB", (7, 3), color) as image, io.BytesIO() as stream:
+        image.save(stream, format="PNG")
+        return stream.getvalue()
+
+
+@pytest.mark.parametrize("backend", ["zip", "7z"])
+def test_cover_tries_next_decodable_member_naturally(
+    tmp_path, handler_no_7z, handler_with_7z, monkeypatch, caplog, backend
+):
+    """坏首图不丢整本，且源流关闭后返回图片仍可读；不优先 cover 文件名。"""
+    encoded = _cover_png("blue")
+    contents = {
+        "10.png": _cover_png("blue"),
+        "2.png": _cover_png("red"),
+        "1.png": encoded[: encoded.index(b"IDAT") + 5],
+        "cover.png": _cover_png("green"),
+    }
+    archive_path = tmp_path / f"book.{backend}"
+    if backend == "zip":
+        handler = handler_no_7z
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            for name, payload in contents.items():
+                archive.writestr(name, payload)
+    else:
+        handler = handler_with_7z
+        archive_path.touch()
+
+    requested = []
+    commands = []
+
+    def run_7z(command, **kwargs):
+        commands.append(command)
+        if command[1] == "l":
+            return MagicMock(
+                returncode=0,
+                stdout="".join(f"Path = {name}\n" for name in contents),
+            )
+        member = next(arg[3:] for arg in command if arg.startswith("-i!"))
+        requested.append(member)
+        return MagicMock(returncode=0, stdout=contents[member])
+
+    streams = []
+    original_open = Image.open
+
+    def track_decode(stream, *args, **kwargs):
+        streams.append(stream)
+        return original_open(stream, *args, **kwargs)
+
+    monkeypatch.setattr("koma.core.archive.subprocess.run", run_7z)
+    monkeypatch.setattr("koma.core.archive.Image.open", track_decode)
+    with (
+        caplog.at_level(logging.WARNING),
+        patch.object(zipfile.ZipFile, "extract") as extract,
+    ):
+        image = handler.extract_cover(archive_path)
+    assert image is not None
+    with image:
+        assert image.size == (7, 3)
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+    assert len(streams) == 2
+    assert all(stream.closed for stream in streams)
+    extract.assert_not_called()
+    assert "1.png" in caplog.text
+    assert str(archive_path) in caplog.text
+    assert list(tmp_path.iterdir()) == [archive_path]
+    if backend == "7z":
+        assert requested == ["1.png", "2.png"]
+        assert [command[1] for command in commands] == ["l", "e", "e"]
+        assert all("-so" in command for command in commands[1:])
+    else:
+        assert [stream.name for stream in streams] == ["1.png", "2.png"]
+
+
+@pytest.mark.parametrize("backend", ["zip", "7z"])
+def test_all_broken_archive_covers_are_reported(
+    tmp_path, handler_no_7z, handler_with_7z, monkeypatch, caplog, backend
+):
+    archive_path = tmp_path / f"broken.{backend}"
+    if backend == "zip":
+        handler = handler_no_7z
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("10.png", b"broken ten")
+            archive.writestr("2.png", b"broken two")
+    else:
+        handler = handler_with_7z
+        archive_path.touch()
+        monkeypatch.setattr(
+            "koma.core.archive.subprocess.run",
+            MagicMock(
+                side_effect=[
+                    MagicMock(returncode=0, stdout="Path = 10.png\nPath = 2.png\n"),
+                    MagicMock(returncode=0, stdout=b"broken two"),
+                    MagicMock(returncode=0, stdout=b"broken ten"),
+                ]
+            ),
+        )
+    with caplog.at_level(logging.WARNING):
+        assert handler.extract_cover(archive_path) is None
+    assert "2.png" in caplog.text
+    assert "10.png" in caplog.text
+    assert "归档没有可解码封面" in caplog.text
+    assert str(archive_path) in caplog.text
+
+
+@pytest.mark.parametrize("member", ["-cover*.png", "@cover?.png", "pages\\01.png"])
+def test_7z_cover_member_is_a_literal_include(tmp_path, handler_with_7z, member):
+    """成员即使含开关、列表文件或通配符语法，也只能选择清单中的单个字面名称。"""
+    archive_path = tmp_path / "-book.7z"
+    archive_path.touch()
+    with patch("koma.core.archive.subprocess.run") as run:
+        run.side_effect = [
+            MagicMock(returncode=0, stdout=f"Path = {member}\n"),
+            MagicMock(returncode=0, stdout=_cover_png("red")),
+        ]
+        image = handler_with_7z.extract_cover(archive_path)
+    assert image is not None
+    with image:
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+    command = run.call_args.args[0]
+    assert f"-i!{member}" in command
+    assert "-spd" in command
+    assert "-ssc" in command
+    assert "-r-" in command
+    assert command[command.index("--") + 1 :] == [str(archive_path.resolve())]
+    assert member not in command
+
+
+def test_zip_cover_skips_unsafe_and_link_members(tmp_path, handler_no_7z, caplog):
+    archive_path = tmp_path / "unsafe.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        for name in ("../0.png", "/0.png", "C:/0.png", "..\\backslash.png"):
+            archive.writestr(name, _cover_png("blue"))
+        link = zipfile.ZipInfo("1.png")
+        link.create_system = 3
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive.writestr(link, _cover_png("blue"))
+        archive.writestr("2.png", _cover_png("red"))
+    with caplog.at_level(logging.WARNING):
+        image = handler_no_7z.extract_cover(archive_path)
+    assert image is not None
+    with image:
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+    assert "不安全的封面成员" in caplog.text
+    assert list(tmp_path.iterdir()) == [archive_path]
+
+
+@pytest.mark.parametrize("backend", ["zip", "7z"])
+def test_cover_decode_error_during_cancellation_is_propagated(
+    tmp_path, handler_no_7z, handler_with_7z, backend
+):
+    """最后一张图解码失败时的取消也不能变成无封面的成功返回。"""
+    archive_path = tmp_path / f"cancelled.{backend}"
+    if backend == "zip":
+        handler = handler_no_7z
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("1.png", MINIMAL_PNG)
+    else:
+        handler = handler_with_7z
+        archive_path.touch()
+    control = TaskControl("cover", lambda event: None)
+    streams = []
+
+    def cancel_decode(stream, *args, **kwargs):
+        streams.append(stream)
+        control.cancel()
+        raise OSError("解码中断")
+
+    with (
+        patch("koma.core.archive.Image.open", side_effect=cancel_decode),
+        patch("koma.core.archive.subprocess.run") as run,
+        pytest.raises(TaskCancelled),
+    ):
+        run.side_effect = [
+            MagicMock(returncode=0, stdout="Path = 1.png\nPath = 2.png\n"),
+            MagicMock(returncode=0, stdout=MINIMAL_PNG),
+        ]
+        handler.extract_cover(archive_path, control=control)
+    assert len(streams) == 1
+    assert streams[0].closed
+    assert run.call_count == (0 if backend == "zip" else 2)
+
+
+def test_7z_cover_command_failure_continues_to_next_member(
+    tmp_path, handler_with_7z, caplog
+):
+    archive_path = tmp_path / "book.7z"
+    archive_path.touch()
+    with patch("koma.core.archive.subprocess.run") as run:
+        run.side_effect = [
+            MagicMock(returncode=0, stdout="Path = 1.png\nPath = 2.png\n"),
+            MagicMock(returncode=2, stdout=b""),
+            MagicMock(returncode=0, stdout=_cover_png("red")),
+        ]
+        image = handler_with_7z.extract_cover(archive_path)
+    assert image is not None
+    with image:
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+    assert "1.png" in caplog.text
+    assert run.call_count == 3
+
+
+@pytest.mark.parametrize("backend", ["zip", "7z"])
+def test_cover_cancellation_closes_already_detached_image(
+    tmp_path, handler_no_7z, handler_with_7z, backend
+):
+    archive_path = tmp_path / f"cancelled_copy.{backend}"
+    payload = _cover_png("red")
+    if backend == "zip":
+        handler = handler_no_7z
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("1.png", payload)
+            archive.writestr("2.png", payload)
+    else:
+        handler = handler_with_7z
+        archive_path.touch()
+    control = TaskControl("cover", lambda event: None)
+    original_copy = Image.Image.copy
+    copies = []
+
+    def cancel_after_copy(source, *args, **kwargs):
+        image = original_copy(source, *args, **kwargs)
+        copies.append(image)
+        control.cancel()
+        return image
+
+    with (
+        patch.object(Image.Image, "copy", cancel_after_copy),
+        patch("koma.core.archive.subprocess.run") as run,
+        pytest.raises(TaskCancelled),
+    ):
+        run.side_effect = [
+            MagicMock(returncode=0, stdout="Path = 1.png\nPath = 2.png\n"),
+            MagicMock(returncode=0, stdout=payload),
+        ]
+        handler.extract_cover(archive_path, control=control)
+    assert len(copies) == 1
+    with pytest.raises(ValueError):
+        copies[0].getpixel((0, 0))
+    assert run.call_count == (0 if backend == "zip" else 2)
+
+
+def test_7z_cover_skips_unsafe_member_paths(tmp_path, handler_with_7z, caplog):
+    archive_path = tmp_path / "unsafe.7z"
+    archive_path.touch()
+    with patch("koma.core.archive.subprocess.run") as run:
+        run.side_effect = [
+            MagicMock(
+                returncode=0,
+                stdout="Path = ../0.png\nPath = /0.png\nPath = C:/0.png\nPath = 2.png\n",
+            ),
+            MagicMock(returncode=0, stdout=_cover_png("red")),
+        ]
+        image = handler_with_7z.extract_cover(archive_path)
+    assert image is not None
+    with image:
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+    assert run.call_count == 2
+    assert "-i!2.png" in run.call_args.args[0]
+    assert "不安全的封面成员" in caplog.text
+    assert list(tmp_path.iterdir()) == [archive_path]

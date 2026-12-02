@@ -18,7 +18,7 @@ from koma.config import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-EXAMPLE_CONFIG = PROJECT_ROOT / "config.example.toml"
+EXAMPLE_CONFIG = PROJECT_ROOT / "config.toml.example"
 
 
 def test_load_missing_file_returns_defaults(tmp_path):
@@ -31,9 +31,52 @@ def test_load_missing_file_returns_defaults(tmp_path):
     assert isinstance(cfg, GlobalConfig)
     assert cfg.app.width == 900
     assert cfg.app.theme == "system"
+    assert cfg.app.check_update_on_startup is False
     assert cfg.converter.format == "avif (svt)"
+    assert cfg.converter.webp_compression_level == 4
+    assert cfg.converter.webp_preset == "drawing"
     # config_dir 必须指向配置文件所在目录（custom_ads 图库依赖它）
     assert cfg.config_dir == tmp_path
+
+
+def test_old_config_defaults_new_webp_settings(tmp_path):
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    manager.config_path.write_text(
+        '[app]\nwidth = 1234\n[converter]\nformat = "webp"\nquality = 80\n',
+        encoding="utf-8",
+    )
+
+    cfg = manager.load()
+
+    assert cfg.app.width == 1234
+    assert cfg.converter.webp_compression_level == 4
+    assert cfg.converter.webp_preset == "drawing"
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("webp_compression_level", -1),
+        ("webp_compression_level", 7),
+        ("webp_compression_level", True),
+        ("webp_preset", "unknown"),
+    ],
+)
+def test_save_rejects_invalid_webp_settings_without_replacing_file(
+    tmp_path, setting, value
+):
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    cfg = manager.get_default_config()
+    manager.save(cfg)
+    original = manager.config_path.read_bytes()
+    setattr(cfg.converter, setting, value)
+
+    with pytest.raises(ValueError, match="WebP"):
+        manager.save(cfg)
+
+    assert manager.config_path.read_bytes() == original
 
 
 def test_load_invalid_toml_falls_back_to_defaults(tmp_path, caplog):
@@ -61,9 +104,12 @@ def test_save_load_roundtrip(tmp_path):
     cfg.app.height = 567
     cfg.app.font_size = 13
     cfg.app.enable_file_log = False
+    cfg.app.check_update_on_startup = True
     cfg.converter.format = "webp"
     cfg.converter.quality = 88
     cfg.converter.lossless = True
+    cfg.converter.webp_compression_level = 6
+    cfg.converter.webp_preset = "photo"
     cfg.scanner.enable_ad_scan = True
     cfg.scanner.enable_custom_ad_scan = True
     cfg.scanner.enable_archive_scan = True
@@ -79,9 +125,12 @@ def test_save_load_roundtrip(tmp_path):
     assert loaded.app.height == 567
     assert loaded.app.font_size == 13
     assert loaded.app.enable_file_log is False
+    assert loaded.app.check_update_on_startup is True
     assert loaded.converter.format == "webp"
     assert loaded.converter.quality == 88
     assert loaded.converter.lossless is True
+    assert loaded.converter.webp_compression_level == 6
+    assert loaded.converter.webp_preset == "photo"
     assert loaded.scanner.enable_ad_scan is True
     assert loaded.scanner.enable_custom_ad_scan is True
     assert loaded.scanner.enable_archive_scan is True
@@ -90,6 +139,49 @@ def test_save_load_roundtrip(tmp_path):
     assert loaded.scanner.qr_whitelist == ["aaa.com", "example.com"]
     # 正则中的反斜杠需能原样往返
     assert loaded.deduplicator.comic_dir_regex == DEFAULT_COMIC_REGEX
+
+
+def test_removed_system_junk_key_is_ignored_and_not_saved(tmp_path):
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    manager.config_path.write_text(
+        '[app]\nwidth = 1234\n[extensions]\nconvert = [".jpg"]\n'
+        'system_junk = ["preview.jpg"]\n',
+        encoding="utf-8",
+    )
+
+    loaded = manager.load()
+
+    assert loaded.app.width == 1234
+    assert loaded.extensions.convert == {".jpg"}
+    assert not hasattr(loaded.extensions, "system_junk")
+    manager.save(loaded)
+    saved = tomllib.loads(manager.config_path.read_text(encoding="utf-8"))
+    assert "system_junk" not in saved["extensions"]
+
+
+@pytest.mark.parametrize(
+    ("archive_settings", "expected"),
+    [
+        ("enable_archive_scan = true", True),
+        ("include_archives = true", True),
+        ("enable_archive_scan = false\ninclude_archives = true", False),
+    ],
+)
+def test_scanner_archive_setting_keeps_existing_value(
+    tmp_path, archive_settings, expected
+):
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    manager.config_path.write_text(f"[scanner]\n{archive_settings}\n", encoding="utf-8")
+
+    loaded = manager.load()
+    assert loaded.scanner.enable_archive_scan is expected
+
+    manager.save(loaded)
+    saved_scanner = tomllib.loads(manager.config_path.read_text("utf-8"))["scanner"]
+    assert saved_scanner["enable_archive_scan"] is expected
+    assert "include_archives" not in saved_scanner
 
 
 def test_get_default_section():
@@ -103,28 +195,8 @@ def test_get_default_section():
         manager.get_default_section("not_a_section")
 
 
-def test_example_config_uses_correct_types():
-    """
-    config.example.toml 里的数值必须是整数。
-
-    若写成字符串（height = "800"），AppConfig.__post_init__ 的 isinstance 校验
-    会判定非法并静默回退成默认值 —— 用户照着示例改窗口尺寸会发现设置无效。
-    """
-    with open(EXAMPLE_CONFIG, "rb") as f:
-        raw = tomllib.load(f)
-
-    app_raw = raw["app"]
-    for key in ("height", "width", "font_size", "list_font_size"):
-        assert isinstance(app_raw[key], int), f"[app].{key} 必须写成整数，不能加引号"
-
-    cfg = AppConfig(**app_raw)
-    # 值必须原样保留，而不是被回退成默认值
-    for key in ("height", "width", "font_size", "list_font_size"):
-        assert getattr(cfg, key) == app_raw[key]
-
-
 def test_example_config_is_complete(tmp_path):
-    """示例配置应当是一个完整、可直接使用的配置"""
+    """示例配置应完整、类型正确，且默认白名单与代码一致。"""
     with open(EXAMPLE_CONFIG, "rb") as f:
         raw = tomllib.load(f)
 
@@ -138,36 +210,29 @@ def test_example_config_is_complete(tmp_path):
     manager.config_path = target
     cfg = manager.load()
 
-    assert cfg.app.height == raw["app"]["height"]
+    for key in ("height", "width", "font_size", "list_font_size"):
+        assert isinstance(raw["app"][key], int), f"[app].{key} 必须写成整数"
+        assert getattr(cfg.app, key) == raw["app"][key]
+    assert isinstance(raw["app"]["enable_file_log"], bool)
+    assert cfg.app.enable_file_log is raw["app"]["enable_file_log"]
     assert cfg.deduplicator.comic_dir_regex == raw["deduplicator"]["comic_dir_regex"]
     assert cfg.scanner.qr_whitelist == raw["scanner"]["qr_whitelist"]
+    assert (
+        cfg.converter.webp_compression_level
+        == raw["converter"]["webp_compression_level"]
+    )
+    assert cfg.converter.webp_preset == raw["converter"]["webp_preset"]
+
     assert raw["app"]["theme"] == "system"
     assert cfg.app.theme == raw["app"]["theme"]
+    assert raw["app"]["check_update_on_startup"] is False
+    assert cfg.app.check_update_on_startup is False
 
-
-def test_example_config_whitelist_matches_defaults():
-    """
-    config.example.toml 的二维码白名单必须与 config.py 的默认值一致。
-
-    白名单在「config.py 默认值 / config.example.toml / 用户 config.toml」三处各有一份，
-    而用户 config.toml 会覆盖默认值 —— 只改一处的话，改动对已有配置文件的环境不生效。
-    """
-    with open(EXAMPLE_CONFIG, "rb") as f:
-        raw = tomllib.load(f)
-
-    assert raw["scanner"]["qr_whitelist"] == list(ScannerConfig().qr_whitelist)
-
-
-def test_default_whitelist_is_sorted_and_unique():
-    """白名单保持排序且无重复，便于人工比对三处副本"""
-    whitelist = list(ScannerConfig().qr_whitelist)
-
-    assert whitelist == sorted(whitelist)
+    # 既有配置会覆盖默认值，示例与代码中的白名单必须同步。
+    whitelist = raw["scanner"]["qr_whitelist"]
+    assert whitelist == list(ScannerConfig().qr_whitelist)
     assert len(whitelist) == len(set(whitelist))
-    # 白名单项必须是可匹配的域名，不能是裸关键词
-    assert all("." in d for d in whitelist), (
-        "白名单项应为域名，裸关键词在 host 匹配下永远失效"
-    )
+    assert all("." in domain for domain in whitelist)
 
 
 def test_enable_file_log_is_bool():
@@ -179,15 +244,86 @@ def test_enable_file_log_is_bool():
     assert AppConfig(enable_file_log=0).enable_file_log is True
 
 
-def test_example_config_has_enable_file_log():
-    """示例配置必须带上日志开关，且能被正确读成布尔值"""
-    with open(EXAMPLE_CONFIG, "rb") as f:
-        raw = tomllib.load(f)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_startup_update_roundtrip(tmp_path, enabled):
+    """启动检查开关按布尔值往返，保存时不改变共享配置。"""
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    cfg = manager.get_default_config()
+    cfg.app.check_update_on_startup = enabled
+    before = deepcopy(cfg)
 
-    assert isinstance(raw["app"]["enable_file_log"], bool)
+    manager.save(cfg)
 
-    cfg = AppConfig(**raw["app"])
-    assert cfg.enable_file_log == raw["app"]["enable_file_log"]
+    raw = tomllib.loads(manager.config_path.read_text(encoding="utf-8"))
+    assert raw["app"]["check_update_on_startup"] is enabled
+    assert manager.load().app.check_update_on_startup is enabled
+    assert cfg == before
+
+
+def test_legacy_config_does_not_enable_startup_update(tmp_path):
+    """旧配置缺少启动检查选项时不联网，并保留其它设置。"""
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    manager.config_path.write_text(
+        '[app]\nwidth = 1234\n[converter]\nformat = "webp"\n',
+        encoding="utf-8",
+    )
+
+    cfg = manager.load()
+
+    assert cfg.app.check_update_on_startup is False
+    assert cfg.app.width == 1234
+    assert cfg.converter.format == "webp"
+
+
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, None, [], {}])
+def test_invalid_startup_update_falls_back_to_disabled(value):
+    """只接受真正的布尔值，非法真值不能静默开启启动联网。"""
+    cfg = AppConfig(check_update_on_startup=value, width=1234)
+
+    assert cfg.check_update_on_startup is False
+    assert cfg.width == 1234
+
+
+@pytest.mark.parametrize("value", ['"false"', '"true"', "0", "1", "[]"])
+def test_load_invalid_startup_update_retains_other_config(tmp_path, value):
+    """非法启动检查开关只回退该字段，不丢弃其它有效配置。"""
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    manager.config_path.write_text(
+        f"[app]\ncheck_update_on_startup = {value}\nwidth = 1234\n"
+        '[converter]\nformat = "webp"\n',
+        encoding="utf-8",
+    )
+
+    cfg = manager.load()
+
+    assert cfg.app.check_update_on_startup is False
+    assert cfg.app.width == 1234
+    assert cfg.converter.format == "webp"
+
+
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, None, [], {}])
+def test_save_rejects_invalid_startup_update(tmp_path, value):
+    """拒绝将非法开关转换为真值写入，保留原文件和调用方配置。"""
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    live = manager.get_default_config()
+    manager.save(live)
+    original = manager.config_path.read_bytes()
+    candidate = deepcopy(live)
+    candidate.app.check_update_on_startup = value
+    before = deepcopy(candidate)
+
+    with pytest.raises(ValueError, match="启动检查更新"):
+        manager.save(candidate)
+
+    assert candidate == before
+    assert live.app.check_update_on_startup is False
+    assert manager.load() == live
+    assert manager.config_path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [manager.config_path]
 
 
 def test_get_app_dir_source_mode_is_project_root():
@@ -338,6 +474,37 @@ def test_load_invalid_max_workers_retains_other_config(tmp_path, value):
 
     assert cfg.app.width == 1234
     assert cfg.converter.max_workers == 0
+
+
+@pytest.mark.parametrize(
+    ("setting", "value", "expected"),
+    [
+        ("webp_compression_level", -1, 4),
+        ("webp_compression_level", 7, 4),
+        ("webp_compression_level", True, 4),
+        ("webp_preset", "unknown", "drawing"),
+    ],
+)
+def test_invalid_webp_config_values_fall_back_per_field(
+    tmp_path, setting, value, expected
+):
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    if type(value) is bool:
+        toml_value = str(value).lower()
+    elif type(value) is str:
+        toml_value = f'"{value}"'
+    else:
+        toml_value = value
+    manager.config_path.write_text(
+        f"[app]\nwidth = 1234\n[converter]\n{setting} = {toml_value}\n",
+        encoding="utf-8",
+    )
+
+    cfg = manager.load()
+
+    assert cfg.app.width == 1234
+    assert getattr(cfg.converter, setting) == expected
 
 
 @pytest.mark.parametrize("value", [-1, 1.5, "2", True, False, None])

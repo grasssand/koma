@@ -1,0 +1,36 @@
+{
+  "repository": "https://huggingface.co/opencv/opencv_contribution",
+  "revision": "b4ddbbf96a70734aa677e6df25f3561aa2c694a9",
+  "upstream_directory": "wechat_qr",
+  "models": [
+    {
+      "filename": "detect_2026april.onnx",
+      "role": "二维码目标检测",
+      "size_bytes": 985788,
+      "sha256": "a533c75ec6866759eb28ff8cfb11d30b4887f838124a9ff4ac477e25ad6c7f9f",
+      "source_url": "https://huggingface.co/opencv/opencv_contribution/resolve/b4ddbbf96a70734aa677e6df25f3561aa2c694a9/wechat_qr/detect_2026april.onnx"
+    },
+    {
+      "filename": "sr_2026april.onnx",
+      "role": "二维码超分辨率",
+      "size_bytes": 26483,
+      "sha256": "64b978713d249c7ac516e356b1e761390dc81e610ef7f8203c31aab68172fb2c",
+      "source_size_bytes": 26467,
+      "source_sha256": "125ab273d59717c5bf4c5dfb674aa9630d3df42e05b99d2d6fa5ffea32fe34f6",
+      "transformation": {
+        "script": "scripts/fix_wechat_qr_sr.py",
+        "onnx_version": "1.23.2",
+        "change": "仅将 Crop1_ends22 从 [447, 447] 改为 [-1, -1]，按实际输入裁掉 nearest 分支的末行末列，恢复原 Caffe Crop 的动态尺寸语义；所有学习权重不变。"
+      },
+      "source_url": "https://huggingface.co/opencv/opencv_contribution/resolve/b4ddbbf96a70734aa677e6df25f3561aa2c694a9/wechat_qr/sr_2026april.onnx"
+    }
+  ],
+  "license": {
+    "filename": "LICENSE",
+    "size_bytes": 20273,
+    "sha256": "f8549a71cfb8bfa34e6b7d6491fbfac8034673294e2fd80493389e460a496cb5",
+    "source_url": "https://huggingface.co/opencv/opencv_contribution/resolve/b4ddbbf96a70734aa677e6df25f3561aa2c694a9/wechat_qr/LICENSE",
+    "notice": "检测模型保持上游原样；超分模型仅按 transformation 修正裁切终点，所有学习权重不变。随附的是模型目录 LICENSE 全文，包含 Tencent 声明、Apache License 2.0 及其第三方 zxing 声明；不是主仓库模型卡的许可摘要。"
+  },
+  "distribution": "二维码模型、本清单与 LICENSE 位于 resources/onnx/wechat_qr，随源码及离线安装包分发，运行时不联网下载。sha256 与 size_bytes 校验最终分发文件；超分原件另由 source_sha256 与 source_size_bytes 记录，可用指定版本 onnx 和修正脚本离线重建；打包时再次校验分发文件。"
+}

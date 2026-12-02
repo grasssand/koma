@@ -72,7 +72,7 @@ omit = [
     "src/koma/main.py",
     "src/koma/utils.py",
     "src/koma/__init__.py",
-    "src/koma/qt/*",
+    "src/koma/ui/*",
     "src/koma/utils/logger.py"
 ]
 

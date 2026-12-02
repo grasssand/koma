@@ -49,7 +49,7 @@ def main() -> int:
             log_path = setup_file_logging(config.config_dir)
 
         # Qt 惰性导入，导入和窗口构造失败也能进入系统原生错误提示。
-        from koma.qt.app import launch
+        from koma.ui.app import launch
 
         return launch(config, manager)
     except Exception as error:

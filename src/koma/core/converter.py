@@ -1,20 +1,36 @@
 import concurrent.futures
-import csv
+import filecmp
+import hashlib
 import logging
+import math
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
+import zipfile
 from collections.abc import Callable, Generator
-from dataclasses import dataclass
-from enum import Enum
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 
-from koma.config import ConverterConfig
-from koma.core.command_generator import CommandGenerator
-from koma.core.file_safety import atomic_output, validate_prefix
-from koma.core.image_processor import ImageProcessor
+import cv2
+import numpy as np
+from natsort import natsorted
+from PIL import Image, ImageSequence
+
+from koma.config import ARCHIVE_OUTPUT_FORMATS, ConverterConfig, ExtensionsConfig
+from koma.core.archive import ArchiveHandler
+from koma.core.command_generator import (
+    CommandGenerator,
+    EncodingValidationError,
+    alpha_extract_filter,
+)
+from koma.core.file_safety import atomic_output, move_no_replace, validate_prefix
+from koma.core.image_processor import ImageInfo, ImageProcessor
+from koma.core.report import write_report
+from koma.core.results import ConversionResult, Status, conversion_status, format_size
 from koma.core.scanner import ScanResult
 from koma.core.task import (
     Issue,
@@ -27,74 +43,6 @@ from koma.core.task import (
 logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
-
-
-class Status(Enum):
-    PENDING = "⏳ PENDING"
-    SUCCESS = "✅ SUCCESS"
-    ERROR = "❌ ERROR"
-    BIGGER = "⚠️ BIGGER"
-    COPY = "⏩ COPY"
-
-
-def format_size(size_bytes: int | float) -> str:
-    if size_bytes == 0:
-        return "0 B"
-    for unit in ["B", "KB", "MB", "GB"]:
-        if size_bytes < 1024:
-            return f"{size_bytes:.2f} {unit}"
-        size_bytes /= 1024
-    return f"{size_bytes:.2f} TB"
-
-
-@dataclass
-class ConversionResult:
-    """转换结果数据类"""
-
-    file: Path
-    in_size: int = 0
-    out_size: int = 0
-    status: Status = Status.PENDING
-    error: str = ""
-    output_path: Path | None = None
-
-    @property
-    def ratio(self) -> float:
-        if self.in_size > 0 and self.out_size > 0:
-            return round(((self.out_size - self.in_size) / self.in_size) * 100, 2)
-        return 0.0
-
-    @property
-    def in_size_fmt(self) -> str:
-        return format_size(self.in_size)
-
-    @property
-    def out_size_fmt(self) -> str:
-        return format_size(self.out_size)
-
-    def __str__(self) -> str:
-        name = f"{self.file.parent.name}/{self.file.name}"
-        limit = 50
-        if len(name) > limit:
-            remain = limit - 3
-            keep_front = 20
-            keep_end = remain - keep_front
-            display_name = f"{name[:keep_front]}...{name[-keep_end:]}"
-        else:
-            display_name = name
-
-        col_file = f"{display_name:<50}"
-        col_in = f"{self.in_size_fmt:>10}"
-        col_status = f"{self.status.value:<10}"
-
-        if self.status == Status.ERROR:
-            col_out = f"{'-':>10}"
-            col_ratio = f"{'-':>10}"
-        else:
-            col_out = f"{self.out_size_fmt:>10}"
-            col_ratio = f"{self.ratio:>+9.1f}%"
-
-        return f"{col_file} | {col_in} | {col_out} | {col_ratio} | {col_status}"
 
 
 class ConversionReportError(RuntimeError):
@@ -115,6 +63,11 @@ class Converter:
         output_dir: Path,
         config: ConverterConfig,
         image_processor: ImageProcessor,
+        *,
+        include_archives: bool = False,
+        pack_format: str = "zip",
+        ext_config: ExtensionsConfig | None = None,
+        preserve_whitelist: bool = True,
     ):
         """
         初始化转换器
@@ -124,11 +77,25 @@ class Converter:
             output_dir: 输出根目录
             config: 转换配置对象
             image_processor: 图像处理器
+            include_archives: 是否转换归档中的图片（默认不处理归档）
+            pack_format: 输出归档格式
+            ext_config: 归档与图片扩展名配置
+            preserve_whitelist: 是否复制杂项白名单文件
         """
+        if type(include_archives) is not bool:
+            raise ValueError("include_archives: 必须是布尔值")
+        if type(preserve_whitelist) is not bool:
+            raise ValueError("preserve_whitelist: 必须是布尔值")
+        if pack_format not in ARCHIVE_OUTPUT_FORMATS:
+            raise ValueError("pack_format: 不支持的归档格式")
         self.input_dir = Path(input_dir)
         self.output_dir = Path(output_dir)
         self.config = config
         self.image_processor = image_processor
+        self.include_archives = include_archives
+        self.pack_format = pack_format
+        self.ext_config = ext_config if ext_config is not None else ExtensionsConfig()
+        self.preserve_whitelist = preserve_whitelist
         self.report_paths: list[Path] = []
 
         self.cmd_gen = CommandGenerator(
@@ -137,6 +104,8 @@ class Converter:
             self.config.lossless,
             self.config.custom_params,
             self.config.custom_ext,
+            webp_compression_level=self.config.webp_compression_level,
+            webp_preset=self.config.webp_preset,
         )
 
         self.startupinfo = None
@@ -172,6 +141,10 @@ class Converter:
             raise ValueError(f"无效的输出文件名: {target_name!r}") from e
         return target_folder / target_name
 
+    def _archive_target_path(self, file_path: Path) -> Path:
+        relative_target = self._target_path(file_path, convert=False)
+        return relative_target.with_suffix(f".{self.pack_format}")
+
     @staticmethod
     def _path_key(path: Path) -> str:
         """规范化路径，涵盖符号链接及 Windows 大小写别名。"""
@@ -199,15 +172,39 @@ class Converter:
                 control.checkpoint()
             if progress_callback:
                 progress_callback(0, 0, f"正在分析目录: {root.name}")
-            plan.extend((self._copy_worker, p) for p in result.to_copy)
-            plan.extend((self._convert_worker, p) for p in result.to_convert)
+            plan.extend(
+                (self._copy_worker, path)
+                for path in result.to_copy
+                if path.suffix.lower() in self.ext_config.passthrough
+            )
+            if self.preserve_whitelist:
+                plan.extend(
+                    (self._copy_worker, path)
+                    for path in result.misc
+                    if path.name.lower() in self.ext_config.misc_whitelist
+                )
+            plan.extend(
+                (self._convert_worker, path)
+                for path in result.to_convert
+                if path.suffix.lower() in self.ext_config.convert
+            )
+            if self.include_archives:
+                plan.extend(
+                    (self._archive_worker, path)
+                    for path in result.archives
+                    if path.suffix.lower() in self.ext_config.archive
+                )
 
         source_keys = {self._path_key(path) for _, path in plan}
         target_keys: dict[str, Path] = {}
         for worker, path in plan:
             if control:
                 control.checkpoint()
-            target = self._target_path(path, convert=worker == self._convert_worker)
+            target = (
+                self._archive_target_path(path)
+                if worker == self._archive_worker
+                else self._target_path(path, convert=worker == self._convert_worker)
+            )
             key = self._path_key(target)
             if key in source_keys:
                 raise ValueError(f"输出目标与输入文件冲突: {target}")
@@ -225,6 +222,7 @@ class Converter:
         *,
         control: TaskControl | None = None,
         report_dir: Path | None = None,
+        export_report: bool = True,
     ) -> list[ConversionResult]:
         workers = self.config.actual_workers
         logger.info(f"🚀 转换器启动 (并发: {workers})")
@@ -244,8 +242,18 @@ class Converter:
             )
             total_tasks = len(plan)
 
+            # 归档逐包处理，包内图片复用同一线程池，编码并发不超过全局设置。
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
                 pending: set[concurrent.futures.Future] = set()
+
+                def record_result(res: ConversionResult) -> None:
+                    all_results.append(res)
+                    if progress_callback:
+                        progress_callback(
+                            len(all_results),
+                            total_tasks,
+                            f"处理中 ({len(all_results)}/{total_tasks}): {res.file}",
+                        )
 
                 def drain_one() -> None:
                     """定期仲裁取消；运行中的外部命令由退出线程池时安全等待。"""
@@ -258,17 +266,18 @@ class Converter:
                     )
                     for future in done:
                         pending.discard(future)
-                        res = future.result()
-                        all_results.append(res)
-                        if progress_callback:
-                            progress_callback(
-                                len(all_results),
-                                total_tasks,
-                                f"处理中 ({len(all_results)}/{total_tasks}): {res.file}",
-                            )
+                        record_result(future.result())
 
                 try:
                     for worker, path in plan:
+                        archive_task = worker == self._archive_worker
+                        if archive_task:
+                            while pending:
+                                drain_one()
+                            record_result(
+                                worker(path, control=control, executor=executor)
+                            )
+                            continue
                         if control:
                             control.checkpoint()
                             future = executor.submit(worker, path, control=control)
@@ -296,9 +305,9 @@ class Converter:
                     raise
         except TaskCancelled as e:
             cancelled = e
+        report_issue = None
 
-        report_issue: Issue | None = None
-        if all_results:
+        if all_results and export_report:
             directory = self.output_dir if report_dir is None else Path(report_dir)
             report_path = directory.absolute() / (
                 f"convert_report_{int(time.time())}_{uuid.uuid4().hex[:8]}.csv"
@@ -321,7 +330,7 @@ class Converter:
                 issues = [
                     Issue(str(result.file), result.error)
                     for result in all_results
-                    if result.status == Status.ERROR
+                    if result.status == Status.FAILED
                 ]
                 if report_issue is not None:
                     issues.append(report_issue)
@@ -335,6 +344,7 @@ class Converter:
                             if result.output_path is not None
                         ),
                         report_paths=tuple(self.report_paths),
+                        conversion_results=tuple(all_results),
                         published_paths=tuple(
                             result.output_path
                             for result in all_results
@@ -343,7 +353,7 @@ class Converter:
                         stats={
                             "completed": len(all_results),
                             "failed": sum(
-                                result.status == Status.ERROR for result in all_results
+                                result.status == Status.FAILED for result in all_results
                             ),
                         },
                     )
@@ -354,16 +364,304 @@ class Converter:
         return all_results
 
     def _log_result(self, res: ConversionResult):
-        if res.status == Status.ERROR:
+        if res.status == Status.FAILED:
             logger.error(res)
             # 额外打印一行错误详情
             short_msg = res.error.strip().split("\n")[0][:100]
             logger.error(f"  └── ❌ {short_msg}...")
+        elif res.status == Status.WARNING:
+            logger.warning(res)
+            logger.warning("  └── ⚠️ %s", res.error)
         else:
             logger.info(res)
 
     def _convert_worker(
         self, file_path: Path, *, control: TaskControl | None = None
+    ) -> ConversionResult:
+        return self._image_worker(file_path, control=control)
+
+    def _pixel_fingerprints(
+        self,
+        path: Path,
+        pix_fmt: str,
+        control: TaskControl | None,
+        *,
+        is_animated: bool = False,
+        stream_index: int = 0,
+        filter_expr: str | None = None,
+    ) -> tuple[tuple[int, int], tuple[bytes, ...]]:
+        """只接收逐帧摘要，不把解码后的整张图像传回 Python。"""
+        if control:
+            control.checkpoint()
+        input_options = []
+        if is_animated and path.suffix.lower() == ".jxl":
+            # 动画解码器需要完整文件包；避开部分 FFmpeg 对短动画的 EOF 解封装缺陷。
+            input_options = [
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "libjxl_anim",
+                "-frame_size",
+                str(path.stat().st_size),
+            ]
+        output_options = ["-vf", filter_expr] if filter_expr is not None else []
+        selected_stream = 0
+        selector = f"0:v:{stream_index}"
+        pixel_options = ["-pix_fmt", pix_fmt]
+        if is_animated and path.suffix.lower() == ".avif":
+            # AVIF 同时有静态预览与动画轨；handler_name 仅存在于动画轨。
+            selector = "0:v:m:handler_name"
+            selected_stream = stream_index
+            pixel_options = [
+                "-c:v",
+                "copy",
+                f"-c:v:{stream_index}",
+                "rawvideo",
+                f"-pix_fmt:v:{stream_index}",
+                pix_fmt,
+            ]
+        result = subprocess.run(
+            [
+                self.cmd_gen.ffmpeg_bin,
+                "-hide_banner",
+                "-nostdin",
+                "-nostats",
+                "-loglevel",
+                "error",
+                "-filter_threads",
+                "1",
+                "-threads:v",
+                "1",
+                *input_options,
+                "-i",
+                str(path),
+                "-map",
+                selector,
+                "-an",
+                "-sn",
+                "-fps_mode",
+                "passthrough",
+                *output_options,
+                *pixel_options,
+                "-f",
+                "framemd5",
+                "-",
+            ],
+            check=True,
+            capture_output=True,
+            startupinfo=self.startupinfo,
+        )
+        dimensions = None
+        fingerprints = []
+        for line in result.stdout.splitlines():
+            if line.startswith(b"#dimensions"):
+                label, value = line.split(b":", 1)
+                if int(label.split()[1]) == selected_stream:
+                    width, height = value.strip().split(b"x")
+                    dimensions = (int(width), int(height))
+            elif (
+                line
+                and not line.startswith(b"#")
+                and int(line.split(b",", 1)[0]) == selected_stream
+            ):
+                fingerprints.append(line.rsplit(b",", 1)[1].strip())
+        if dimensions is None or not fingerprints:
+            raise EncodingValidationError("无法读取逐帧像素，已拒绝发布无损结果。")
+        return dimensions, tuple(fingerprints)
+
+    def _verify_lossless_pixels(
+        self,
+        source: Path,
+        staged: Path,
+        bit_depth: int | None,
+        control: TaskControl | None,
+        *,
+        is_animated: bool = False,
+        has_alpha: bool = False,
+        is_grayscale: bool = False,
+    ) -> None:
+        """验证目标位深的编码采样；AVIF 的颜色和透明度分别核验。"""
+        target_depth = self.cmd_gen.output_bit_depth(bit_depth)
+        if self.cmd_gen.is_lossless:
+            assert target_depth is not None
+            if self.cmd_gen.base_fmt == "avif":
+                if "aom" in self.cmd_gen.raw_format:
+                    pix_fmt = (
+                        "gray" if is_grayscale and not is_animated else "gbrp"
+                    ) + ("" if target_depth == 8 else f"{target_depth}le")
+                else:
+                    pix_fmt = "yuv420p10le"
+            else:
+                pix_fmt = "rgba" if target_depth <= 8 else "rgba64le"
+            expected = self._pixel_fingerprints(source, pix_fmt, control)
+            if self.cmd_gen.base_fmt == "webp":
+                # Pillow 能解动画 WebP；与 FFmpeg 的已降位源采样比较。
+                fingerprints = []
+                with Image.open(staged) as image:
+                    dimensions = image.size
+                    for frame in ImageSequence.Iterator(image):
+                        if control:
+                            control.checkpoint()
+                        with frame.convert("RGBA") as rgba:
+                            fingerprints.append(
+                                hashlib.md5(rgba.tobytes(), usedforsecurity=False)
+                                .hexdigest()
+                                .encode("ascii")
+                            )
+                actual = dimensions, tuple(fingerprints)
+            else:
+                actual = self._pixel_fingerprints(
+                    staged, pix_fmt, control, is_animated=is_animated
+                )
+            if actual != expected:
+                raise EncodingValidationError(
+                    "无损校验失败：目标位深的采样发生变化（包括透明像素中的颜色），"
+                    "已拒绝发布并保留来源及已有结果；可改用 JXL。"
+                )
+        if has_alpha and self.cmd_gen.base_fmt == "avif":
+            assert target_depth is not None
+            alpha_fmt = "gray" + ("" if target_depth == 8 else f"{target_depth}le")
+            expected_alpha = self._pixel_fingerprints(
+                source, alpha_fmt, control, filter_expr=alpha_extract_filter(bit_depth)
+            )
+            actual_alpha = self._pixel_fingerprints(
+                staged, alpha_fmt, control, stream_index=1, is_animated=is_animated
+            )
+            if actual_alpha != expected_alpha:
+                raise EncodingValidationError(
+                    "透明通道校验失败：目标位深的 alpha 采样发生变化，"
+                    "已拒绝发布并保留来源及已有结果。"
+                )
+
+    @staticmethod
+    def _prepare_high_depth_source(
+        source: Path, workspace: Path, info: ImageInfo, control: TaskControl | None
+    ) -> tuple[Path, ImageInfo, str]:
+        """逐帧降为可解码的 PNG16，仅写本次原子输出拥有的暂存目录。"""
+        encoded = np.fromfile(str(source), dtype=np.uint8)
+        try:
+            metadata = Image.open(source)
+        except OSError:
+            metadata = None
+        frames: list[tuple[Path, float, bool]] = []
+        floating = False
+        gray = True
+        depth = info.bit_depth or 0
+
+        def store(path: Path, pixels: np.ndarray) -> None:
+            ok, buffer = cv2.imencode(".png", pixels)
+            if not ok:
+                raise EncodingValidationError("无法生成高位深预处理图像。")
+            path.write_bytes(buffer.tobytes())
+
+        try:
+            frame_count = (
+                getattr(metadata, "n_frames", 1)
+                if metadata is not None
+                else cv2.imcount(str(source), cv2.IMREAD_UNCHANGED)
+            )
+            for index in range(frame_count):
+                if control:
+                    control.checkpoint()
+                ok, decoded = cv2.imdecodemulti(
+                    encoded, cv2.IMREAD_UNCHANGED, range=(index, index + 1)
+                )
+                if not ok or not decoded:
+                    raise EncodingValidationError(
+                        "高位深来源逐帧解码不完整，已保留原图和已有结果。"
+                    )
+                pixels = decoded[0]
+                depth = max(depth, pixels.dtype.itemsize * 8)
+                if pixels.dtype.kind == "f":
+                    floating = True
+                    samples = np.nan_to_num(
+                        pixels, copy=False, nan=0.0, posinf=1.0, neginf=0.0
+                    )
+                    np.clip(samples, 0.0, 1.0, out=samples)
+                    samples *= 65535
+                else:
+                    samples = pixels.astype(np.float64)
+                    np.maximum(samples, 0, out=samples)
+                    samples *= 65535 / np.iinfo(pixels.dtype).max
+                np.rint(samples, out=samples)
+                normalized = samples.astype(np.uint16)
+                if normalized.ndim == 3 and normalized.shape[2] == 2:
+                    normalized = np.dstack(
+                        (
+                            normalized[:, :, 0],
+                            normalized[:, :, 0],
+                            normalized[:, :, 0],
+                            normalized[:, :, 1],
+                        )
+                    )
+                gray = gray and ImageProcessor._array_is_grayscale(normalized)
+                has_alpha = normalized.ndim == 3 and normalized.shape[2] == 4
+                duration = 0.04
+                if metadata is not None and index < getattr(metadata, "n_frames", 1):
+                    metadata.seek(index)
+                    value = metadata.info.get("duration")
+                    if (
+                        isinstance(value, (int, float))
+                        and math.isfinite(value)
+                        and value > 0
+                    ):
+                        duration = value / 1000
+                path = workspace / f"input16_{index:06d}.png"
+                store(path, normalized)
+                frames.append((path, duration, has_alpha))
+                del decoded, pixels, samples, normalized
+        finally:
+            if metadata is not None:
+                metadata.close()
+        if not frames:
+            raise EncodingValidationError("无法解码高位深来源，已保留原图和已有结果。")
+        has_alpha = any(alpha for _path, _duration, alpha in frames)
+        if info.has_alpha and not has_alpha:
+            raise EncodingValidationError(
+                "高位深透明通道解码不完整，已拒绝丢弃透明度。"
+            )
+        if has_alpha:
+            for path, _duration, alpha in frames:
+                if control:
+                    control.checkpoint()
+                if not alpha:
+                    pixels = cv2.imdecode(
+                        np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_UNCHANGED
+                    )
+                    conversion = (
+                        cv2.COLOR_GRAY2BGRA if pixels.ndim == 2 else cv2.COLOR_BGR2BGRA
+                    )
+                    store(path, cv2.cvtColor(pixels, conversion))
+        animated = len(frames) > 1
+        prepared_info = replace(
+            info,
+            bit_depth=depth,
+            has_alpha=has_alpha,
+            is_animated=animated,
+            is_grayscale=gray and not animated,
+            frame_rate=(info.frame_rate or (25, 1)) if animated else None,
+            last_frame_duration=frames[-1][1] if animated else None,
+        )
+        path = frames[0][0]
+        if animated:
+            path = workspace / "input16.ffconcat"
+            lines = ["ffconcat version 1.0"]
+            for frame, duration, _alpha in frames:
+                lines.extend((f"file '{frame.name}'", f"duration {duration:.12f}"))
+            path.write_text("\n".join(lines) + "\n", encoding="ascii")
+        note = (
+            "浮点值按[0,1]裁剪，非有限值按边界处理，并转为16位整数。"
+            if floating
+            else "整数输入按有效正范围归一化为16位。"
+        )
+        return path, prepared_info, note
+
+    def _image_worker(
+        self,
+        file_path: Path,
+        *,
+        target_file: Path | None = None,
+        control: TaskControl | None = None,
     ) -> ConversionResult:
         res = ConversionResult(file=file_path)
 
@@ -377,18 +675,67 @@ class Converter:
                 res.error = ""
                 res.in_size = file_path.stat().st_size
 
-                target_file = self._target_path(file_path, convert=True)
+                if target_file is None:
+                    target_file = self._target_path(file_path, convert=True)
 
                 # 使用 ImageProcessor 分析图片属性 (动图/灰度)
                 img_info = self.image_processor.analyze(file_path)
 
                 # 转换到暂存文件，失败时不影响已有结果。
                 with atomic_output(target_file) as staged_file:
+                    encoding_source = file_path
+                    preparation_note = ""
+                    if (
+                        not self.cmd_gen.custom_ext
+                        and img_info.bit_depth is not None
+                        and img_info.bit_depth > 16
+                    ):
+                        encoding_source, img_info, preparation_note = (
+                            self._prepare_high_depth_source(
+                                file_path, staged_file.parent, img_info, control
+                            )
+                        )
+                    output_depth = self.cmd_gen.output_bit_depth(img_info.bit_depth)
+                    warning = ""
+                    if (
+                        img_info.bit_depth is not None
+                        and output_depth is not None
+                        and img_info.bit_depth > output_depth
+                    ):
+                        warning = (
+                            f"位深降低：{img_info.bit_depth}→{output_depth} 位；"
+                            "目标格式或编码器不能保留来源位深，已执行降位转换。"
+                        )
+                        warning += preparation_note
+                        if self.cmd_gen.is_lossless:
+                            warning += "无损仅针对降位后的采样，不保证原始像素无损。"
+                    last_frame_duration = img_info.last_frame_duration
+                    if (
+                        not self.cmd_gen.custom_ext
+                        and self.cmd_gen.base_fmt == "avif"
+                        and "aom" not in self.cmd_gen.raw_format
+                        and img_info.is_animated
+                        and last_frame_duration is None
+                    ):
+                        # 仅 SVT 动画需要末帧元数据，避免其他格式额外解码动画。
+                        with Image.open(encoding_source) as image:
+                            image.seek(image.n_frames - 1)
+                            duration = image.info.get("duration")
+                        if (
+                            isinstance(duration, (int, float))
+                            and math.isfinite(duration)
+                            and duration > 0
+                        ):
+                            last_frame_duration = duration / 1000
                     cmd = self.cmd_gen.generate(
-                        file_path,
+                        encoding_source,
                         staged_file,
                         img_info.is_animated,
                         img_info.is_grayscale,
+                        bit_depth=img_info.bit_depth,
+                        has_alpha=img_info.has_alpha,
+                        frame_rate=img_info.frame_rate,
+                        last_frame_duration=last_frame_duration,
                     )
 
                     subprocess.run(
@@ -404,19 +751,44 @@ class Converter:
                     if out_size == 0:
                         raise ValueError("转换输出为空")
                     res.out_size = out_size
+                    if self.cmd_gen.is_lossless or (
+                        not self.cmd_gen.custom_ext
+                        and self.cmd_gen.base_fmt == "avif"
+                        and img_info.has_alpha
+                    ):
+                        self._verify_lossless_pixels(
+                            encoding_source,
+                            staged_file,
+                            img_info.bit_depth,
+                            control,
+                            is_animated=img_info.is_animated,
+                            has_alpha=img_info.has_alpha,
+                            is_grayscale=img_info.is_grayscale,
+                        )
                     if control:
                         control.checkpoint()
 
-                # 如果转换后体积反而变大，标记为 BIGGER
                 res.status = (
-                    Status.BIGGER if res.out_size > res.in_size else Status.SUCCESS
+                    Status.WARNING
+                    if warning
+                    else conversion_status(res.in_size, res.out_size)
                 )
+                res.error = warning
                 res.output_path = target_file.absolute()
                 self._log_result(res)
                 return res
 
             except TaskCancelled:
                 raise
+            except (EncodingValidationError, subprocess.CalledProcessError) as error:
+                # 编码参数及保真限制不会因重试改变，且暂存输出尚未发布。
+                res.error = str(error)
+                if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                    res.error = error.stderr.decode("utf-8", errors="replace").strip()
+                res.status = Status.FAILED
+                res.out_size = 0
+                self._log_result(res)
+                return res
             except Exception as e:
                 res.error = str(e)
                 if attempt < MAX_RETRIES - 1:
@@ -428,9 +800,230 @@ class Converter:
                     else:
                         time.sleep(1)
                 else:
-                    res.status = Status.ERROR
+                    res.status = Status.FAILED
                     self._log_result(res)
 
+        return res
+
+    @staticmethod
+    def _archive_tree(
+        handler: ArchiveHandler, root: Path, control: TaskControl | None
+    ) -> dict[str, Path]:
+        return {
+            path.relative_to(root).as_posix(): path
+            for path in handler._iter_files(
+                root, include_directories=True, control=control
+            )
+        }
+
+    def _convert_archive_images(
+        self,
+        images: list[tuple[Path, Path]],
+        root: Path,
+        *,
+        control: TaskControl | None,
+        executor: concurrent.futures.ThreadPoolExecutor | None,
+    ) -> list[str]:
+        """有界提交包内图片；退出前等待全部编码，避免临时目录提前释放。"""
+        window = max(self.config.actual_workers * 4, 16)
+        warnings: list[str] = []
+        with (
+            nullcontext(executor)
+            if executor is not None
+            else concurrent.futures.ThreadPoolExecutor(
+                max_workers=self.config.actual_workers
+            )
+        ) as pool:
+            pending: dict[concurrent.futures.Future, tuple[Path, Path]] = {}
+
+            def drain_one() -> None:
+                if control:
+                    control.checkpoint()
+                done, _ = concurrent.futures.wait(
+                    pending,
+                    timeout=0.1,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for future in done:
+                    member, destination = pending.pop(future)
+                    converted = future.result()
+                    if converted.status == Status.FAILED:
+                        raise RuntimeError(
+                            f"归档图片转换失败 {member.relative_to(root)}: "
+                            f"{converted.error}"
+                        )
+                    if converted.status == Status.WARNING:
+                        warnings.append(
+                            f"{member.relative_to(root).as_posix()}: {converted.error}"
+                        )
+                    if member != destination:
+                        member.unlink()
+
+            try:
+                for member, destination in images:
+                    if control:
+                        control.checkpoint()
+                    future = pool.submit(
+                        self._image_worker,
+                        member,
+                        target_file=destination,
+                        control=control,
+                    )
+                    pending[future] = (member, destination)
+                    while len(pending) >= window:
+                        drain_one()
+                while pending:
+                    drain_one()
+            finally:
+                for future in pending:
+                    future.cancel()
+                concurrent.futures.wait(pending)
+        return warnings
+
+    def _archive_worker(
+        self,
+        file_path: Path,
+        *,
+        control: TaskControl | None = None,
+        executor: concurrent.futures.ThreadPoolExecutor | None = None,
+    ) -> ConversionResult:
+        """归档只在独占工作区内改动，验证完整后以无覆盖移动发布。"""
+        res = ConversionResult(file=file_path)
+        try:
+            if control:
+                control.checkpoint()
+            res.in_size = file_path.stat().st_size
+            target = self._archive_target_path(file_path)
+            for ancestor in (target.parent, *target.parent.parents):
+                if ancestor.is_symlink() or ancestor.is_junction():
+                    raise ValueError(f"归档输出目录不能经过链接: {ancestor}")
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(f"归档输出已存在: {target}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            handler = ArchiveHandler(self.ext_config)
+            with tempfile.TemporaryDirectory(
+                prefix=".koma-convert-", dir=target.parent
+            ) as folder:
+                workspace = Path(folder)
+                # 字典成员映射无法表达重复条目，必须在解压前拒绝，避免静默丢失。
+                if file_path.suffix.lower() in {".zip", ".cbz"}:
+                    with zipfile.ZipFile(file_path) as archive:
+                        keys = [
+                            self._path_key(workspace / info.filename)
+                            for info in archive.infolist()
+                        ]
+                    if len(keys) != len(set(keys)):
+                        raise ValueError("归档含重复或别名成员")
+                extracted = handler.extract(
+                    file_path,
+                    workspace / "input",
+                    unwrap_single_directory=False,
+                    control=control,
+                )
+                root = extracted.root.resolve(strict=True)
+                if not root.is_relative_to((workspace / "input").resolve()):
+                    raise ValueError("归档解压目录不在独占工作区内")
+                entries = self._archive_tree(handler, root, control)
+                member_files = set()
+                for member in extracted.members.values():
+                    if control:
+                        control.checkpoint()
+                    if not member.is_relative_to(root) or not member.exists():
+                        raise ValueError("归档内容映射不完整或越界")
+                    if member.is_file():
+                        member_files.add(member)
+                if member_files != {p for p in entries.values() if p.is_file()}:
+                    raise ValueError("归档内容映射与解压内容不一致")
+
+                # 仅在关闭白名单复制时移除白名单文件；不按名称过滤其他成员。
+                for member in natsorted(
+                    entries.values(), key=lambda path: len(path.parts), reverse=True
+                ):
+                    if control:
+                        control.checkpoint()
+                    if (
+                        not self.preserve_whitelist
+                        and member.is_file()
+                        and member.name.lower() in self.ext_config.misc_whitelist
+                        and member.suffix.lower()
+                        not in self.ext_config.all_supported_img
+                        and member.suffix.lower() not in self.ext_config.archive
+                    ):
+                        member.unlink()
+                entries = self._archive_tree(handler, root, control)
+
+                # 先规划所有成员，避免转换结果覆盖另一图片、杂项或空目录。
+                sources = {self._path_key(p): p for p in entries.values()}
+                outputs: set[str] = set()
+                images: list[tuple[Path, Path]] = []
+                for member in natsorted(entries.values()):
+                    if control:
+                        control.checkpoint()
+                    if (
+                        not member.is_file()
+                        or member.suffix.lower() not in self.ext_config.convert
+                    ):
+                        continue
+                    relative = member.relative_to(root)
+                    planned = self._target_path(self.input_dir / relative, convert=True)
+                    destination = member.with_name(planned.name)
+                    key = self._path_key(destination)
+                    if key in outputs or (key in sources and sources[key] != member):
+                        raise ValueError(f"归档内容输出冲突: {relative}")
+                    outputs.add(key)
+                    images.append((member, destination))
+                warnings = self._convert_archive_images(
+                    images, root, control=control, executor=executor
+                )
+
+                staged = workspace / target.name
+                if not handler.pack(
+                    root,
+                    staged,
+                    fmt=self.pack_format,
+                    include_directories=True,
+                    control=control,
+                ):
+                    raise RuntimeError("转换归档重打包失败")
+                if not staged.is_file() or staged.stat().st_size == 0:
+                    raise RuntimeError("转换归档输出为空")
+                # 复解压验证所有文件、空目录和内容；7z 与 zip 使用同一完整性契约。
+                verified = handler.extract(
+                    staged,
+                    workspace / "verify",
+                    unwrap_single_directory=False,
+                    control=control,
+                )
+                expected = self._archive_tree(handler, root, control)
+                actual = self._archive_tree(handler, verified.root, control)
+                if expected.keys() != actual.keys():
+                    raise RuntimeError("转换归档内容与待发布内容不一致")
+                for name, original in expected.items():
+                    if control:
+                        control.checkpoint()
+                    restored = actual[name]
+                    if original.is_dir() != restored.is_dir() or (
+                        original.is_file()
+                        and not filecmp.cmp(original, restored, shallow=False)
+                    ):
+                        raise RuntimeError(f"转换归档内容内容不一致: {name}")
+                res.out_size = staged.stat().st_size
+                if control:
+                    control.checkpoint()
+                move_no_replace(staged, target)
+                res.output_path = target.absolute()
+                res.status = (
+                    Status.WARNING
+                    if warnings
+                    else conversion_status(res.in_size, res.out_size)
+                )
+                res.error = "\n".join(natsorted(warnings))
+        except TaskCancelled:
+            raise
+        except Exception as error:
+            res.status = Status.FAILED
+            res.error = str(error)
+        self._log_result(res)
         return res
 
     def _copy_worker(
@@ -457,7 +1050,7 @@ class Converter:
                     if control:
                         control.checkpoint()
 
-                res.status = Status.COPY
+                res.status = Status.COPIED
                 res.output_path = target_path.absolute()
                 self._log_result(res)
 
@@ -476,7 +1069,7 @@ class Converter:
                     else:
                         time.sleep(1)
                 else:
-                    res.status = Status.ERROR
+                    res.status = Status.FAILED
                     self._log_result(res)
 
         return res
@@ -494,27 +1087,15 @@ class Converter:
         total_in = 0
         total_out = 0
         failed_in = 0
-        csv_rows = []
         failures = []
 
         for r in results:
-            if r.status == Status.ERROR:
+            if r.status == Status.FAILED:
                 failures.append(r)
                 failed_in += r.in_size
             else:
                 total_in += r.in_size
                 total_out += r.out_size
-
-            csv_rows.append(
-                [
-                    str(r.file),
-                    r.in_size_fmt,
-                    r.out_size_fmt,
-                    f"{r.ratio:.2f}%" if r.ratio else "-",
-                    r.status.value,
-                    r.error,
-                ]
-            )
 
         total_time = time.monotonic() - start_time
         saved_size = total_in - total_out
@@ -553,13 +1134,7 @@ class Converter:
             else self.output_dir
             / (f"convert_report_{int(time.time())}_{uuid.uuid4().hex[:8]}.csv")
         ).absolute()
-        with (
-            atomic_output(csv_path) as staged_report,
-            open(staged_report, mode="w", encoding="utf-8-sig", newline="") as f,
-        ):
-            writer = csv.writer(f)
-            writer.writerow(["文件名", "原大小", "新大小", "比例%", "状态", "错误"])
-            writer.writerows(csv_rows)
+        write_report(csv_path, results)
 
         self.report_paths.append(csv_path)
         logger.info("-" * 100)

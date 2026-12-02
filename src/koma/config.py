@@ -53,9 +53,11 @@ font_size = {app.font_size}
 list_font_size = {app.list_font_size}
 # 是否保存本地日志文件（路径: <配置目录>/logs/koma.log）
 enable_file_log = {app_enable_file_log_str}
+# 是否在启动时检查更新
+check_update_on_startup = {app_check_update_on_startup_str}
 
 [converter]
-# 线程并发数
+# 同时转换的图片/任务数
 # 设置为 0 则自动使用 CPU 核心数的 75%
 max_workers = {converter.max_workers}
 # 转换格式，可选: "avif (svt)", "avif (aom)", "webp", "jxl"
@@ -64,6 +66,10 @@ format = {converter_format}
 quality = {converter.quality}
 # 无损模式
 lossless = {converter_lossless_str}
+# WebP 压缩等级（0-6；非通用有损图像预设固定为 4）
+webp_compression_level = {converter.webp_compression_level}
+# WebP 有损图像预设（默认 drawing；default 为通用预设，可调压缩等级；无损时忽略）
+webp_preset = {converter_webp_preset}
 
 [deduplicator]
 # 查重文件夹/文件名解析正则
@@ -81,8 +87,6 @@ document = {ext_document}
 
 # 杂项文件白名单
 misc_whitelist = {ext_misc}
-# 系统垃圾文件
-system_junk = {ext_junk}
 
 [scanner]
 # 是否开启二维码广告图扫描
@@ -100,13 +104,13 @@ qr_whitelist = {scanner_qr}
 class AppConfig:
     height: int = 800
     width: int = 900
-    font: str = "Noto Sans SC"
+    font: str = "Microsoft YaHei UI"
     monospace_font: str = "Maple Mono NF CN"
     font_size: int = 9
     list_font_size: int = 10
-    # 是否把运行日志写到 <配置目录>/logs/koma.log
     enable_file_log: bool = True
     theme: str = "system"
+    check_update_on_startup: bool = False
 
     def __post_init__(self):
         if not isinstance(self.height, int) or self.height <= 0:
@@ -119,6 +123,8 @@ class AppConfig:
             self.list_font_size = 10
         if not isinstance(self.enable_file_log, bool):
             self.enable_file_log = True
+        if not isinstance(self.check_update_on_startup, bool):
+            self.check_update_on_startup = False
         if not isinstance(self.theme, str) or self.theme not in (
             "system",
             "light",
@@ -135,6 +141,8 @@ class ConverterConfig:
     lossless: bool = False
     custom_params: str = ""
     custom_ext: str = ""
+    webp_compression_level: int = 4
+    webp_preset: str = "drawing"
 
     def __post_init__(self):
         if (
@@ -147,6 +155,20 @@ class ConverterConfig:
             self.format = "avif (svt)"
         if not (1 <= self.quality <= 100):
             self.quality = 75
+        if (
+            type(self.webp_compression_level) is not int
+            or not 0 <= self.webp_compression_level <= 6
+        ):
+            self.webp_compression_level = 4
+        if type(self.webp_preset) is not str or self.webp_preset not in {
+            "default",
+            "drawing",
+            "picture",
+            "photo",
+            "icon",
+            "text",
+        }:
+            self.webp_preset = "drawing"
         if self.custom_params is None:
             self.custom_params = ""
         if self.custom_ext is None:
@@ -212,9 +234,6 @@ class ExtensionsConfig:
     )
     misc_whitelist: set[str] = field(
         default_factory=lambda: {"comicinfo.xml", "readme.md", "readme.txt"}
-    )
-    system_junk: set[str] = field(
-        default_factory=lambda: {".ds_store", "thumbs.db", "__macosx", "desktop.ini"}
     )
 
     def __post_init__(self):
@@ -420,12 +439,21 @@ class ConfigManager:
             with open(self.config_path, "rb") as f:
                 raw_data = tomllib.load(f)
 
+            scanner_data = raw_data.get("scanner", {}).copy()
+            # 迁移短期使用的新键；原有配置键优先，保存时统一恢复原名。
+            if "include_archives" in scanner_data:
+                scanner_data.setdefault(
+                    "enable_archive_scan", scanner_data.pop("include_archives")
+                )
+
+            extension_data = raw_data.get("extensions", {}).copy()
+            extension_data.pop("system_junk", None)
             cfg = GlobalConfig(
                 app=AppConfig(**raw_data.get("app", {})),
                 converter=ConverterConfig(**raw_data.get("converter", {})),
                 deduplicator=DeduplicatorConfig(**raw_data.get("deduplicator", {})),
-                extensions=ExtensionsConfig(**raw_data.get("extensions", {})),
-                scanner=ScannerConfig(**raw_data.get("scanner", {})),
+                extensions=ExtensionsConfig(**extension_data),
+                scanner=ScannerConfig(**scanner_data),
             )
             cfg.config_dir = self.config_path.parent
             return cfg
@@ -441,12 +469,30 @@ class ConfigManager:
             "dark",
         ):
             raise ValueError("界面主题必须是 system、light 或 dark")
+        if not isinstance(cfg.app.check_update_on_startup, bool):
+            raise ValueError("启动检查更新必须是布尔值")
         if (
             isinstance(cfg.converter.max_workers, bool)
             or not isinstance(cfg.converter.max_workers, int)
             or cfg.converter.max_workers < 0
         ):
             raise ValueError("最大线程数必须是非负整数（0 表示自动）")
+        if (
+            type(cfg.converter.webp_compression_level) is not int
+            or not 0 <= cfg.converter.webp_compression_level <= 6
+        ):
+            raise ValueError("WebP 压缩等级必须是 0–6 的整数")
+        if type(
+            cfg.converter.webp_preset
+        ) is not str or cfg.converter.webp_preset not in {
+            "default",
+            "drawing",
+            "picture",
+            "photo",
+            "icon",
+            "text",
+        }:
+            raise ValueError("WebP 预设无效")
 
         def fmt_list(items) -> str:
             quoted = [_toml_string(x) for x in sorted(items)]
@@ -459,9 +505,13 @@ class ConfigManager:
             app_font=_toml_string(cfg.app.font),
             app_monospace_font=_toml_string(cfg.app.monospace_font),
             app_enable_file_log_str="true" if cfg.app.enable_file_log else "false",
+            app_check_update_on_startup_str="true"
+            if cfg.app.check_update_on_startup
+            else "false",
             converter=cfg.converter,
             converter_format=_toml_string(cfg.converter.format),
             converter_lossless_str="true" if cfg.converter.lossless else "false",
+            converter_webp_preset=_toml_string(cfg.converter.webp_preset),
             deduplicator_regex=_toml_string(cfg.deduplicator.comic_dir_regex),
             scanner_enable_ad_str="true" if cfg.scanner.enable_ad_scan else "false",
             scanner_enable_custom_ad_str="true"
@@ -475,7 +525,6 @@ class ConfigManager:
             ext_archive=fmt_list(cfg.extensions.archive),
             ext_document=fmt_list(cfg.extensions.document),
             ext_misc=fmt_list(cfg.extensions.misc_whitelist),
-            ext_junk=fmt_list(cfg.extensions.system_junk),
             scanner_qr=fmt_list(cfg.scanner.qr_whitelist),
         )
         # 确保任何非法输入都在替换原文件之前失败。

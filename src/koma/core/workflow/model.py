@@ -1,40 +1,61 @@
-"""JSON v1 单链定义；数组是唯一执行顺序，不持久化第二套边。"""
+"""JSON v2 单链定义；输出节点保存具体运行目录。"""
 
 import copy
 import math
 import re
 import uuid
-from dataclasses import asdict, dataclass, fields
-from pathlib import Path, PurePosixPath
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
-from koma.config import (
-    DeduplicatorConfig,
-    ExtensionsConfig,
-    GlobalConfig,
-    ScannerConfig,
-)
-from koma.core.operation_models import (
-    BindOptions,
-    CleanOptions,
-    ConvertOptions,
-    DedupeOptions,
-    RenameOptions,
-)
+from koma.config import ARCHIVE_OUTPUT_FORMATS, GlobalConfig
+from koma.core.file_safety import output_name
 
-SCHEMA_VERSION = 1
+
+@dataclass
+class WorkflowCleanOptions:
+    enable_ad_scan: bool = False
+    enable_custom_ad_scan: bool = False
+
+
+@dataclass
+class WorkflowRenameOptions:
+    prefix: str = ""
+    start_index: int = 0
+
+
+@dataclass
+class WorkflowConvertOptions:
+    format: str = "avif (svt)"
+    quality: int = 75
+    lossless: bool = False
+    custom_params: str = ""
+    custom_ext: str = ""
+    webp_compression_level: int = 4
+    webp_preset: str = "drawing"
+
+
+@dataclass
+class WorkflowDedupeOptions:
+    mode: str = "filename"
+    threshold: int = 85
+
+
+@dataclass
+class WorkflowBindOptions:
+    prefix: str = ""
+    start_index: int = 0
+
+
 NODE_OPTIONS = {
-    "scan_clean": CleanOptions,
-    "rename": RenameOptions,
-    "convert": ConvertOptions,
-    "dedupe": DedupeOptions,
-    "bind": BindOptions,
+    "scan_clean": WorkflowCleanOptions,
+    "rename": WorkflowRenameOptions,
+    "convert": WorkflowConvertOptions,
+    "dedupe": WorkflowDedupeOptions,
+    "bind": WorkflowBindOptions,
 }
 KINDS = {"input", "output", *NODE_OPTIONS}
-SETTINGS_TYPES = {
-    "extensions": ExtensionsConfig,
-    "scanner": ScannerConfig,
-    "deduplicator": DeduplicatorConfig,
-}
+
+SCHEMA_VERSION = 2
 
 
 @dataclass
@@ -51,7 +72,6 @@ class WorkflowDefinition:
     id: str
     name: str
     nodes: list[WorkflowNode]
-    settings: dict
 
 
 @dataclass(frozen=True)
@@ -62,8 +82,16 @@ class Origin:
 
 @dataclass
 class Dataset:
+    """当前路径映射和全程不丢弃的原始文件大小快照。"""
+
     root: Path
     origins: dict[str, Origin]
+    include_archives: bool = False
+    preserve_whitelist: bool = True
+    # 键是原始来源路径（归档成员使用 archive!/member），删除后仍保留。
+    source_sizes: dict[str, int] = field(default_factory=dict)
+    # 两级键分别是当前归档相对路径和当前成员名；值始终指向原始来源。
+    archive_origins: dict[str, dict[str, Origin]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -109,29 +137,43 @@ def validate_node_structure(node: WorkflowNode) -> None:
     ):
         raise WorkflowFormatError("position: 必须是两个有限坐标")
     if node.kind == "input":
-        defaults = {"path": "", "archive_mode": "preserve"}
+        defaults = {
+            "path": "",
+            "include_archives": False,
+            "preserve_whitelist": True,
+        }
     elif node.kind == "output":
-        defaults = {"parent_dir": ""}
+        defaults = {"output_dir": "", "archive_mode": "preserve", "pack_format": "zip"}
     else:
         defaults = asdict(NODE_OPTIONS[node.kind]())
     _keys(node.params, defaults, f"{node.kind}.params")
     for name, example in defaults.items():
         _typed(node.params[name], example, f"{node.kind}.{name}")
     enums = {
-        "archive_mode": {"preserve", "extract"},
-        "pack_format": {"zip", "cbz", "7z", "cb7"},
-        "cleanup_policy": {"review", "auto"},
+        "archive_mode": {"preserve", "pack"}
+        if node.kind == "output"
+        else {"preserve", "extract"},
+        "pack_format": ARCHIVE_OUTPUT_FORMATS,
         "mode": {"filename", "cover"},
-        "policy": {"manual", "keep_newest"},
         "format": {"avif (svt)", "avif (aom)", "webp", "jxl"},
+        "webp_preset": {
+            "default",
+            "drawing",
+            "picture",
+            "photo",
+            "icon",
+            "text",
+        },
     }
     for name, values in enums.items():
         if name in node.params and node.params[name] not in values:
             raise WorkflowFormatError(f"{node.kind}.{name}: 无效枚举值")
+    if node.kind == "convert" and not (0 <= node.params["webp_compression_level"] <= 6):
+        raise WorkflowFormatError("convert.webp_compression_level: 参数必须在 0–6")
     path_name = (
         "path"
         if node.kind == "input"
-        else "parent_dir"
+        else "output_dir"
         if node.kind == "output"
         else None
     )
@@ -143,23 +185,6 @@ def validate_node_structure(node: WorkflowNode) -> None:
         raise WorkflowFormatError(
             f"{node.kind}.{path_name}: 持久化路径必须绝对，不以 cwd 解释"
         )
-    if (
-        node.params.get("enable_custom_ad_scan")
-        and node.params.get("custom_ad_dir")
-        and not Path(node.params["custom_ad_dir"]).is_absolute()
-    ):
-        raise WorkflowFormatError("custom_ad_dir: 启用的图库路径必须绝对")
-    if node.kind == "bind":
-        for value in node.params["items"]:
-            path = PurePosixPath(value)
-            if (
-                not value
-                or path.is_absolute()
-                or ".." in path.parts
-                or "\\" in value
-                or ":" in value
-            ):
-                raise WorkflowFormatError("bind.items: 只允许数据集相对 POSIX 路径")
 
 
 def validate_structure(definition: WorkflowDefinition) -> None:
@@ -189,86 +214,88 @@ def validate_structure(definition: WorkflowDefinition) -> None:
         if node.id in ids:
             raise WorkflowFormatError("节点 ID 重复")
         ids.add(node.id)
-    _keys(definition.settings, SETTINGS_TYPES, "settings")
-    for name, model in SETTINGS_TYPES.items():
-        defaults = asdict(model())
-        section = definition.settings[name]
-        _keys(section, defaults, f"settings.{name}")
-        for key, example in defaults.items():
-            _typed(section[key], example, f"settings.{name}.{key}")
 
 
 def to_dict(definition: WorkflowDefinition) -> dict:
     validate_structure(definition)
-    result = asdict(definition)
-    for node in result["nodes"]:
-        node["position"] = list(node["position"])
-    return result
+    return {
+        "schema_version": definition.schema_version,
+        "id": definition.id,
+        "name": definition.name,
+        "nodes": [
+            {"id": node.id, "kind": node.kind, "params": copy.deepcopy(node.params)}
+            for node in definition.nodes
+        ],
+    }
 
 
 def from_dict(data: dict) -> WorkflowDefinition:
-    _keys(data, ("schema_version", "id", "name", "nodes", "settings"), "workflow")
+    if type(data) is not dict:
+        raise WorkflowFormatError("workflow 必须是对象")
+    _keys(data, ("schema_version", "id", "name", "nodes"), "workflow")
+    version = data["schema_version"]
+    if type(version) is not int or version not in {1, SCHEMA_VERSION}:
+        raise WorkflowFormatError(f"不支持工作流 schema: {version}")
     if type(data["nodes"]) is not list:
         raise WorkflowFormatError("nodes 必须是数组")
     nodes = []
-    for raw in data["nodes"]:
-        _keys(raw, ("id", "kind", "params", "position"), "node")
-        if type(raw["position"]) is not list:
-            raise WorkflowFormatError("position 必须是数组")
-        nodes.append(
-            WorkflowNode(
-                raw["id"],
-                raw["kind"],
-                copy.deepcopy(raw["params"]),
-                tuple(raw["position"]),
+    for index, raw in enumerate(data["nodes"]):
+        if type(raw) is not dict:
+            raise WorkflowFormatError("node 必须是对象")
+        _keys(raw, ("id", "kind", "params"), "node")
+        kind = raw["kind"]
+        if type(kind) is not str or kind not in KINDS:
+            raise WorkflowFormatError(f"未知节点类型: {kind}")
+        params = copy.deepcopy(raw["params"])
+        if type(params) is not dict:
+            raise WorkflowFormatError("node.params 必须是对象")
+        if kind == "convert":
+            params.setdefault(
+                "webp_compression_level",
+                WorkflowConvertOptions().webp_compression_level,
             )
-        )
-    definition = WorkflowDefinition(
-        data["schema_version"],
-        data["id"],
-        data["name"],
-        nodes,
-        copy.deepcopy(data["settings"]),
-    )
+            params.setdefault("webp_preset", WorkflowConvertOptions().webp_preset)
+        if version == 1 and kind == "output":
+            if "output_dir" in params:
+                raise WorkflowFormatError("v1 输出节点不接受 output_dir")
+            parent = params.pop("parent_dir", None)
+            if type(parent) is not str:
+                raise WorkflowFormatError("output.parent_dir: 类型错误")
+            params["output_dir"] = parent
+        nodes.append(WorkflowNode(raw["id"], kind, params, (280.0 * index, 0.0)))
+    definition = WorkflowDefinition(SCHEMA_VERSION, data["id"], data["name"], nodes)
     validate_structure(definition)
+    if version == 1:
+        output = definition.nodes[-1]
+        if parent := output.params["output_dir"]:
+            output.params["output_dir"] = str(
+                Path(parent)
+                / output_name(
+                    f"工作流-{definition.name.strip()}",
+                    Path(definition.nodes[0].params["path"]).name,
+                )
+            )
     return definition
-
-
-def settings_snapshot(config: GlobalConfig) -> dict:
-    result = {}
-    for name in SETTINGS_TYPES:
-        result[name] = {
-            item.name: sorted(value)
-            if isinstance(value := getattr(getattr(config, name), item.name), set)
-            else copy.deepcopy(value)
-            for item in fields(getattr(config, name))
-        }
-    return result
 
 
 def new_node(
     kind: str, config: GlobalConfig, position: tuple[float, float] = (0.0, 0.0)
 ) -> WorkflowNode:
     if kind == "input":
-        params = {"path": "", "archive_mode": "preserve"}
+        params = {"path": "", "include_archives": False, "preserve_whitelist": True}
     elif kind == "output":
-        params = {"parent_dir": ""}
+        params = {"output_dir": "", "archive_mode": "preserve", "pack_format": "zip"}
     elif kind == "scan_clean":
-        params = asdict(
-            CleanOptions(
-                enable_ad_scan=config.scanner.enable_ad_scan,
-                enable_custom_ad_scan=config.scanner.enable_custom_ad_scan,
-                custom_ad_dir=str(config.custom_ad_dir.absolute()),
-                enable_archive_scan=config.scanner.enable_archive_scan,
-            )
-        )
+        params = {
+            "enable_ad_scan": config.scanner.enable_ad_scan,
+            "enable_custom_ad_scan": config.scanner.enable_custom_ad_scan,
+        }
     elif kind == "convert":
-        params = asdict(
-            ConvertOptions(
-                **asdict(config.converter),
-                custom_ad_dir=str(config.custom_ad_dir.absolute()),
-            )
-        )
+        source = asdict(config.converter)
+        params = {
+            name: source.get(name, default)
+            for name, default in asdict(WorkflowConvertOptions()).items()
+        }
     elif kind in NODE_OPTIONS:
         params = asdict(NODE_OPTIONS[kind]())
     else:
@@ -282,7 +309,6 @@ def new_definition(name: str, config: GlobalConfig) -> WorkflowDefinition:
         uuid.uuid4().hex,
         name,
         [new_node("input", config), new_node("output", config, (280.0, 0.0))],
-        settings_snapshot(config),
     )
     validate_structure(definition)
     return definition

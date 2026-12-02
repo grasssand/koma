@@ -12,8 +12,7 @@ class CleanOptions:
     enable_ad_scan: bool = False
     enable_custom_ad_scan: bool = False
     custom_ad_dir: str = ""
-    enable_archive_scan: bool = False
-    repack: bool = True
+    include_archives: bool = False
     pack_format: str = "zip"
     cleanup_policy: str = "review"
 
@@ -23,7 +22,7 @@ class RenameOptions:
     prefix: str = ""
     start_index: int = 0
     export_csv: bool = False
-    enable_archive_scan: bool = False
+    include_archives: bool = False
     pack_format: str = "zip"
 
 
@@ -32,12 +31,13 @@ class ConvertOptions:
     format: str = "avif (svt)"
     quality: int = 75
     lossless: bool = False
-    max_workers: int = 0
     custom_params: str = ""
     custom_ext: str = ""
-    skip_ads: bool = False
-    enable_custom_ad_scan: bool = False
-    custom_ad_dir: str = ""
+    preserve_whitelist: bool = True
+    include_archives: bool = False
+    pack_format: str = "zip"
+    webp_compression_level: int = 4
+    webp_preset: str = "drawing"
 
 
 @dataclass
@@ -52,6 +52,7 @@ class BindOptions:
     prefix: str = ""
     start_index: int = 0
     items: list[str] = field(default_factory=list)
+    preserve_whitelist: bool = True
 
 
 def validate_options(options: object, *, check_paths: bool = True) -> None:
@@ -81,8 +82,19 @@ def validate_options(options: object, *, check_paths: bool = True) -> None:
     if isinstance(options, ConvertOptions):
         if options.format not in IMG_OUTPUT_FORMATS:
             raise ValueError("format: 不支持的图片格式")
-        if not 1 <= options.quality <= 100 or options.max_workers < 0:
-            raise ValueError("quality/max_workers: 参数超出范围")
+        if not 1 <= options.quality <= 100:
+            raise ValueError("quality: 参数超出范围")
+        if not 0 <= options.webp_compression_level <= 6:
+            raise ValueError("webp_compression_level: 参数必须在 0–6")
+        if options.webp_preset not in {
+            "default",
+            "drawing",
+            "picture",
+            "photo",
+            "icon",
+            "text",
+        }:
+            raise ValueError("webp_preset: 无效预设")
         if options.custom_ext:
             extension = options.custom_ext.removeprefix(".")
             validate_prefix(extension)

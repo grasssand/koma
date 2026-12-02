@@ -1,19 +1,19 @@
 """工作流节点的源映射、选择保留及中间产物边界。"""
 
-import io
-import json
 import zipfile
 from unittest.mock import Mock
 
 import pytest
+from PIL import Image
 
 from koma.core.archive import ArchiveHandler
 from koma.core.command_generator import CommandGenerator
+from koma.core.converter import Converter
+from koma.core.results import ConversionResult, Status
 from koma.core.selection import DuplicateCandidate, DuplicatePlan, path_stamp
 from koma.core.task import (
     OperationResult,
     PathChange,
-    ReviewDecision,
     TaskCancelled,
     TaskControl,
 )
@@ -23,6 +23,7 @@ from koma.core.workflow.nodes import NodeExecutor, validate_ffmpeg_params
 
 @pytest.fixture
 def node_environment(tmp_path, global_config, mock_image_processor, monkeypatch):
+    global_config.config_dir = tmp_path / "config"
     monkeypatch.setattr(ArchiveHandler, "_find_7z", lambda self: None)
     run_dir = tmp_path / "运行"
     root = run_dir / ".work" / "input" / "源漫画"
@@ -52,7 +53,7 @@ def node_environment(tmp_path, global_config, mock_image_processor, monkeypatch)
     "value",
     [
         "",
-        "-c:v libwebp -q:v 75 -lossless 0 -threads 2",
+        "-c:v libwebp -q:v 75 -lossless 0 -threads 2 -compression_level 0",
         "-c:v libsvtav1 -preset 6 -crf 22.5 -pix_fmt yuv420p10le "
         "-svtav1-params tune=0:lp=2:avif=1:lossless=0",
         "-c:v libaom-av1 -aom-params tune=ssim -b:v 0",
@@ -72,6 +73,8 @@ def test_encoding_whitelist_accepts_only_pairs(value):
         "-threads",
         "-threads -1",
         "-threads 2.5",
+        "-compression_level 7",
+        "-compression_level -1",
         "-crf nan",
         "-distance inf",
         "-b:v 1e9999",
@@ -92,14 +95,28 @@ def test_encoding_whitelist_rejects_escaping_values(value):
         validate_ffmpeg_params(value)
 
 
-def test_input_preserve_is_unchanged(node_environment, global_config):
-    executor, root, dataset, _ = node_environment
-    (root / "原包.zip").write_bytes(b"opaque")
-    original = dataset()
-    output, result = executor.execute(new_node("input", global_config), original)
-    assert output is original
-    assert result.status == "succeeded"
-    assert (root / "原包.zip").read_bytes() == b"opaque"
+def _write(root, contents):
+    for relative, content in contents.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+
+def _fake_image_encoding(monkeypatch):
+    monkeypatch.setattr(CommandGenerator, "_find_ffmpeg", lambda self: "ffmpeg")
+
+    def encode(converter, source, *, target_file=None, control=None):
+        if control is not None:
+            control.checkpoint()
+        target = target_file or converter._target_path(source, convert=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"encoded:" + source.read_bytes())
+        return ConversionResult(
+            file=source, status=Status.SUCCEEDED, output_path=target.absolute()
+        )
+
+    monkeypatch.setattr(Converter, "_convert_worker", encode)
+    monkeypatch.setattr(Converter, "_image_worker", encode)
 
 
 def test_missing_origin_fails_without_working_stat_fallback(
@@ -112,438 +129,125 @@ def test_missing_origin_fails_without_working_stat_fallback(
     _, result = executor.execute(new_node("rename", global_config), original)
     assert result.status == "failed"
     assert "缺少源快照映射" in result.issues[0].message
-    assert (root / "1.png").exists()
+    assert (root / "1.png").read_bytes() == b"page"
 
 
-def test_extract_preserves_members_collision_and_opaque_nested_archive(
-    node_environment, global_config
+@pytest.mark.parametrize("preserve_whitelist", [False, True])
+def test_conversion_preserves_expanded_layout_and_member_origins(
+    node_environment, global_config, monkeypatch, preserve_whitelist
 ):
     executor, root, dataset, _ = node_environment
-    nested = io.BytesIO()
-    with zipfile.ZipFile(nested, "w") as archive:
-        archive.writestr("nested.png", b"nested")
-    source = root / "作品.zip"
-    with zipfile.ZipFile(source, "w") as archive:
-        archive.writestr("pages/第01话/1.png", b"one")
-        archive.writestr("Thumbs.db", b"keep")
-        archive.writestr("inner.zip", nested.getvalue())
-    (root / "作品").mkdir()
-    (root / "作品" / "existing").write_bytes(b"old")
-    original = dataset()
-    source_origin = original.origins["作品.zip"]
-    node = new_node("input", global_config)
-    node.params["archive_mode"] = "extract"
-    output, result = executor.execute(node, original)
-    assert result.status == "succeeded"
-    assert not source.exists()
-    assert (root / "作品" / "existing").read_bytes() == b"old"
-    extracted = root / "作品__archive_1"
-    assert (extracted / "inner.zip").read_bytes() == nested.getvalue()
-    assert not (extracted / "inner").exists()
-    assert output.origins["作品__archive_1/pages/第01话/1.png"] == Origin(
-        (source_origin.source_paths[0] + "!/pages/第01话/1.png",),
-        source_origin.mtime_ns,
+    _write(
+        root,
+        {
+            "book/pages/1.png": b"page",
+            "book/ComicInfo.xml": b"metadata",
+            "book/readme.txt": b"readme",
+            "junk.url": b"junk",
+            "opaque.zip": b"archive",
+        },
     )
-    assert output.origins["作品__archive_1/pages"].source_paths == (
-        source_origin.source_paths[0] + "!/pages",
-    )
-
-
-def _select_one_archive_junk(executor, events):
-    def sink(event):
-        events.append(event)
-        if event.kind == "review":
-            request = event.payload
-            selected = tuple(
-                item.id for item in request.candidates if item.member_path == "junk.url"
-            )
-            assert selected
-            executor.control.resolve_review(
-                request.id, ReviewDecision("apply", selected)
-            )
-
-    executor.control._emit = sink
-
-
-@pytest.mark.parametrize("repack", [True, False])
-def test_clean_reconnects_archive_and_preserves_all_unselected_members(
-    node_environment, global_config, repack
-):
-    executor, root, dataset, events = node_environment
-    source = root / "作品.zip"
-    members = {
-        "pages/第01话/1.png": b"one",
-        "Thumbs.db": b"unselected",
-        "__MACOSX/._1.png": b"resource",
-        "ComicInfo.xml": b"metadata",
-        "junk.url": b"selected",
-    }
-    with zipfile.ZipFile(source, "w") as archive:
-        for name, data in members.items():
-            archive.writestr(name, data)
-    original_package = source.read_bytes()
+    (root / "book/empty/deeper").mkdir(parents=True)
     original = dataset()
-    source_origin = original.origins["作品.zip"]
-    _select_one_archive_junk(executor, events)
-    node = new_node("scan_clean", global_config)
-    node.params.update(enable_archive_scan=True, repack=repack)
-    output, result = executor.execute(node, original)
-    assert result.status == "succeeded", result.issues
-    expected = {name: data for name, data in members.items() if name != "junk.url"}
-    if repack:
-        assert source.exists()
-        with zipfile.ZipFile(source) as archive:
-            actual = {
-                name: archive.read(name)
-                for name in archive.namelist()
-                if not name.endswith("/")
-            }
-        assert actual == expected
-        assert output.origins["作品.zip"] == source_origin
-        assert result.path_changes == (PathChange(source, source),)
-    else:
-        assert not source.exists()
-        target = root / "作品"
-        assert {
-            path.relative_to(target).as_posix(): path.read_bytes()
-            for path in target.rglob("*")
-            if path.is_file()
-        } == expected
-        assert output.origins["作品/pages/第01话/1.png"].source_paths == (
-            source_origin.source_paths[0] + "!/pages/第01话/1.png",
-        )
-    assert original_package
-    waiting = next(
-        index for index, event in enumerate(events) if event.payload == "waiting_review"
-    )
-    review = next(index for index, event in enumerate(events) if event.kind == "review")
-    assert waiting < review
-    assert events[review].payload.kind == "workflow"
-
-
-def test_clean_old_copy_unlink_failure_retains_both_locations(
-    node_environment, global_config, monkeypatch
-):
-    executor, root, dataset, _ = node_environment
-    source = root / "作品.zip"
-    with zipfile.ZipFile(source, "w") as archive:
-        archive.writestr("1.png", b"one")
-        archive.writestr("junk.url", b"remove")
-    node = new_node("scan_clean", global_config)
-    node.params.update(enable_archive_scan=True, repack=False, cleanup_policy="auto")
-    original_delete = __import__(
-        "koma.core.workflow.nodes", fromlist=["delete_owned_path"]
-    ).delete_owned_path
-
-    def fail_old(path, owned_root):
-        if path == source:
-            raise PermissionError("旧副本不可删除")
-        return original_delete(path, owned_root)
-
-    monkeypatch.setattr("koma.core.workflow.nodes.delete_owned_path", fail_old)
-    original = dataset()
-    output, result = executor.execute(node, original)
-    assert output is original
-    assert result.status == "partial"
-    assert source.exists() and (root / "作品" / "1.png").exists()
-    assert root / "作品" in result.published_paths
-    assert "旧副本不可删除" in result.issues[-1].message
-
-
-def _fake_conversion(executor, monkeypatch, *, status="succeeded"):
-    monkeypatch.setattr(CommandGenerator, "_find_ffmpeg", lambda self: "ffmpeg")
-
-    def convert(source, target, options, *, report_dir):
-        target.mkdir()
-        output = target / "1.webp"
-        output.write_bytes(b"converted")
-        return OperationResult(
-            status, path_changes=(PathChange(source / "1.png", output),)
-        )
-
-    monkeypatch.setattr(executor.service, "convert", convert)
-
-
-def test_conversion_carries_complete_untouched_dataset(
-    node_environment, global_config, monkeypatch
-):
-    executor, root, dataset, _ = node_environment
-    for relative in [
-        "1.png",
-        "ComicInfo.xml",
-        "readme.txt",
-        "junk.url",
-        ".hidden/page.png",
-        "__MACOSX/resource.png",
-        "opaque.zip",
-    ]:
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(relative.encode())
-    original = dataset()
-    _fake_conversion(executor, monkeypatch)
+    original.preserve_whitelist = preserve_whitelist
+    page = Origin(("source.zip!/pages/1.png",), 123)
+    original.origins["book/pages/1.png"] = page
+    original.source_sizes["source.zip!/removed.url"] = 9
+    _fake_image_encoding(monkeypatch)
     node = new_node("convert", global_config)
     node.params["format"] = "webp"
+
     output, result = executor.execute(node, original)
+
     assert result.status == "succeeded", result.issues
-    assert output.root != root
-    assert not (output.root / "1.png").exists()
-    assert (output.root / "1.webp").read_bytes() == b"converted"
-    for relative in [
-        "ComicInfo.xml",
-        "readme.txt",
-        "junk.url",
-        ".hidden/page.png",
-        "__MACOSX/resource.png",
-        "opaque.zip",
-    ]:
-        assert (output.root / relative).read_bytes() == relative.encode()
-        assert output.origins[relative] == original.origins[relative]
-    assert output.origins["1.webp"] == original.origins["1.png"]
-    assert output.origins["."] == original.origins["."]
-    assert (root / "1.png").exists()
+    assert (output.root / "book/pages/1.webp").read_bytes() == b"encoded:page"
+    assert output.origins["book/pages/1.webp"] == page
+    assert (output.root / "book/empty/deeper").is_dir()
+    assert (output.root / "book/ComicInfo.xml").exists() is preserve_whitelist
+    assert (output.root / "book/readme.txt").exists() is preserve_whitelist
+    assert not (output.root / "junk.url").exists()
+    assert not (output.root / "opaque.zip").exists()
+    assert output.source_sizes["source.zip!/removed.url"] == 9
+    assert not output.include_archives and not output.archive_origins
+    assert not result.report_paths
+    assert (root / "book/pages/1.png").read_bytes() == b"page"
 
 
-def test_conversion_partial_does_not_switch_dataset(
-    node_environment, global_config, monkeypatch
-):
-    executor, root, dataset, _ = node_environment
-    (root / "1.png").write_bytes(b"original")
-    _fake_conversion(executor, monkeypatch, status="partial")
-    original = dataset()
-    node = new_node("convert", global_config)
-    node.params["format"] = "webp"
-    output, result = executor.execute(node, original)
-    assert output is original and result.status == "partial"
-    assert (root / "1.png").read_bytes() == b"original"
-
-
-def test_conversion_preflights_carried_metadata_name_collision(
-    node_environment, global_config, monkeypatch
+@pytest.mark.parametrize("collision", ["metadata", "directory"])
+def test_conversion_preflights_carried_path_collisions(
+    node_environment, global_config, monkeypatch, collision
 ):
     executor, root, dataset, _ = node_environment
     (root / "1.png").write_bytes(b"page")
-    (root / "1.xml").write_bytes(b"metadata")
+    if collision == "metadata":
+        (root / "1.xml").write_bytes(b"metadata")
+        executor.config.extensions.misc_whitelist.add("1.xml")
+        executor.service.config.extensions.misc_whitelist.add("1.xml")
+    else:
+        (root / "1.xml").mkdir()
     monkeypatch.setattr(CommandGenerator, "_find_ffmpeg", lambda self: "ffmpeg")
     convert = Mock()
     monkeypatch.setattr(executor.service, "convert", convert)
     node = new_node("convert", global_config)
     node.params.update(custom_ext=".xml", custom_params="-c:v libwebp")
     _, result = executor.execute(node, dataset())
-    assert result.status == "failed"
-    assert "重名" in result.issues[0].message
+    assert result.status == "failed" and "重名" in result.issues[0].message
     convert.assert_not_called()
 
 
-def test_dedupe_uses_origins_instead_of_mutated_working_mtime(
+def test_conversion_partial_keeps_current_dataset(
     node_environment, global_config, monkeypatch
 ):
     executor, root, dataset, _ = node_environment
-    candidates = []
-    for index, name in enumerate(["new.zip", "old.zip"]):
-        path = root / name
-        path.write_bytes(name.encode())
-        candidates.append(
-            DuplicateCandidate(
-                name, path, ("group",), path_stamp(path), 1000 + index, True
-            )
+    (root / "1.png").write_bytes(b"original")
+    monkeypatch.setattr(CommandGenerator, "_find_ffmpeg", lambda self: "ffmpeg")
+
+    def convert(source, target, options, *, report_dir):
+        target.mkdir()
+        destination = target / "1.webp"
+        destination.write_bytes(b"partial")
+        return OperationResult(
+            "partial", path_changes=(PathChange(source / "1.png", destination),)
         )
-    plan = DuplicatePlan(tuple(candidates), {"group": ("new.zip", "old.zip")})
-    monkeypatch.setattr(executor.service, "analyze_duplicates", lambda *args: plan)
+
+    monkeypatch.setattr(executor.service, "convert", convert)
     original = dataset()
-    original.origins["new.zip"] = Origin(("source-new",), 300)
-    original.origins["old.zip"] = Origin(("source-old",), 100)
-    node = new_node("dedupe", global_config)
-    node.params["policy"] = "keep_newest"
-    output, result = executor.execute(node, original)
-    assert result.status == "succeeded", result.issues
-    assert (root / "new.zip").exists() and not (root / "old.zip").exists()
-    assert "old.zip" not in output.origins
-    report = json.loads(result.report_paths[0].read_text(encoding="utf-8"))
-    assert report["selected_ids"] == ["old.zip"]
+    output, result = executor.execute(new_node("convert", global_config), original)
+    assert output is original and result.status == "partial"
+    assert (root / "1.png").read_bytes() == b"original"
 
 
-def test_bind_defaults_recurse_and_keep_member_origins(node_environment, global_config):
-    executor, root, dataset, _ = node_environment
-    (root / "chapter").mkdir()
-    (root / "chapter" / "2.png").write_bytes(b"page")
-    (root / "ComicInfo.xml").write_bytes(b"discarded by explicit image-only node")
-    with zipfile.ZipFile(root / "book.zip", "w") as archive:
-        archive.writestr("pages/10.png", b"archive page")
-    original = dataset()
-    original.origins["chapter/2.png"] = Origin(("direct-source",), 100)
-    original.origins["book.zip"] = Origin(("archive-source",), 900)
-    output, result = executor.execute(new_node("bind", global_config), original)
-    assert result.status == "succeeded", result.issues
-    assert len(result.path_changes) == 2
-    assert not (output.root / "ComicInfo.xml").exists()
-    assert output.origins["."].mtime_ns == 900
-    assert {
-        origin.source_paths
-        for relative, origin in output.origins.items()
-        if relative != "."
-    } == {("direct-source",), ("archive-source!/pages/10.png",)}
-
-
-@pytest.mark.parametrize(
-    "items",
-    [
-        ["chapter", "chapter/1.png"],
-        [".", "chapter"],
-        ["chapter", "chapter"],
-        ["missing"],
-    ],
-)
-def test_bind_rejects_duplicate_containment_and_missing_items(
-    node_environment, global_config, items
+def test_conversion_discards_transient_reports(
+    node_environment, global_config, monkeypatch
 ):
     executor, root, dataset, _ = node_environment
-    (root / "chapter").mkdir()
-    (root / "chapter" / "1.png").write_bytes(b"page")
-    node = new_node("bind", global_config)
-    node.params["items"] = items
-    _, result = executor.execute(node, dataset())
-    assert result.status == "failed"
-    assert (root / "chapter" / "1.png").exists()
+    (root / "1.png").write_bytes(b"source")
+    monkeypatch.setattr(CommandGenerator, "_find_ffmpeg", lambda self: "ffmpeg")
+    reports = []
 
+    def convert(source, target, options, *, report_dir):
+        report = report_dir / "conversion.csv"
+        report.write_text("transient", encoding="utf-8")
+        reports.append(report)
+        target.mkdir()
+        destination = target / "1.webp"
+        destination.write_bytes(b"converted")
+        return OperationResult(
+            "succeeded",
+            path_changes=(PathChange(source / "1.png", destination),),
+            report_paths=(report,),
+        )
 
-def test_bind_dot_keeps_shallow_semantics(node_environment, global_config):
-    executor, root, dataset, _ = node_environment
-    (root / "chapter").mkdir()
-    (root / "chapter" / "1.png").write_bytes(b"not shallow")
-    node = new_node("bind", global_config)
-    node.params["items"] = ["."]
+    node = new_node("convert", global_config)
+    node.params["format"] = "webp"
+    monkeypatch.setattr(executor.service, "convert", convert)
     output, result = executor.execute(node, dataset())
-    assert output.root == root and result.status == "failed"
-    assert "空合集" in result.issues[0].message
-
-
-def test_review_cancel_wakes_and_never_mutates_dataset(node_environment, global_config):
-    executor, root, dataset, events = node_environment
-    candidate = root / "junk.url"
-    candidate.write_bytes(b"keep")
-
-    def sink(event):
-        events.append(event)
-        if event.kind == "review":
-            executor.control.cancel()
-
-    executor.control._emit = sink
-    with pytest.raises(TaskCancelled):
-        executor.execute(new_node("scan_clean", global_config), dataset())
-    assert candidate.read_bytes() == b"keep"
-
-
-def test_rename_inherits_formal_paths_and_preserves_metadata(
-    node_environment, global_config
-):
-    executor, root, dataset, _ = node_environment
-    for name in ["2.png", "10.png", "ComicInfo.xml", "junk.url"]:
-        (root / name).write_bytes(name.encode())
-    original = dataset()
-    original.origins["2.png"] = Origin(("source-two",), 20)
-    original.origins["10.png"] = Origin(("source-ten",), 10)
-    node = new_node("rename", global_config)
-    node.params["export_csv"] = True
-    output, result = executor.execute(node, original)
     assert result.status == "succeeded", result.issues
-    assert output.origins["000.png"] == original.origins["2.png"]
-    assert output.origins["001.png"] == original.origins["10.png"]
-    assert (root / "ComicInfo.xml").read_bytes() == b"ComicInfo.xml"
-    assert (root / "junk.url").read_bytes() == b"junk.url"
-    assert all(
-        path.is_relative_to(executor.run_dir / "reports" / node.id)
-        for path in result.report_paths
-    )
-    assert not list(root.glob("*.csv"))
+    assert not result.report_paths and reports and not reports[0].exists()
+    assert not list(output.root.rglob("*.csv"))
 
 
-def test_cleanup_review_skip_retains_every_candidate(node_environment, global_config):
-    executor, root, dataset, events = node_environment
-    (root / "junk.url").write_bytes(b"keep")
-
-    def sink(event):
-        events.append(event)
-        if event.kind == "review":
-            executor.control.resolve_review(event.payload.id, ReviewDecision("skip"))
-
-    executor.control._emit = sink
-    original = dataset()
-    output, result = executor.execute(new_node("scan_clean", global_config), original)
-    assert result.status == "succeeded" and result.stats["removed"] == 0
-    assert (root / "junk.url").read_bytes() == b"keep"
-    assert output.origins == original.origins
-
-
-def test_prepared_cover_session_is_reused_and_manual_skip_keeps_all(
-    node_environment, global_config, monkeypatch
-):
-    executor, root, dataset, events = node_environment
-    candidates = []
-    for name in ["a.zip", "b.zip"]:
-        path = root / name
-        path.write_bytes(b"opaque")
-        candidates.append(
-            DuplicateCandidate(name, path, ("group",), path_stamp(path), 0, True)
-        )
-    plan = DuplicatePlan(tuple(candidates), {"group": ("a.zip", "b.zip")})
-    prepared = Mock()
-    executor.cover_deduplicator = prepared
-    monkeypatch.setattr("koma.core.workflow.nodes.build_duplicate_plan", lambda _: plan)
-    analyze = Mock()
-    monkeypatch.setattr(executor.service, "analyze_duplicates", analyze)
-
-    def sink(event):
-        events.append(event)
-        if event.kind == "review":
-            assert all(item.mtime_ns == 123456789 for item in event.payload.candidates)
-            executor.control.resolve_review(event.payload.id, ReviewDecision("skip"))
-
-    executor.control._emit = sink
-    node = new_node("dedupe", global_config)
-    node.params["mode"] = "cover"
-    _, result = executor.execute(node, dataset())
-    assert result.status == "succeeded" and result.stats["removed"] == 0
-    prepared.run.assert_called_once()
-    analyze.assert_not_called()
-    assert (root / "a.zip").exists() and (root / "b.zip").exists()
-
-
-def test_owned_rename_same_suffix_never_recycles_or_unlinks_replacement(
-    node_environment, global_config, monkeypatch
-):
-    executor, root, dataset, _ = node_environment
-    original_source = executor.run_dir.parent / "真实源作品.zip"
-    with zipfile.ZipFile(original_source, "w") as archive:
-        archive.writestr("2.png", b"two")
-        archive.writestr("10.png", b"ten")
-        archive.writestr("ComicInfo.xml", b"metadata")
-        archive.writestr("Thumbs.db", b"unselected system junk")
-    source_bytes = original_source.read_bytes()
-    working_archive = root / "作品.zip"
-    working_archive.write_bytes(source_bytes)
-    original = dataset()
-    original.origins["作品.zip"] = Origin((str(original_source),), 4242)
-    recycle = Mock(side_effect=AssertionError("工作副本不进入回收站"))
-    monkeypatch.setattr("koma.core.renamer.send2trash", recycle)
-    node = new_node("rename", global_config)
-    node.params["enable_archive_scan"] = True
-    output, result = executor.execute(node, original)
-    assert result.status == "succeeded", result.issues
-    assert working_archive.is_file()
-    assert list(root.glob("*.zip")) == [working_archive]
-    assert result.path_changes == (PathChange(working_archive, working_archive),)
-    assert output.origins["作品.zip"] == original.origins["作品.zip"]
-    with zipfile.ZipFile(working_archive) as archive:
-        assert archive.read("000.png") == b"two"
-        assert archive.read("001.png") == b"ten"
-        assert archive.read("ComicInfo.xml") == b"metadata"
-        assert archive.read("Thumbs.db") == b"unselected system junk"
-    assert original_source.read_bytes() == source_bytes
-    recycle.assert_not_called()
-
-
-def test_adapter_cancellation_replaces_service_result_instead_of_double_counting(
+def test_adapter_cancellation_replaces_service_result(
     node_environment, global_config, monkeypatch
 ):
     executor, root, dataset, _ = node_environment
@@ -552,45 +256,635 @@ def test_adapter_cancellation_replaces_service_result_instead_of_double_counting
 
     def convert(source, target, options, *, report_dir):
         target.mkdir()
-        output = target / "1.webp"
-        output.write_bytes(b"committed intermediate")
+        destination = target / "1.webp"
+        destination.write_bytes(b"committed")
         result = OperationResult(
             "succeeded",
-            path_changes=(PathChange(source / "1.png", output),),
+            path_changes=(PathChange(source / "1.png", destination),),
             stats={"converted": 1},
         )
         executor.control.results.append(result)
         executor.control.cancel()
         return result
 
-    monkeypatch.setattr(executor.service, "convert", convert)
     node = new_node("convert", global_config)
     node.params["format"] = "webp"
+    monkeypatch.setattr(executor.service, "convert", convert)
     with pytest.raises(TaskCancelled):
         executor.execute(node, dataset())
     assert len(executor.control.results) == 1
-    result = executor.control.results[0]
-    assert result.status == "cancelled" and result.stats["converted"] == 1
-    assert result.path_changes[0].new_path.is_file()
+    assert executor.control.results[0].status == "cancelled"
+    assert executor.control.results[0].path_changes[0].new_path.is_file()
     assert (root / "1.png").read_bytes() == b"source"
 
 
-def test_convert_skip_ads_omits_only_detected_ads_and_keeps_unrelated_junk(
+def test_rename_preserves_original_member_lineage(node_environment, global_config):
+    executor, root, dataset, _ = node_environment
+    _write(
+        root,
+        {
+            "book/2.png": b"two",
+            "book/10.png": b"ten",
+            "book/ComicInfo.xml": b"metadata",
+        },
+    )
+    original = dataset()
+    original.origins["book/2.png"] = Origin(("source.zip!/2.png",), 20)
+    original.origins["book/10.png"] = Origin(("source.zip!/10.png",), 10)
+    output, result = executor.execute(new_node("rename", global_config), original)
+    assert result.status == "succeeded", result.issues
+    assert output.origins["book/000.png"] == original.origins["book/2.png"]
+    assert output.origins["book/001.png"] == original.origins["book/10.png"]
+    assert (root / "book/ComicInfo.xml").read_bytes() == b"metadata"
+    assert not output.archive_origins and not result.report_paths
+
+
+@pytest.mark.parametrize("preserve_whitelist", [False, True])
+def test_bind_flattens_expanded_members_and_winning_metadata(
+    node_environment, global_config, preserve_whitelist
+):
+    executor, root, dataset, _ = node_environment
+    _write(
+        root,
+        {
+            "a/ComicInfo.xml": b"loser",
+            "book/pages/2.png": b"two",
+            "book/pages/10.png": b"ten",
+            "z/ComicInfo.XML": b"winner",
+        },
+    )
+    original = dataset()
+    original.preserve_whitelist = preserve_whitelist
+    page = Origin(("book.zip!/pages/2.png",), 101)
+    winner = Origin(("original.zip!/ComicInfo.xml",), 200)
+    original.origins["book/pages/2.png"] = page
+    original.origins["z/ComicInfo.XML"] = winner
+    output, result = executor.execute(new_node("bind", global_config), original)
+    assert result.status == "succeeded", result.issues
+    assert (output.root / "000.png").read_bytes() == b"two"
+    assert (output.root / "001.png").read_bytes() == b"ten"
+    assert output.origins["000.png"] == page
+    assert (output.root / "ComicInfo.XML").exists() is preserve_whitelist
+    if preserve_whitelist:
+        assert (output.root / "ComicInfo.XML").read_bytes() == b"winner"
+        assert output.origins["ComicInfo.XML"] == winner
+    assert all(change.source_member is None for change in result.path_changes)
+    assert not any(path.is_dir() for path in output.root.iterdir())
+    assert not output.archive_origins and not output.include_archives
+
+
+def test_bind_empty_dataset_does_not_publish_collection(
+    node_environment, global_config
+):
+    executor, _root, dataset, _ = node_environment
+    _, result = executor.execute(new_node("bind", global_config), dataset())
+    assert result.status == "failed"
+    assert "未产生图片" in result.issues[0].message
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_dedupe_keeps_newest_source_directory_not_working_mtime(
+    node_environment, global_config, monkeypatch, prepared
+):
+    executor, root, dataset, events = node_environment
+    candidates = []
+    for index, name in enumerate(("new", "old")):
+        folder = root / name
+        folder.mkdir()
+        (folder / "1.png").write_bytes(b"same book" if prepared else name.encode())
+        candidates.append(
+            DuplicateCandidate(
+                name, folder, ("group",), path_stamp(folder), index, False
+            )
+        )
+    plan = DuplicatePlan(tuple(candidates), {"group": ("new", "old")})
+    monkeypatch.setattr("koma.core.workflow.nodes.build_duplicate_plan", lambda _: plan)
+    if prepared:
+        deduplicator = Mock()
+        executor.cover_deduplicator = deduplicator
+    else:
+        monkeypatch.setattr(
+            "koma.core.workflow.nodes.Deduplicator.run", lambda *a, **k: {}
+        )
+    original = dataset()
+    original.origins["new"] = Origin(("source-new",), 300)
+    original.origins["old"] = Origin(("source-old",), 100)
+    node = new_node("dedupe", global_config)
+    if prepared:
+        node.params["mode"] = "cover"
+    output, result = executor.execute(node, original)
+    assert result.status == "succeeded", result.issues
+    assert (root / "new/1.png").exists() and not (root / "old").exists()
+    assert "old" not in output.origins and "old/1.png" not in output.origins
+    if prepared:
+        deduplicator.run.assert_called_once()
+    assert not result.report_paths and not any(
+        event.kind == "review" for event in events
+    )
+
+
+@pytest.mark.parametrize("failure", ["permission", "cancel", "new_file"])
+def test_output_empty_directory_failure_preserves_files(
+    node_environment, global_config, monkeypatch, failure
+):
+    executor, root, dataset, _ = node_environment
+    (root / "000.webp").write_bytes(b"keep")
+    empty = root / "empty"
+    empty.mkdir()
+    original = dataset()
+    remove_directory = type(root).rmdir
+
+    def fail_cleanup(path):
+        if path == empty:
+            if failure == "cancel":
+                executor.control.cancel()
+                executor.control.checkpoint()
+            if failure == "new_file":
+                (path / "arrived.webp").write_bytes(b"new")
+            else:
+                raise PermissionError("无法移除空目录")
+        return remove_directory(path)
+
+    monkeypatch.setattr(type(root), "rmdir", fail_cleanup)
+    node = new_node("output", global_config)
+    if failure == "cancel":
+        with pytest.raises(TaskCancelled):
+            executor.execute(node, original)
+        assert executor.control.results[-1].status == "cancelled"
+    else:
+        _, result = executor.execute(node, original)
+        assert result.status == "failed"
+        assert result.issues
+    assert (root / "000.webp").read_bytes() == b"keep"
+    assert empty.is_dir()
+    if failure == "new_file":
+        assert (empty / "arrived.webp").read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("kind", ["rename", "convert", "scan_clean", "dedupe", "bind"])
+def test_functional_nodes_never_extract_archives_or_documents(
+    node_environment, global_config, monkeypatch, kind
+):
+    executor, root, dataset, _ = node_environment
+    _write(root, {"1.png": b"page", "book.zip": b"archive", "book.pdf": b"document"})
+    _fake_image_encoding(monkeypatch)
+    extraction = Mock(side_effect=AssertionError("功能节点不得解包"))
+    monkeypatch.setattr(ArchiveHandler, "extract", extraction)
+    original = dataset()
+    # 即使直接调用者仍传入旧标志，也不重新启用归档或文档处理。
+    original.include_archives = True
+    output, result = executor.execute(new_node(kind, global_config), original)
+    assert result.status == "succeeded", result.issues
+    extraction.assert_not_called()
+    assert not output.include_archives and not output.archive_origins
+    assert not executor.service.config.extensions.archive
+    assert not executor.service.config.extensions.document
+    assert executor.config.extensions.archive
+
+
+@pytest.mark.parametrize("preserve_whitelist", [False, True])
+def test_clean_only_changes_owned_directory_files(
+    node_environment, global_config, preserve_whitelist
+):
+    executor, root, dataset, events = node_environment
+    _write(root, {"1.png": b"page", "ComicInfo.xml": b"metadata", "junk.url": b"junk"})
+    original = dataset()
+    original.preserve_whitelist = preserve_whitelist
+    extensions = executor.config.extensions
+    whitelist = set(extensions.misc_whitelist)
+    output, result = executor.execute(new_node("scan_clean", global_config), original)
+    assert result.status == "succeeded", result.issues
+    assert (root / "1.png").read_bytes() == b"page"
+    assert (root / "ComicInfo.xml").exists() is preserve_whitelist
+    assert not (root / "junk.url").exists()
+    assert "junk.url" not in output.origins
+    assert output.source_sizes[original.origins["junk.url"].source_paths[0]] == 4
+    assert (
+        executor.config.extensions is extensions
+        and extensions.misc_whitelist == whitelist
+    )
+    assert not any(event.kind == "review" for event in events)
+
+
+@pytest.mark.parametrize("enable_ad_scan", [False, True])
+@pytest.mark.parametrize("enable_custom_ad_scan", [False, True])
+def test_clean_reads_current_gallery(
+    node_environment, global_config, enable_ad_scan, enable_custom_ad_scan
+):
+    executor, root, dataset, events = node_environment
+    gallery = executor.config.custom_ad_dir
+    gallery.mkdir(parents=True)
+    with Image.new("RGB", (16, 16), "white") as advertisement:
+        advertisement.paste("black", (8, 0, 16, 16))
+        advertisement.save(gallery / "ad.png")
+        advertisement.save(root / "2.png")
+    with Image.new("RGB", (16, 16), "white") as normal:
+        normal.save(root / "1.png")
+    node = new_node("scan_clean", global_config)
+    node.params.update(
+        enable_ad_scan=enable_ad_scan, enable_custom_ad_scan=enable_custom_ad_scan
+    )
+    _, result = executor.execute(node, dataset())
+    assert result.status == "succeeded", result.issues
+    assert (root / "1.png").is_file()
+    assert (root / "2.png").exists() is not (enable_ad_scan and enable_custom_ad_scan)
+    assert (gallery / "ad.png").is_file()
+    assert not any(event.kind == "review" for event in events)
+
+
+@pytest.mark.parametrize("preserve_whitelist", [False, True])
+def test_output_preserve_filters_owned_files_without_copying(
+    node_environment, global_config, monkeypatch, preserve_whitelist
+):
+    executor, root, dataset, _ = node_environment
+    _write(
+        root,
+        {
+            "000.jpg": b"page",
+            "ComicInfo.xml": b"metadata",
+            "junk.url": b"junk",
+            "opaque.zip": b"archive",
+        },
+    )
+    (root / "empty").mkdir()
+    original = dataset()
+    original.preserve_whitelist = preserve_whitelist
+    monkeypatch.setattr(
+        "koma.core.workflow.nodes.shutil.copy2",
+        Mock(side_effect=AssertionError("不复制整树")),
+    )
+    output, result = executor.execute(new_node("output", global_config), original)
+    assert result.status == "succeeded", result.issues
+    assert output.root == root and (root / "000.jpg").read_bytes() == b"page"
+    assert (root / "ComicInfo.xml").exists() is preserve_whitelist
+    assert not (root / "junk.url").exists() and not (root / "opaque.zip").exists()
+    assert not (root / "empty").exists()
+    assert {change.old_path for change in result.path_changes} == set(root.glob("*.*"))
+    assert all(change.old_path == change.new_path for change in result.path_changes)
+    assert output.source_sizes[original.origins["junk.url"].source_paths[0]] == 4
+    assert not result.report_paths
+
+
+@pytest.mark.parametrize("pack_format", ["zip", "cbz"])
+def test_output_packs_content_leaves_and_keeps_original_lineage(
+    node_environment, global_config, monkeypatch, pack_format
+):
+    executor, root, dataset, _ = node_environment
+    contents = {
+        "a/upper.jpg": b"upper",
+        "a/b/c/000.jpg": b"deep",
+        "a/other/001.jpg": b"other",
+        "shallow/002.jpg": b"shallow",
+    }
+    _write(root, contents)
+    (root / "a/b/c/empty").mkdir()
+    (root / "empty").mkdir()
+    original = dataset()
+    monkeypatch.setattr(
+        "koma.core.workflow.nodes.shutil.copy2",
+        Mock(side_effect=AssertionError("不复制散图")),
+    )
+    node = new_node("output", global_config)
+    node.params.update(archive_mode="pack", pack_format=pack_format)
+    output, result = executor.execute(node, original)
+    assert result.status == "succeeded", result.issues
+    assert result.stats["archives"] == 3
+    assert (output.root / "a/upper.jpg").read_bytes() == b"upper"
+    assert not (root / "a/upper.jpg").exists()
+    assert not (output.root / "empty").exists()
+    assert not (output.root / "a/b/c").exists()
+    for folder, name in (
+        ("a/b/c", "000.jpg"),
+        ("a/other", "001.jpg"),
+        ("shallow", "002.jpg"),
+    ):
+        archive_name = f"{folder}.{pack_format}"
+        with zipfile.ZipFile(output.root / archive_name) as archive:
+            assert archive.read(name) == contents[f"{folder}/{name}"]
+            if folder == "a/b/c":
+                assert "empty/" not in archive.namelist()
+        assert (
+            output.archive_origins[archive_name][name]
+            == original.origins[f"{folder}/{name}"]
+        )
+        assert not (root / folder).exists()
+
+    deep = next(
+        change
+        for change in result.path_changes
+        if change.old_path == root / "a/b/c/000.jpg"
+    )
+    assert (
+        deep.new_path == output.root / f"a/b/c.{pack_format}"
+        and deep.source_member == "000.jpg"
+    )
+    assert output.source_sizes == original.source_sizes
+
+
+@pytest.mark.parametrize("archive_mode", ["preserve", "pack"])
+@pytest.mark.parametrize(
+    "contents",
+    [{}, {"junk.url": b"junk"}, {"000.webp": b"page"}, {"ComicInfo.xml": b"metadata"}],
+)
+def test_output_skips_empty_directories_and_preserves_content(
+    node_environment, global_config, archive_mode, contents
+):
+    executor, root, dataset, _ = node_environment
+    expanded = root / "book (zip)"
+    (expanded / "empty/deeper").mkdir(parents=True)
+    (root / "ordinary/empty").mkdir(parents=True)
+    _write(expanded, contents)
+    original = dataset()
+    original.origins["book (zip)"] = Origin((str(root.parent / "book.zip"),), 123456789)
+    node = new_node("output", global_config)
+    node.params.update(archive_mode=archive_mode, pack_format="zip")
+
+    output, result = executor.execute(node, original)
+
+    assert result.status == "succeeded", result.issues
+    kept = {name: content for name, content in contents.items() if name != "junk.url"}
+    assert not (output.root / "ordinary").exists()
+    assert not (output.root / "book (zip)/empty").exists()
+    if archive_mode == "pack":
+        assert result.stats["archives"] == int(bool(kept))
+        assert not (output.root / "book (zip)").exists()
+        if kept:
+            with zipfile.ZipFile(output.root / "book.zip") as archive:
+                assert {name: archive.read(name) for name in archive.namelist()} == kept
+        else:
+            assert not list(output.root.glob("*.zip"))
+    else:
+        assert (output.root / "book (zip)").exists() is bool(kept)
+        for name, content in kept.items():
+            assert (output.root / "book (zip)" / name).read_bytes() == content
+
+
+@pytest.mark.parametrize("pack_root", [False, True])
+def test_output_root_pack_policy_and_empty_descendants(
+    node_environment, global_config, pack_root
+):
+    executor, root, dataset, _ = node_environment
+    (root / "000.jpg").write_bytes(b"root page")
+    (root / "empty/deeper").mkdir(parents=True)
+    executor.pack_root = pack_root
+    node = new_node("output", global_config)
+    node.params["archive_mode"] = "pack"
+    output, result = executor.execute(node, dataset())
+    assert result.status == "succeeded", result.issues
+    assert result.stats["archives"] == int(pack_root)
+    if pack_root:
+        with zipfile.ZipFile(output.root / f"{root.name}.zip") as archive:
+            assert archive.read("000.jpg") == b"root page"
+            assert "empty/deeper/" not in archive.namelist()
+    else:
+        assert (output.root / "000.jpg").read_bytes() == b"root page"
+        assert not (root / "empty").exists()
+        assert not output.archive_origins
+
+
+def test_output_preflights_existing_target_without_packing(
     node_environment, global_config, monkeypatch
 ):
     executor, root, dataset, _ = node_environment
-    for name in ["1.png", "9.png", "junk.url"]:
-        (root / name).write_bytes(name.encode())
-    executor.service.processor.has_ad_qrcode.side_effect = lambda path: (
-        path.name == "9.png"
-    )
-    _fake_conversion(executor, monkeypatch)
+    _write(root, {"chapter/000.jpg": b"page"})
+    node = new_node("output", global_config)
+    node.params["archive_mode"] = "pack"
+    target = executor.run_dir / ".work" / node.id / root.name
+    target.mkdir(parents=True)
+    pack = Mock()
+    monkeypatch.setattr(ArchiveHandler, "pack", pack)
+    _, result = executor.execute(node, dataset())
+    assert result.status == "failed"
+    pack.assert_not_called()
+    assert (root / "chapter/000.jpg").read_bytes() == b"page"
+
+
+def test_output_cancel_after_pack_retains_unverified_pages(
+    node_environment, global_config, monkeypatch
+):
+    executor, root, dataset, _ = node_environment
+    _write(root, {"chapter/000.jpg": b"page"})
+    node = new_node("output", global_config)
+    node.params["archive_mode"] = "pack"
+    real_pack = ArchiveHandler.pack
+
+    def cancel_after_pack(handler, *args, **kwargs):
+        packed = real_pack(handler, *args, **kwargs)
+        executor.control.cancel()
+        return packed
+
+    monkeypatch.setattr(ArchiveHandler, "pack", cancel_after_pack)
+    with pytest.raises(TaskCancelled):
+        executor.execute(node, dataset())
+    assert (root / "chapter/000.jpg").read_bytes() == b"page"
+    assert not list((executor.run_dir / ".work" / node.id).rglob("*.zip"))
+
+
+def test_output_rejects_corrupt_package_without_deleting_pages(
+    node_environment, global_config, monkeypatch
+):
+    executor, root, dataset, _ = node_environment
+    (root / "1.png").write_bytes(b"page")
+
+    def corrupt_pack(handler, content_root, destination, **kwargs):
+        with zipfile.ZipFile(destination, "w") as archive:
+            archive.writestr("1.png", b"changed")
+        return True
+
+    monkeypatch.setattr(ArchiveHandler, "pack", corrupt_pack)
+    node = new_node("output", global_config)
+    node.params["archive_mode"] = "pack"
+    original = dataset()
+    output, result = executor.execute(node, original)
+    assert output is original and result.status == "failed"
+    assert "验证失败" in result.issues[0].message
+    assert (root / "1.png").read_bytes() == b"page"
+    assert not list((executor.run_dir / ".work" / node.id).rglob("*.zip"))
+
+
+def test_output_releases_verified_package_before_next_pack(
+    node_environment, global_config, monkeypatch
+):
+    executor, root, dataset, _ = node_environment
+    _write(root, {"a/1.jpg": b"a", "b/2.jpg": b"b"})
+    real_pack = ArchiveHandler.pack
+    visited = []
+
+    def pack(handler, content_root, staged, **kwargs):
+        assert content_root.parent == root
+        assert all(not previous.exists() for previous in visited)
+        visited.append(content_root)
+        if content_root.name == "b":
+            return False
+        return real_pack(handler, content_root, staged, **kwargs)
+
+    monkeypatch.setattr(ArchiveHandler, "pack", pack)
+    node = new_node("output", global_config)
+    node.params["archive_mode"] = "pack"
+    _, result = executor.execute(node, dataset())
+    assert result.status == "partial" and result.stats["archives"] == 1
+    assert not (root / "a").exists() and (root / "b/2.jpg").read_bytes() == b"b"
+    with zipfile.ZipFile(result.path_changes[0].new_path) as archive:
+        assert archive.read("1.jpg") == b"a"
+
+
+@pytest.mark.parametrize("kind", ["convert", "bind", "output"])
+def test_node_checks_space_before_writing(
+    node_environment, global_config, monkeypatch, kind
+):
+    executor, root, dataset, _ = node_environment
+    (root / "1.png").write_bytes(b"page")
+    monkeypatch.setattr(CommandGenerator, "_find_ffmpeg", lambda self: "ffmpeg")
+    calls = []
+
+    def no_space(path, required, control, emit, node_id=None):
+        calls.append((path, required, node_id))
+        raise OSError(28, "空间不足")
+
+    monkeypatch.setattr("koma.core.workflow.nodes.ensure_space", no_space)
+    operation = Mock(side_effect=AssertionError("磁盘预检前不能写入"))
+    if kind == "output":
+        monkeypatch.setattr(ArchiveHandler, "pack", operation)
+    else:
+        monkeypatch.setattr(executor.service, kind, operation)
+    node = new_node(kind, global_config)
+    if kind == "output":
+        node.params["archive_mode"] = "pack"
+    _, result = executor.execute(node, dataset())
+    assert result.status == "failed" and "空间不足" in result.issues[0].message
+    assert calls and calls[0][1] >= 4 and calls[0][2] == node.id
+    operation.assert_not_called()
+    assert (root / "1.png").read_bytes() == b"page"
+
+
+def test_output_checks_verification_scratch_separately(
+    node_environment, global_config, monkeypatch
+):
+    executor, root, dataset, _ = node_environment
+    (root / "1.png").write_bytes(b"page")
+    calls = []
+
+    def space(path, required, control, emit, node_id=None):
+        calls.append(required)
+        if len(calls) == 2:
+            raise OSError(28, "校验空间不足")
+
+    monkeypatch.setattr("koma.core.workflow.nodes.ensure_space", space)
+    extract = Mock(side_effect=AssertionError("空间不足不得开始校验解压"))
+    monkeypatch.setattr(ArchiveHandler, "extract", extract)
+    node = new_node("output", global_config)
+    node.params["archive_mode"] = "pack"
+    _, result = executor.execute(node, dataset())
+    assert result.status == "failed" and "校验空间不足" in result.issues[0].message
+    assert len(calls) == 2 and calls[0] >= 8 and calls[1] == 4
+    extract.assert_not_called()
+    assert (root / "1.png").read_bytes() == b"page"
+
+
+def test_output_packed_lineage_is_not_a_functional_intermediate(
+    node_environment, global_config
+):
+    executor, root, dataset, _ = node_environment
+    (root / "book.zip").write_bytes(b"already packed")
+    original = dataset()
+    original.archive_origins["book.zip"] = {"1.png": Origin(("source.png",), 1)}
+    _, result = executor.execute(new_node("rename", global_config), original)
+    assert result.status == "failed" and "中间数据集" in result.issues[0].message
+    assert (root / "book.zip").read_bytes() == b"already packed"
+
+
+def test_completed_node_reclaims_old_root_and_scratch(node_environment, global_config):
+    executor, root, dataset, _ = node_environment
+    (root / "1.png").write_bytes(b"old")
+    original = dataset()
     node = new_node("convert", global_config)
-    node.params.update(format="webp", skip_ads=True)
-    output, result = executor.execute(node, dataset())
+    target = executor.run_dir / ".work" / node.id / root.name
+    target.mkdir(parents=True)
+    (target / "1.webp").write_bytes(b"new")
+    following = Dataset(
+        target,
+        {".": original.origins["."], "1.webp": original.origins["1.png"]},
+        source_sizes={"original.png": 3},
+    )
+    scratch = executor._scratch(node)
+    (scratch / "temporary.bin").write_bytes(b"scratch")
+    executor.reclaim_completed(node, original, following)
+    assert not root.exists() and not scratch.exists()
+    assert (target / "1.webp").read_bytes() == b"new"
+    assert following.source_sizes == {"original.png": 3}
+
+
+@pytest.mark.parametrize("unsafe", ["ancestor", "descendant", "external", "link"])
+def test_reclamation_rejects_overlaps_and_unowned_paths(
+    node_environment, global_config, tmp_path, unsafe
+):
+    executor, root, dataset, _ = node_environment
+    (root / "1.png").write_bytes(b"current")
+    current = dataset()
+    node = new_node("convert", global_config)
+    external = tmp_path / "外部文件"
+    external.mkdir()
+    (external / "keep.png").write_bytes(b"external")
+    if unsafe == "ancestor":
+        obsolete = root.parent
+    elif unsafe == "descendant":
+        obsolete = root / "nested"
+        obsolete.mkdir()
+    elif unsafe == "external":
+        obsolete = external
+    else:
+        obsolete = executor.run_dir / ".work/linked"
+        try:
+            obsolete.symlink_to(external, target_is_directory=True)
+        except OSError:
+            pytest.skip("当前 Windows 环境无创建目录符号链接权限")
+    with pytest.raises(ValueError):
+        executor.reclaim_completed(node, Dataset(obsolete, {}), current)
+    assert (root / "1.png").read_bytes() == b"current"
+    assert (external / "keep.png").read_bytes() == b"external"
+
+
+def test_preserve_output_reclamation_keeps_current_root(
+    node_environment, global_config
+):
+    executor, root, dataset, _ = node_environment
+    (root / "1.png").write_bytes(b"page")
+    original = dataset()
+    node = new_node("output", global_config)
+    following, result = executor.execute(node, original)
     assert result.status == "succeeded", result.issues
-    assert not (output.root / "9.png").exists()
-    assert not (output.root / "9.webp").exists()
-    assert (output.root / "junk.url").read_bytes() == b"junk.url"
-    assert result.stats["ads_removed"] == 1
-    assert (root / "9.png").read_bytes() == b"9.png"
+    executor.reclaim_completed(node, original, following)
+    assert following.root == root and (root / "1.png").read_bytes() == b"page"
+
+
+def test_cover_dedupe_preserves_different_bodies_without_review(
+    node_environment, global_config, monkeypatch
+):
+    executor, root, dataset, events = node_environment
+    folders = []
+    for name, body in (("old", b"old unique body"), ("new", b"new unique body")):
+        folder = root / name
+        folder.mkdir()
+        (folder / "000.png").write_bytes(b"same cover")
+        (folder / "001.png").write_bytes(body)
+        folders.append(folder)
+    from koma.core.deduplicator import DuplicateItem
+
+    monkeypatch.setattr(
+        "koma.core.workflow.nodes.Deduplicator.run",
+        lambda *args, **kwargs: {
+            "same cover": [DuplicateItem(path, False) for path in folders]
+        },
+    )
+    node = new_node("dedupe", global_config)
+    node.params["mode"] = "cover"
+    original = dataset()
+    original.origins["old"] = Origin(("source-old",), 100)
+    original.origins["new"] = Origin(("source-new",), 200)
+    output, result = executor.execute(node, original)
+    assert result.status == "succeeded"
+    assert result.stats == {"removed": 0, "blocked": 1}
+    assert (root / "old/001.png").read_bytes() == b"old unique body"
+    assert (root / "new/001.png").read_bytes() == b"new unique body"
+    assert "old/001.png" in output.origins and "new/001.png" in output.origins
+    assert result.issues and not any(event.kind == "review" for event in events)

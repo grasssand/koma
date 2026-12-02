@@ -1,2 +1,3 @@
-# 许可汇编保留上游原始 LF / CRLF，避免检出转换破坏字节长度与 SHA-256。
+# 许可文本保留上游原始 LF / CRLF，避免检出转换破坏字节长度与 SHA-256。
 src/koma/resources/licenses/THIRD-PARTY-NOTICES.txt -text
+src/koma/resources/onnx/wechat_qr/LICENSE -text

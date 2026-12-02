@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from koma.core.results import ConversionResult
+
 
 class TaskCancelled(Exception):  # noqa: N818 — 公共取消契约
     """任务已请求安全取消。"""
@@ -33,6 +35,7 @@ class PathChange:
     old_path: Path
     new_path: Path
     source_member: str | None = None
+    new_member: str | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,7 @@ class OperationResult:
     report_paths: tuple[Path, ...] = ()
     published_paths: tuple[Path, ...] = ()
     stats: dict[str, int] = field(default_factory=dict)
+    conversion_results: tuple[ConversionResult, ...] = ()
 
 
 @dataclass(frozen=True)
