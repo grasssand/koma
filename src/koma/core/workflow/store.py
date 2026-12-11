@@ -40,8 +40,8 @@ class WorkflowNameConflictError(FileExistsError):
 
 class WorkflowStore:
     def __init__(self, config_dir: Path):
-        self.config_dir = Path(config_dir).absolute()
-        self.directory = self.config_dir / "workflows"
+        self.config_dir = Path(config_dir).resolve()
+        self.directory = (self.config_dir / "workflows").resolve()
         self._loaded: dict[str, tuple[Path, str]] = {}
 
     @staticmethod

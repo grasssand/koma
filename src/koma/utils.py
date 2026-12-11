@@ -18,7 +18,7 @@ def get_default_formatter() -> logging.Formatter:
 
 def get_log_file_path(config_dir: Path) -> Path:
     """日志文件路径。与 config.toml 放在同一目录下，便于打包版排查问题。"""
-    return Path(config_dir) / LOG_DIR_NAME / LOG_FILE_NAME
+    return (Path(config_dir) / LOG_DIR_NAME / LOG_FILE_NAME).resolve()
 
 
 def setup_file_logging(config_dir: Path, level=logging.INFO) -> Path | None:
@@ -38,7 +38,7 @@ def setup_file_logging(config_dir: Path, level=logging.INFO) -> Path | None:
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
 
-    path = get_log_file_path(config_dir).resolve()
+    path = get_log_file_path(config_dir)
 
     # 幂等：重复调用不重复挂载
     for handler in root_logger.handlers:

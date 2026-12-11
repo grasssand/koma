@@ -2,7 +2,6 @@ import logging
 import os
 import re
 import sys
-import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,7 +83,6 @@ passthrough = {ext_passthrough}
 archive = {ext_archive}
 # 文档格式
 document = {ext_document}
-
 # 杂项文件白名单
 misc_whitelist = {ext_misc}
 
@@ -97,6 +95,7 @@ enable_custom_ad_scan = {scanner_enable_custom_ad_str}
 enable_archive_scan = {scanner_enable_archive_str}
 # 二维码白名单 (包含这些域名的二维码不视为广告)
 qr_whitelist = {scanner_qr}
+
 """
 
 
@@ -320,10 +319,14 @@ class GlobalConfig:
     scanner: ScannerConfig = field(default_factory=ScannerConfig)
     config_dir: Path = field(default_factory=Path)
 
+    def __post_init__(self) -> None:
+        # 配置根允许由用户链接到其他位置，所有附属数据共用实际目录。
+        self.config_dir = Path(self.config_dir).resolve()
+
     @property
     def custom_ad_dir(self) -> Path:
         """获取自定义广告文件夹的路径"""
-        return self.config_dir / "custom_ads"
+        return (self.config_dir / "custom_ads").resolve()
 
 
 def _toml_string(value: str) -> str:
@@ -348,36 +351,26 @@ def _toml_string(value: str) -> str:
     return '"' + "".join(result) + '"'
 
 
-def _atomic_write(path: Path, content: str) -> None:
-    """写入临时文件并原子替换目标文件，失败时保留原文件。"""
+def _write_config(path: Path, content: str) -> None:
+    """直接覆盖配置内容，保留 Scoop persist 文件的硬链接身份。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=path.suffix,
-            delete=False,
-        ) as temporary:
-            temporary_path = Path(temporary.name)
-            temporary.write(content)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.replace(temporary_path, path)
-    except Exception:
-        if temporary_path is not None:
-            try:
-                temporary_path.unlink()
-            except OSError:
-                pass
-        raise
+    with path.open("w", encoding="utf-8") as destination:
+        destination.write(content)
 
 
 class ConfigManager:
     def __init__(self, filename: str = CONFIG_FILENAME):
         self.config_path = self._find_config_path(filename)
+
+    @property
+    def config_path(self) -> Path:
+        return self._config_path
+
+    @config_path.setter
+    def config_path(self, path: Path) -> None:
+        # 只解析用户指定的配置根，内部受管路径仍由各自的边界检查验证。
+        path = Path(path)
+        self._config_path = path.parent.resolve() / path.name
 
     @staticmethod
     def _get_app_dir() -> Path:
@@ -454,15 +447,15 @@ class ConfigManager:
                 deduplicator=DeduplicatorConfig(**raw_data.get("deduplicator", {})),
                 extensions=ExtensionsConfig(**extension_data),
                 scanner=ScannerConfig(**scanner_data),
+                config_dir=self.config_path.parent,
             )
-            cfg.config_dir = self.config_path.parent
             return cfg
         except Exception as e:
             logger.error(f"❌ 加载配置文件失败: {e}，将使用默认配置")
             return self.get_default_config()
 
     def save(self, cfg: GlobalConfig) -> None:
-        """原子保存配置；校验或写入失败时保留原文件并向调用者抛出异常。"""
+        """原位写入配置；字段校验失败时不打开或改写现有文件。"""
         if not isinstance(cfg.app.theme, str) or cfg.app.theme not in (
             "system",
             "light",
@@ -527,17 +520,15 @@ class ConfigManager:
             ext_misc=fmt_list(cfg.extensions.misc_whitelist),
             scanner_qr=fmt_list(cfg.scanner.qr_whitelist),
         )
-        # 确保任何非法输入都在替换原文件之前失败。
+        # 确保配置结构有效后再原位写入。
         tomllib.loads(content)
 
-        _atomic_write(self.config_path, content)
+        _write_config(self.config_path, content)
         logger.info(f"💾 配置已保存至: {self.config_path}")
 
     def get_default_config(self) -> GlobalConfig:
         """获取一份全新的默认配置"""
-        cfg = GlobalConfig()
-        cfg.config_dir = self.config_path.parent
-        return cfg
+        return GlobalConfig(config_dir=self.config_path.parent)
 
     def get_default_section(self, section_name: str):
         """
