@@ -46,7 +46,7 @@ class ScanPage(QWidget):
         self.input = PathInput()
         self.input.setPlaceholderText("拖入或选择需要扫描清理的文件夹")
         layout.addWidget(self.input)
-        self.open_library = QPushButton("打开自定义广告图库")
+        self.open_library = QPushButton("打开图库")
         self.open_library.clicked.connect(self._open_library)
         self.options = OptionsForm(
             CleanOptions(
@@ -140,7 +140,7 @@ class ScanPage(QWidget):
                 return result
 
         try:
-            self.task_id = self.tasks.submit(work, title="扫描清理")
+            self.task_id = self.tasks.submit(work, title="扫描清理", show_in_tasks=True)
         except RuntimeError as error:
             QMessageBox.warning(self, "无法提交任务", str(error))
             return

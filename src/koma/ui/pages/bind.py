@@ -167,7 +167,7 @@ class BindPage(QWidget):
     def _suggest_output(self, *_):
         paths = self.inputs.paths()
         if paths:
-            suggestion = str(output_directory("合集", paths[0]))
+            suggestion = output_directory("合集", paths[0]).as_posix()
             if not self.output.text() or self.output.text() == self._suggested:
                 self.output.setText(suggestion)
             self._suggested = suggestion
@@ -249,13 +249,13 @@ class BindPage(QWidget):
                 return
             reserved = target
             self.output.setText(str(target))
-            self._suggested = str(target)
+            self._suggested = self.output.text()
 
         def work(control, emit):
             return OperationService(config, control, emit).bind(paths, target, options)
 
         try:
-            self.task_id = self.tasks.submit(work, title="合集装订")
+            self.task_id = self.tasks.submit(work, title="合集装订", show_in_tasks=True)
         except RuntimeError as error:
             if reserved is not None:
                 try:

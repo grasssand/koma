@@ -182,7 +182,7 @@ class DedupePage(QWidget):
             )
 
         try:
-            self.task_id = self.tasks.submit(work, title="归档查重")
+            self.task_id = self.tasks.submit(work, title="归档查重", show_in_tasks=True)
         except RuntimeError as error:
             QMessageBox.warning(self, "无法提交任务", str(error))
             return

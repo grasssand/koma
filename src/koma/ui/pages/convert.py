@@ -6,7 +6,6 @@ from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QDir
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -126,7 +125,7 @@ class ConvertPage(QWidget):
         if not value.strip():
             return
         source = Path(value).expanduser().absolute()
-        suggestion = QDir.fromNativeSeparators(str(output_directory("转换", source)))
+        suggestion = output_directory("转换", source).as_posix()
         if not self.output.text() or self.output.text() == self._suggested_output:
             self.output.setText(suggestion)
         self._suggested_output = suggestion
@@ -183,14 +182,14 @@ class ConvertPage(QWidget):
             )
 
         try:
-            self.task_id = self.tasks.submit(work, title="格式转换")
+            self.task_id = self.tasks.submit(work, title="格式转换", show_in_tasks=True)
         except Exception as error:
             # 只回收刚独占创建的空目录，绝不删除失败后已写入的内容。
             with suppress(OSError):
                 target.rmdir()
             QMessageBox.warning(self, "无法提交任务", str(error))
             return
-        output_text = QDir.fromNativeSeparators(str(target))
+        output_text = target.as_posix()
         self.output.setText(output_text)
         if automatic_output:
             self._suggested_output = output_text

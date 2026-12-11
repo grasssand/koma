@@ -93,7 +93,7 @@ class RenamePage(QWidget):
         self.reports = QComboBox()
         self.reports.setEnabled(False)
         report_row.addWidget(self.reports, 1)
-        self.open_report = QPushButton("打开报告")
+        self.open_report = QPushButton("打开 CSV 报告")
         self.open_report.setEnabled(False)
         self.open_report.clicked.connect(self._open_report)
         report_row.addWidget(self.open_report)
@@ -129,7 +129,7 @@ class RenamePage(QWidget):
             return OperationService(config, control, emit).rename(root, options)
 
         try:
-            self.task_id = self.tasks.submit(work, title="重命名")
+            self.task_id = self.tasks.submit(work, title="重命名", show_in_tasks=True)
         except Exception as error:
             QMessageBox.warning(self, "无法提交任务", str(error))
             return
