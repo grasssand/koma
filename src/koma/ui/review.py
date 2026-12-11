@@ -31,7 +31,12 @@ from koma.core.selection import DuplicatePlan, select_newest
 from koma.core.task import ReviewDecision, ReviewRequest
 from koma.ui.preview import PreviewWindow
 from koma.ui.results import format_operation_result
-from koma.ui.widgets import CandidateListView, CandidateModel, reveal_path
+from koma.ui.widgets import (
+    CandidateCheckDelegate,
+    CandidateListView,
+    CandidateModel,
+    reveal_path,
+)
 
 
 class _DedupeReviewModel(QSortFilterProxyModel):
@@ -147,6 +152,9 @@ class ReviewDialog(QDialog):
         self.views = QStackedWidget()
         self.table = QTableView()
         self.table.setModel(self._view_model)
+        self.table.setItemDelegateForColumn(0, CandidateCheckDelegate(self.table))
+        self.table.setStyleSheet("QTableView { outline: none; }")
+        self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSortingEnabled(True)

@@ -15,9 +15,13 @@ from typing import TYPE_CHECKING
 from natsort import natsorted
 from PySide6.QtCore import (
     QAbstractTableModel,
+    QDir,
+    QEvent,
     QModelIndex,
     QObject,
+    QRect,
     QRunnable,
+    QSignalBlocker,
     QSize,
     Qt,
     QThreadPool,
@@ -29,11 +33,13 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QDesktopServices,
     QImage,
+    QPalette,
     QPixmap,
     QTextCursor,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -46,7 +52,6 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QStyle,
     QStyledItemDelegate,
-    QStyleOptionButton,
     QStyleOptionViewItem,
     QWidget,
 )
@@ -150,7 +155,10 @@ class PathInput(QWidget):
         layout.setSpacing(8)
         layout.addWidget(self._edit, 1)
         layout.addWidget(self._browse)
-        self._edit.textChanged.connect(self.changed)
+        self._edit.textChanged.connect(
+            lambda value: self.changed.emit(QDir.fromNativeSeparators(value))
+        )
+        self._edit.editingFinished.connect(self._normalize_path)
         self._edit.paths_dropped.connect(self._set_first_path)
         self._browse.clicked.connect(self._choose_path)
 
@@ -158,10 +166,15 @@ class PathInput(QWidget):
         self._edit.setPlaceholderText(text)
 
     def text(self) -> str:
-        return self._edit.text()
+        return QDir.fromNativeSeparators(self._edit.text())
 
     def setText(self, text: str) -> None:
-        self._edit.setText(text)
+        self._edit.setText(QDir.fromNativeSeparators(text))
+
+    @Slot()
+    def _normalize_path(self) -> None:
+        with QSignalBlocker(self._edit):
+            self.setText(self.text())
 
     @Slot(list)
     def _set_first_path(self, paths: list[Path]) -> None:
@@ -221,7 +234,7 @@ class PathList(QListWidget):
             if key in seen:
                 continue
             seen.add(key)
-            item = QListWidgetItem(str(path))
+            item = QListWidgetItem(path.as_posix())
             item.setData(Qt.ItemDataRole.UserRole, str(path))
             self.addItem(item)
 
@@ -260,7 +273,7 @@ class PathList(QListWidget):
             if key in seen:
                 continue
             seen.add(key)
-            item = QListWidgetItem(str(path))
+            item = QListWidgetItem(path.as_posix())
             item.setData(Qt.ItemDataRole.UserRole, str(path))
             self.insertItem(insertion_row, item)
             insertion_row += 1
@@ -392,6 +405,11 @@ class CandidateModel(QAbstractTableModel):
         if not index.isValid() or not (0 <= index.row() < len(self._candidates)):
             return None
         candidate = self._candidates[index.row()]
+        if candidate.id in self._checked:
+            if role == Qt.ItemDataRole.BackgroundRole:
+                return QApplication.palette().brush(QPalette.ColorRole.Highlight)
+            if role == Qt.ItemDataRole.ForegroundRole:
+                return QApplication.palette().brush(QPalette.ColorRole.HighlightedText)
         if role == Qt.ItemDataRole.CheckStateRole and index.column() == 0:
             return (
                 Qt.CheckState.Checked
@@ -450,9 +468,15 @@ class CandidateModel(QAbstractTableModel):
             self._checked.discard(candidate_id)
         else:
             return False
-        for column in (0, 2):
-            cell = self.index(index.row(), column)
-            self.dataChanged.emit(cell, cell, [Qt.ItemDataRole.CheckStateRole])
+        self.dataChanged.emit(
+            self.index(index.row(), 0),
+            self.index(index.row(), self.columnCount() - 1),
+            [
+                Qt.ItemDataRole.CheckStateRole,
+                Qt.ItemDataRole.BackgroundRole,
+                Qt.ItemDataRole.ForegroundRole,
+            ],
+        )
         return True
 
     def checked_ids(self) -> tuple[str, ...]:
@@ -465,12 +489,15 @@ class CandidateModel(QAbstractTableModel):
     def set_all(self, checked: bool) -> None:
         self._checked = set(self._ids) if checked else set()
         if self._candidates:
-            for column in (0, 2):
-                self.dataChanged.emit(
-                    self.index(0, column),
-                    self.index(len(self._candidates) - 1, column),
-                    [Qt.ItemDataRole.CheckStateRole],
-                )
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(len(self._candidates) - 1, self.columnCount() - 1),
+                [
+                    Qt.ItemDataRole.CheckStateRole,
+                    Qt.ItemDataRole.BackgroundRole,
+                    Qt.ItemDataRole.ForegroundRole,
+                ],
+            )
 
     def set_candidates(
         self, candidates: tuple[CleanupCandidate | DuplicateCandidate, ...]
@@ -571,13 +598,84 @@ class CandidateModel(QAbstractTableModel):
         self.dataChanged.emit(index, index, [Qt.ItemDataRole.DecorationRole])
 
 
-class _CandidateListDelegate(QStyledItemDelegate):
-    """列表项在路径文本前绘制同一候选模型中的勾选状态。"""
+class CandidateCheckDelegate(QStyledItemDelegate):
+    """选择列居中绘制指示器；单击整格勾选，修饰键仍交给原生选区。"""
 
-    _CHECK_WIDTH = 28
+    def _check_area(self, option) -> QRect:
+        return option.rect
+
+    def _paint_check(self, painter, option) -> None:
+        widget = option.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        indicator = QStyleOptionViewItem(option)
+        indicator.palette = (
+            widget.palette() if widget is not None else QApplication.palette()
+        )
+        size = QSize(
+            style.pixelMetric(QStyle.PixelMetric.PM_IndicatorWidth, option, widget),
+            style.pixelMetric(QStyle.PixelMetric.PM_IndicatorHeight, option, widget),
+        )
+        indicator.rect = QStyle.alignedRect(
+            option.direction,
+            Qt.AlignmentFlag.AlignCenter,
+            size,
+            self._check_area(option),
+        )
+        indicator.state &= ~(
+            QStyle.StateFlag.State_On
+            | QStyle.StateFlag.State_Off
+            | QStyle.StateFlag.State_NoChange
+        )
+        indicator.state |= (
+            QStyle.StateFlag.State_On
+            if option.checkState == Qt.CheckState.Checked
+            else QStyle.StateFlag.State_Off
+        )
+        style.drawPrimitive(
+            QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck,
+            indicator,
+            painter,
+            widget,
+        )
+
+    def paint(self, painter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        item = QStyleOptionViewItem(option)
+        self.initStyleOption(item, index)
+        item.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        widget = item.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, item, painter, widget)
+        self._paint_check(painter, item)
+
+    def editorEvent(self, event, model, option, index) -> bool:
+        if event.type() == QEvent.Type.KeyPress:
+            return super().editorEvent(event, model, option, index)
+        if (
+            event.type() != QEvent.Type.MouseButtonRelease
+            or event.button() != Qt.MouseButton.LeftButton
+            or event.modifiers()
+            & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier)
+            or not self._check_area(option).contains(event.position().toPoint())
+            or not index.flags() & Qt.ItemFlag.ItemIsEnabled
+            or not index.flags() & Qt.ItemFlag.ItemIsUserCheckable
+        ):
+            return False
+        checked = index.data(Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Checked
+        return model.setData(
+            index,
+            Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked,
+            Qt.ItemDataRole.CheckStateRole,
+        )
+
+
+class _CandidateListDelegate(CandidateCheckDelegate):
+    """缩略图与文件名沿用原生选区，勾选框固定在卡片底部。"""
+
+    _CHECK_HEIGHT = 28
+    ITEM_SIZE = QSize(180, 208)
 
     def sizeHint(self, option, index) -> QSize:
-        return QSize(180, 180)
+        return self.ITEM_SIZE
 
     def initStyleOption(self, option, index) -> None:
         super().initStyleOption(option, index)
@@ -585,30 +683,29 @@ class _CandidateListDelegate(QStyledItemDelegate):
         name = Path(str(index.data() or "")).name
         option.text = f"{category} · {name}"
 
+    def _check_area(self, option) -> QRect:
+        return option.rect.adjusted(0, option.rect.height() - self._CHECK_HEIGHT, 0, 0)
+
     def paint(self, painter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
-        style = option.widget.style() if option.widget is not None else None
-        check_index = index.model().index(index.row(), 0)
-        checked = (
-            check_index.data(Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Checked
+        item = QStyleOptionViewItem(option)
+        self.initStyleOption(item, index)
+        item.checkState = index.siblingAtColumn(0).data(Qt.ItemDataRole.CheckStateRole)
+        item.state &= ~QStyle.StateFlag.State_HasFocus
+        item.showDecorationSelected = True
+        widget = item.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawPrimitive(
+            QStyle.PrimitiveElement.PE_PanelItemViewItem, item, painter, widget
         )
-        painter.save()
-        button = QStyleOptionButton()
-        button.rect = option.rect.adjusted(5, 0, 0, 0)
-        button.rect.setWidth(18)
-        button.rect.moveTop(option.rect.top() + (option.rect.height() - 18) // 2)
-        button.state = QStyle.StateFlag.State_Enabled
-        if checked:
-            button.state |= QStyle.StateFlag.State_On
-        else:
-            button.state |= QStyle.StateFlag.State_Off
-        if style is not None:
-            style.drawControl(
-                QStyle.ControlElement.CE_CheckBox, button, painter, option.widget
-            )
-        painter.restore()
-        text_option = QStyleOptionViewItem(option)
-        text_option.rect.adjust(self._CHECK_WIDTH, 0, 0, 0)
-        super().paint(painter, text_option, index)
+        content = QStyleOptionViewItem(item)
+        content.rect.adjust(4, 4, -4, -self._CHECK_HEIGHT)
+        style.drawControl(
+            QStyle.ControlElement.CE_ItemViewItem, content, painter, widget
+        )
+        self._paint_check(painter, item)
+
+    def editorEvent(self, event, model, option, index) -> bool:
+        return super().editorEvent(event, model, option, index.siblingAtColumn(0))
 
 
 class CandidateListView(QListView):
@@ -622,31 +719,7 @@ class CandidateListView(QListView):
         self.setUniformItemSizes(True)
         self.setIconSize(QSize(128, 128))
         self.setWordWrap(True)
-        self.setGridSize(QSize(180, 180))
-
-    def mousePressEvent(self, event) -> None:
-        index = self.indexAt(event.position().toPoint())
-        if (
-            index.isValid()
-            and event.button() == Qt.MouseButton.LeftButton
-            and event.position().x() - self.visualRect(index).left()
-            < _CandidateListDelegate._CHECK_WIDTH
-        ):
-            model = index.model()
-            self.setCurrentIndex(index)
-            check_index = model.index(index.row(), 0)
-            checked = (
-                check_index.data(Qt.ItemDataRole.CheckStateRole)
-                == Qt.CheckState.Checked
-            )
-            model.setData(
-                check_index,
-                Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked,
-                Qt.ItemDataRole.CheckStateRole,
-            )
-            event.accept()
-            return
-        super().mousePressEvent(event)
+        self.setGridSize(_CandidateListDelegate.ITEM_SIZE)
 
 
 class ThreadSafeLogHandler(logging.Handler):
