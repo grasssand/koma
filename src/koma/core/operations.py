@@ -469,7 +469,9 @@ class OperationService:
         try:
             results = converter.run(
                 scanner.run(
-                    getattr(self, "workflow_scan_options", {}), control=self.control
+                    getattr(self, "workflow_scan_options", {}),
+                    control=self.control,
+                    track_all_files=True,
                 ),
                 self._progress,
                 report_dir=report_dir,
@@ -482,26 +484,14 @@ class OperationService:
             report_issue.append(Issue(str(error.report_path), str(error)))
         issues = tuple(
             report_issue
+            + converter.issues
             + [
                 Issue(str(result.file), result.error)
                 for result in results
                 if result.status == Status.FAILED
             ]
         )
-        changes = tuple(
-            PathChange(
-                (
-                    result.file if isinstance(result.file, Path) else Path(result.file)
-                ).absolute(),
-                (
-                    result.output_path
-                    if isinstance(result.output_path, Path)
-                    else Path(result.output_path)
-                ).absolute(),
-            )
-            for result in results
-            if result.output_path is not None
-        )
+        changes = tuple(converter.path_changes)
         return self._finish(
             OperationResult(
                 "partial"
@@ -512,7 +502,12 @@ class OperationService:
                 issues,
                 changes,
                 reports,
-                stats={"converted": len(changes), "failed": len(issues)},
+                stats={
+                    "converted": sum(
+                        result.output_path is not None for result in results
+                    ),
+                    "failed": sum(result.status == Status.FAILED for result in results),
+                },
                 conversion_results=tuple(results),
             )
         )

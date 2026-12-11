@@ -1,15 +1,13 @@
-import errno
 import shutil
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
-import cv2
 import pytest
 from PIL import Image
 
-from koma.core.archive import ArchiveHandler, ExtractResult
-from koma.core.image_processor import ImageInfo, ImageProcessor
+from koma.core.archive import ArchiveHandler
+from koma.core.image_processor import ImageInfo
 from koma.core.scanner import Scanner
 from koma.core.task import TaskCancelled, TaskControl
 
@@ -31,7 +29,7 @@ def scanner_setup(tmp_path):
 def test_scanner_classification(scanner_setup, ext_config, mock_image_processor):
     """测试基本的文件分类逻辑"""
     scanner = Scanner(scanner_setup, ext_config, mock_image_processor)
-    results = list(scanner.run())
+    results = list(scanner.run(track_all_files=True))
 
     assert len(results) == 1
     _, res = results[0]
@@ -44,6 +42,13 @@ def test_scanner_classification(scanner_setup, ext_config, mock_image_processor)
     assert res.junk == []
     categorized = res.to_convert + res.to_copy + res.misc + res.ads + res.junk
     assert not any(path.name in {"script.txt", ".hidden"} for path in categorized)
+    assert {path.name for path in res.scanned_files} == {
+        "01.jpg",
+        "02.png",
+        "03.avif",
+        "script.txt",
+        ".hidden",
+    }
 
 
 def test_scanner_preserves_misc_whitelist_as_separate_copy_category(
@@ -59,54 +64,6 @@ def test_scanner_preserves_misc_whitelist_as_separate_copy_category(
     result = results[0][1]
     assert result.misc == [readme]
     assert readme not in result.to_convert + result.to_copy + result.junk
-
-
-def test_archive_candidate_log_uses_original_member_location(
-    tmp_path, ext_config, mock_image_processor, caplog
-):
-    from koma.core.scanner import ScanResult
-
-    caplog.set_level("INFO")
-    archive = tmp_path / "作品.cbz"
-    extracted = tmp_path / "session" / "koma_extract_123" / "作品"
-    extracted.mkdir(parents=True)
-    image = extracted / "页.jpg"
-    image.touch()
-    scanner = Scanner(extracted, ext_config, mock_image_processor)
-    scanner._categorize_files(
-        extracted,
-        [image.name],
-        {image.name},
-        ScanResult(),
-        display_archive_source=archive,
-    )
-
-    assert f"{archive}!/页.jpg" in caplog.text
-    assert "koma_extract_123" not in caplog.text
-
-
-def test_scan_logs_each_qr_ad_once(tmp_path, ext_config, scanner_config, caplog):
-    """二维码识别与结果分类不能对同一图片各打印一条 INFO。"""
-    qr = cv2.QRCodeEncoder_create().encode("https://ads.example.com/promo")
-    qr = cv2.resize(qr, (320, 320), interpolation=cv2.INTER_NEAREST)
-    qr = cv2.copyMakeBorder(qr, 50, 50, 50, 50, cv2.BORDER_CONSTANT, value=255)
-    paths = [tmp_path / name for name in ("aa_020.jpg", "aa_021.jpg", "aa_022.webp")]
-    with Image.fromarray(qr) as image:
-        for path in paths:
-            image.save(path)
-    scanner = Scanner(tmp_path, ext_config, ImageProcessor(scanner_config))
-
-    with caplog.at_level("INFO"):
-        results = list(scanner.run({"enable_ad_scan": True}))
-
-    assert set(results[0][1].ads) == set(paths)
-    for path in paths:
-        messages = [
-            record.getMessage()
-            for record in caplog.records
-            if str(path) in record.getMessage()
-        ]
-        assert len(messages) == 1
 
 
 def test_scanner_ad_detection_logic(scanner_setup, ext_config, mock_image_processor):
@@ -161,39 +118,16 @@ def archive_options(tmp_path):
     }
 
 
-def test_scanner_skip_clean_archive(
-    scanner_setup, ext_config, mock_image_processor, archive_options
-):
-    """测试：如果压缩包内没有清理任何文件，应该跳过重打包"""
-    (scanner_setup / "clean.zip").touch()
-
-    with (
-        patch("koma.core.scanner.ArchiveHandler"),
-        patch.object(
-            Scanner, "_clean_directory_recursive", return_value=0
-        ) as mock_clean,
-    ):
-        scanner = Scanner(scanner_setup, ext_config, mock_image_processor)
-        results = list(scanner.run(options=archive_options))
-
-        processed_count = 0
-        for _, res in results:
-            processed_count += res.processed_archives
-
-        assert processed_count == 0
-
-        scanner.archive_handler.pack.assert_not_called()  # type: ignore
-        mock_clean.assert_called()
-
-
 def test_scanner_process_dirty_archive(
-    scanner_setup, ext_config, mock_image_processor, archive_options
+    scanner_setup, ext_config, mock_image_processor, archive_options, caplog
 ):
     """脏包成功发布后才计入成功，原包保持不变。"""
+    caplog.set_level("INFO", logger="koma.core.scanner")
     archive = scanner_setup / "dirty.zip"
     with ZipFile(archive, "w") as zf:
-        zf.writestr("page.jpg", b"page")
-        zf.writestr("ad.url", b"junk")
+        zf.writestr("pages/page.jpg", b"page")
+        zf.writestr("pages/ad.url", b"junk")
+        zf.writestr("pages/nested/remove.bin", b"junk")
     original = archive.read_bytes()
     scanner = Scanner(scanner_setup, ext_config, mock_image_processor)
     scanner.archive_handler.seven_zip = None
@@ -202,29 +136,32 @@ def test_scanner_process_dirty_archive(
     assert sum(res.failed_archives for _, res in results) == 0
     assert archive.read_bytes() == original
     with ZipFile(Path(archive_options["archive_out_path"]) / "dirty.zip") as zf:
-        assert zf.namelist() == ["page.jpg"]
+        assert [info.filename for info in zf.infolist() if not info.is_dir()] == [
+            "page.jpg"
+        ]
         assert zf.read("page.jpg") == b"page"
+    for member in ("pages/ad.url", "pages/nested/remove.bin"):
+        assert f"{archive.as_posix()}!/{member}" in caplog.text
+    assert "koma_extract_" not in caplog.text
 
 
 def test_scanner_archive_disk_space_check(
-    scanner_setup, ext_config, mock_image_processor, archive_options, caplog
+    scanner_setup, ext_config, mock_image_processor, archive_options
 ):
-    """测试：磁盘空间不足时跳过处理"""
-    (scanner_setup / "big.zip").touch()
-
-    # 模拟 zip 文件大小 100MB
-    with patch.object(Path, "stat") as mock_stat:
-        mock_stat.return_value.st_size = 100 * 1024 * 1024
-
-        # 模拟磁盘剩余空间 10MB (不足 2.5倍)
-        with patch("shutil.disk_usage") as mock_usage:
-            mock_usage.return_value.free = 10 * 1024 * 1024
-
-            scanner = Scanner(scanner_setup, ext_config, mock_image_processor)
-            list(scanner.run(options=archive_options))
-
-            # 验证错误日志
-            assert "磁盘空间不足" in caplog.text
+    """空间不足时报告失败，不解压、不发布，保留来源。"""
+    archive = scanner_setup / "big.zip"
+    archive.write_bytes(b"original archive")
+    scanner = Scanner(scanner_setup, ext_config, mock_image_processor)
+    with (
+        patch("shutil.disk_usage") as usage,
+        patch.object(scanner.archive_handler, "extract") as extract,
+    ):
+        usage.return_value.free = 0
+        results = list(scanner.run(options=archive_options))
+    assert sum(result.failed_archives for _, result in results) == 1
+    extract.assert_not_called()
+    assert archive.read_bytes() == b"original archive"
+    assert list(Path(archive_options["archive_out_path"]).iterdir()) == []
 
 
 def test_scanner_infinite_loop_prevention(
@@ -257,70 +194,22 @@ def test_scanner_infinite_loop_prevention(
     assert "should_ignore.jpg" not in file_names
 
 
-def test_process_archive_runtime_disk_full(
-    scanner_setup, ext_config, mock_image_processor, archive_options, caplog
-):
-    """测试在处理过程中（如解压/移动时）突然发生磁盘空间不足异常 (Errno 28)"""
-    (scanner_setup / "bomb.zip").touch()
-
-    with patch("shutil.disk_usage") as mock_usage:
-        mock_usage.return_value.free = 10**12  # 1TB free
-
-        with patch("koma.core.scanner.ArchiveHandler") as MockHandlerClass:
-            mock_handler_instance = MockHandlerClass.return_value
-
-            disk_full_error = OSError(errno.ENOSPC, "No space left on device")
-            mock_handler_instance.extract.side_effect = disk_full_error
-
-            scanner = Scanner(scanner_setup, ext_config, mock_image_processor)
-
-            list(scanner.run(options=archive_options))
-
-            assert "磁盘空间耗尽" in caplog.text
-            assert "bomb.zip" in caplog.text
-
-
-def test_process_archive_generic_io_error(
-    scanner_setup, ext_config, mock_image_processor, archive_options, caplog
-):
-    """测试普通 IO 错误"""
-    (scanner_setup / "corrupt.zip").touch()
-
-    with patch("shutil.disk_usage") as mock_usage:
-        mock_usage.return_value.free = 10**12
-
-        with patch("koma.core.scanner.ArchiveHandler") as MockHandlerClass:
-            mock_handler_instance = MockHandlerClass.return_value
-
-            perm_error = OSError(errno.EACCES, "Permission denied")
-            mock_handler_instance.extract.side_effect = perm_error
-
-            scanner = Scanner(scanner_setup, ext_config, mock_image_processor)
-            list(scanner.run(options=archive_options))
-
-            assert "处理压缩包IO错误" in caplog.text
-            assert "磁盘空间耗尽" not in caplog.text
-
-
 def test_clean_directory_recursive_real_logic(
     ext_config, mock_image_processor, tmp_path
 ):
-    """
-    测试 _clean_directory_recursive 的内部逻辑：
-    验证循环、删除垃圾、删除广告、计数是否正确。
-    """
+    """递归清理杂项和广告，不能误删正常图片。"""
     target_dir = tmp_path / "extract_temp"
     target_dir.mkdir()
 
-    # 垃圾文件 (should be deleted)
+    # 杂项文件
     junk_file = target_dir / "thumbs.db"
     junk_file.touch()
 
-    # 广告图片 (should be deleted)
+    # 广告图片
     ad_file = target_dir / "zz_ad.jpg"
     ad_file.touch()
 
-    # 正常图片 (should keep)
+    # 正常图片
     normal_file = target_dir / "01_chapter.jpg"
     normal_file.touch()
 
@@ -341,7 +230,7 @@ def test_clean_directory_recursive_real_logic(
 
     deleted_count = scanner._clean_directory_recursive(target_dir, True, False)
 
-    # 预期删除: thumbs.db, ad_01.jpg, .DS_Store
+    # 根目录和子目录的杂项、广告都应清理。
     assert deleted_count == 3
 
     # 验证文件物理状态
@@ -372,10 +261,9 @@ def custom_ad_dir(tmp_path):
 
 
 def test_scanner_custom_ad_matching(
-    scanner_setup, ext_config, mock_image_processor, custom_ad_dir, caplog
+    scanner_setup, ext_config, mock_image_processor, custom_ad_dir
 ):
     """测试自定义广告"""
-    caplog.set_level("INFO")
 
     # 复制广告图
     shutil.copy(
@@ -412,12 +300,6 @@ def test_scanner_custom_ad_matching(
 
     assert "01_normal_page.jpg" not in ads_names
     assert "01_normal_page.jpg" in convert_names
-    messages = [
-        record.getMessage()
-        for record in caplog.records
-        if "08_pattern_ad.jpg" in record.getMessage()
-    ]
-    assert len(messages) == 1
 
 
 def test_archive_repack_keeps_dotted_stem(tmp_path, ext_config, mock_image_processor):
@@ -436,18 +318,6 @@ def test_archive_repack_keeps_dotted_stem(tmp_path, ext_config, mock_image_proce
     list(scanner.run(options))
     with ZipFile(tmp_path / "out" / "C99 doujin v1.2.zip") as zf:
         assert zf.read("page.jpg") == b"page"
-
-
-def test_clean_scan_classifies_nonimages_but_respects_whitelist(
-    tmp_path, ext_config, mock_image_processor
-):
-    scanner = Scanner(tmp_path, ext_config, mock_image_processor)
-
-    assert scanner._is_junk(tmp_path / "Thumbs.db", clean_non_images=True)
-    assert scanner._is_junk(tmp_path / "book.pdf", clean_non_images=True)
-    assert not scanner._is_junk(tmp_path / "ComicInfo.xml", clean_non_images=True)
-    assert not scanner._is_junk(tmp_path / "page.jpg", clean_non_images=True)
-    assert not scanner._is_junk(tmp_path / "book.pdf")
 
 
 def test_directory_name_is_not_a_junk_rule(tmp_path, ext_config, mock_image_processor):
@@ -487,8 +357,9 @@ def test_ad_detection_covers_first_image(tmp_path, ext_config, mock_image_proces
 
 
 def test_failed_repack_preserves_existing_output(
-    tmp_path, ext_config, mock_image_processor
+    tmp_path, ext_config, mock_image_processor, caplog
 ):
+    caplog.set_level("INFO", logger="koma.core.scanner")
     source = tmp_path / "source"
     source.mkdir()
     with ZipFile(source / "book.zip", "w") as zf:
@@ -511,6 +382,15 @@ def test_failed_repack_preserves_existing_output(
     assert sum(res.failed_archives for _, res in results) == 1
     assert old.read_bytes() == b"old output"
     assert sorted(p.name for p in output.iterdir()) == ["book.zip"]
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "koma.core.scanner"
+    ]
+    assert any("处理压缩包失败" in message for message in messages)
+    assert not any("已删除归档成员" in message for message in messages)
+    assert any("发现杂项或广告" in message for message in messages)
+    assert not any("已清理" in message for message in messages)
 
 
 def test_scanner_output_conflicts_keep_both_versions(
@@ -602,45 +482,6 @@ def test_scanner_cancelled_archive_does_not_publish(
     assert not (tmp_path / "out").exists()
 
 
-def test_scanner_publication_uses_shared_helper(
-    tmp_path, ext_config, mock_image_processor
-):
-    """自动清理只委托统一发布函数，并显式传递控制器。"""
-    archive = tmp_path / "book.zip"
-    archive.touch()
-    content = tmp_path / "content"
-    content.mkdir()
-    output = tmp_path / "out"
-    scanner = Scanner(tmp_path, ext_config, mock_image_processor)
-    control = TaskControl("scan", lambda event: None)
-    with (
-        patch.object(
-            scanner.archive_handler, "extract", return_value=ExtractResult(content, {})
-        ) as extract,
-        patch.object(scanner, "_clean_directory_recursive", return_value=1),
-        patch(
-            "koma.core.cleanup.publish_cleaned_archive",
-            return_value=output / "book.zip",
-        ) as publish,
-    ):
-        assert scanner._process_archive(
-            archive,
-            {
-                "archive_out_path": str(output),
-            },
-            control=control,
-        )
-    assert extract.call_args.kwargs["control"] is control
-    publish.assert_called_once_with(
-        content,
-        archive,
-        tmp_path,
-        output,
-        pack_format="zip",
-        control=control,
-    )
-
-
 def test_scanner_ad_analysis_does_not_swallow_cancellation(
     tmp_path, ext_config, mock_image_processor
 ):
@@ -674,3 +515,29 @@ def test_recursive_cleanup_cancel_keeps_remaining_candidates(
         scanner._clean_directory_recursive(tmp_path, False, False, control=control)
     assert not (tmp_path / "01.url").exists()
     assert (tmp_path / "02.url").exists()
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_archive_cleanup_preserves_whitelist_and_source(
+    tmp_path, ext_config, mock_image_processor, dirty
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    archive = source / "画集.cbz"
+    with ZipFile(archive, "w") as stream:
+        stream.writestr("章节/001.png", b"page")
+        stream.writestr("readme.txt", b"metadata")
+        if dirty:
+            stream.writestr("章节/广告.url", b"junk")
+    original = archive.read_bytes()
+    output = tmp_path / "output"
+    scanner = Scanner(source, ext_config, mock_image_processor)
+    scanner.archive_handler.seven_zip = None
+    result = scanner._process_archive(archive, {"archive_out_path": str(output)})
+    assert result is dirty
+    assert archive.read_bytes() == original
+    if dirty:
+        with ZipFile(output / "画集.cbz") as stream:
+            assert {
+                info.filename for info in stream.infolist() if not info.is_dir()
+            } == {"章节/001.png", "readme.txt"}

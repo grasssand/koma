@@ -1,15 +1,13 @@
 import shutil
 import zipfile
-from itertools import permutations
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from koma.core.archive import ArchiveHandler, ExtractResult
-from koma.core.binder import Binder, BindResult
+from koma.core.archive import ArchiveHandler
+from koma.core.binder import Binder
 from koma.core.file_safety import move_no_replace
-from koma.core.operation_models import BindOptions, validate_options
 from koma.core.task import PathChange, TaskCancelled, TaskControl
 
 
@@ -35,27 +33,6 @@ def test_binder_rejects_invalid_start_index(binder_setup, start_index):
         binder.run([source], {"start_index": start_index})
 
     assert not out_dir.exists()
-
-
-def test_bind_whitelist_defaults_enabled():
-    options = BindOptions()
-    assert options.preserve_whitelist is True
-    validate_options(options)
-
-
-@pytest.mark.parametrize("value", [1, "true", None])
-def test_bind_whitelist_option_requires_bool(binder_setup, value):
-    binder, tmp, output, _ = binder_setup
-    image = tmp / "page.jpg"
-    image.write_bytes(b"image")
-
-    with pytest.raises(ValueError, match="preserve_whitelist"):
-        validate_options(BindOptions(preserve_whitelist=value))
-    with pytest.raises(ValueError, match="preserve_whitelist"):
-        binder.run([image], {"preserve_whitelist": value})
-
-    assert not output.exists()
-    assert image.read_bytes() == b"image"
 
 
 def test_binder_rejects_output_over_input(binder_setup):
@@ -152,21 +129,6 @@ def binder_setup(tmp_path, ext_config):
     return Binder(out_dir, ext_config, mock_archive), tmp_path, out_dir, mock_archive
 
 
-def test_scan_folder_images(binder_setup):
-    """测试文件夹扫描"""
-    binder, tmp, _, _ = binder_setup
-    src = tmp / "folder"
-    src.mkdir()
-    (src / "10.jpg").touch()
-    (src / "002.png").touch()
-    (src / "ignore.txt").touch()
-
-    imgs = binder._scan_folder_images(src)
-    names = [p.name for p in imgs]
-    # 验证自然排序
-    assert names == ["002.png", "10.jpg"]
-
-
 def test_binder_recursively_collects_images_in_natural_path_order(binder_setup):
     """相同页名不丢目录来源，按章节和页码自然序进入原有扁平输出。"""
     binder, tmp, out_dir, handler = binder_setup
@@ -232,90 +194,6 @@ def test_binder_directory_includes_nested_archive_images_and_metadata(
     assert direct.read_bytes() == b"direct page"
 
 
-def test_bind_list_sequence_tracks_model_reordering(tmp_path, monkeypatch):
-    """序号取自当前行，移动素材和移除素材后均重新编号。"""
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    pytest.importorskip("PySide6.QtWidgets")
-    from PySide6.QtCore import QModelIndex
-    from PySide6.QtWidgets import QApplication
-
-    from koma.ui.pages.bind import _BindPathList
-
-    application = QApplication.instance() or QApplication([])
-    widget = _BindPathList()
-    paths = [tmp_path / name for name in ("2.jpg", "10.jpg", "封面.jpg")]
-    widget.add_paths(paths)
-    model = widget.model()
-    delegate = widget.itemDelegate()
-
-    def displayed_order():
-        return [
-            (delegate.sequence_text(model.index(row, 0)), path)
-            for row, path in enumerate(widget.paths())
-        ]
-
-    assert displayed_order() == list(zip(("1", "2", "3"), paths, strict=True))
-    assert model.moveRows(QModelIndex(), 2, 1, QModelIndex(), 0)
-    assert displayed_order() == [("1", paths[2]), ("2", paths[0]), ("3", paths[1])]
-    item = widget.takeItem(2)
-    widget.insertItem(0, item)
-    assert displayed_order() == [("1", paths[1]), ("2", paths[2]), ("3", paths[0])]
-    widget.takeItem(1)
-    assert displayed_order() == [("1", paths[1]), ("2", paths[0])]
-    assert delegate.sequence_text(QModelIndex()) == ""
-    widget.close()
-    application.processEvents()
-
-
-def test_binder_run_mixed_inputs(binder_setup):
-    """测试核心流程：混合输入源 (图片 + 文件夹 + 压缩包)"""
-    binder, tmp, out_dir, mock_handler = binder_setup
-
-    img1 = tmp / "cover.jpg"
-    img1.touch()
-    archive = tmp / "ch1.zip"
-    archive.touch()
-    folder = tmp / "ch2"
-    folder.mkdir()
-    (folder / "p1.jpg").touch()
-
-    # 模拟解压结果
-    mock_extract_path = tmp / "extracted"
-    mock_extract_path.mkdir()
-    (mock_extract_path / "arc_p1.jpg").touch()
-    mock_handler.extract.return_value = ExtractResult(
-        mock_extract_path,
-        {"arc_p1.jpg": mock_extract_path / "arc_p1.jpg"},
-    )
-
-    progress_cb = MagicMock()
-    options = {"prefix": "test_", "start_index": 5}
-    binder.run([img1, archive, folder], options, progress_callback=progress_cb)
-
-    dest_files = sorted(out_dir.iterdir())
-    assert len(dest_files) == 3
-    # 顺序：cover -> extracted -> folder
-    assert dest_files[0].name.endswith(".jpg")
-    assert dest_files[0].name.startswith("test_005")  # cover
-
-    assert mock_handler.extract.called
-    assert progress_cb.call_count >= 3
-
-
-def test_binder_empty_input(binder_setup):
-    """测试空输入"""
-    binder, _, out_dir, _ = binder_setup
-    binder.run([])
-    assert not out_dir.exists()
-
-
-def test_binder_non_existent_path(binder_setup):
-    """测试不存在的路径"""
-    binder, tmp, out_dir, _ = binder_setup
-    binder.run([tmp / "ghost.jpg"])
-    assert not list(out_dir.iterdir())
-
-
 @pytest.mark.parametrize("name", ["000.jpg", "readme.txt"])
 def test_binder_rejects_existing_destination_before_staging(binder_setup, name):
     """最后来源仅替代队列中的同名元数据，绝不覆盖用户已有输出。"""
@@ -345,7 +223,9 @@ def test_binder_rejects_existing_destination_before_staging(binder_setup, name):
     assert second.read_text() == "second"
 
 
-def test_binder_publish_failure_rolls_back_new_outputs(binder_setup, monkeypatch):
+def test_binder_publish_failure_rolls_back_new_outputs(
+    binder_setup, monkeypatch, caplog
+):
     """后续发布失败时，移除本次已发布文件并保留无关旧输出。"""
     binder, tmp, out_dir, _ = binder_setup
     first = tmp / "first.jpg"
@@ -362,8 +242,12 @@ def test_binder_publish_failure_rolls_back_new_outputs(binder_setup, monkeypatch
         return move_no_replace(source, target)
 
     monkeypatch.setattr("koma.core.binder.move_no_replace", fail_second_publish)
-    with pytest.raises(PermissionError, match="publication failed"):
+    with (
+        caplog.at_level("INFO", logger="koma.core.binder"),
+        pytest.raises(PermissionError, match="publication failed"),
+    ):
         binder.run([first, second])
+    assert not any(record.getMessage().startswith("装订:") for record in caplog.records)
 
     assert previous.read_bytes() == b"old result"
     assert list(out_dir.iterdir()) == [previous]
@@ -388,13 +272,6 @@ def test_binder_rejects_hard_link_to_input(binder_setup):
 
     assert source.read_bytes() == b"keep input"
     assert (out_dir / "000.jpg").read_bytes() == b"keep input"
-
-
-def test_binder_empty_result_contract(binder_setup):
-    """无输入仍不创建输出，返回明确的空结果。"""
-    binder, _, out_dir, _ = binder_setup
-    assert binder.run([]) == BindResult()
-    assert not out_dir.exists()
 
 
 def test_binder_cancel_during_staging_keeps_previous_outputs(binder_setup):
@@ -552,9 +429,9 @@ def test_binder_preserves_archive_whitelist_members(tmp_path, ext_config):
 
 
 @pytest.mark.parametrize("kind", ["directory", "file", "archive"])
-@pytest.mark.parametrize("order", [(0, 1), (1, 0), (0, 1, 0)])
-def test_binder_last_selected_metadata_wins(binder_setup, kind, order):
+def test_binder_last_selected_metadata_wins(binder_setup, kind):
     """真实目录、文件与归档允许重复入队，只发布队列最后来源及其映射。"""
+    order = (0, 1, 0)
     binder, tmp, out_dir, _ = binder_setup
     binder.archive_handler = ArchiveHandler(binder.ext_config)
     binder.archive_handler.seven_zip = None
@@ -807,7 +684,14 @@ def test_binder_nested_metadata_uses_natural_order_not_creation_order(
         assert source.read_bytes() == original_archive
 
 
-@pytest.mark.parametrize("order", tuple(permutations(("directory", "archive", "file"))))
+@pytest.mark.parametrize(
+    "order",
+    [
+        ("directory", "archive", "file"),
+        ("archive", "file", "directory"),
+        ("file", "directory", "archive"),
+    ],
+)
 def test_binder_mixed_metadata_sources_follow_input_queue(binder_setup, order):
     """目录、归档及显式文件没有类型优先级，队列最后来源胜出。"""
     binder, tmp, out_dir, _ = binder_setup

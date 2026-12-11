@@ -257,6 +257,28 @@ class Renamer:
             [] if report_results is not None else None
         )
 
+        def log_members(
+            final_path: Path, rows: list[list[str]], *, unchanged: bool = False
+        ) -> None:
+            if not logger.isEnabledFor(logging.INFO):
+                return
+            renamed = {row[1]: row[2] for row in rows}
+            for image in natsorted(images):
+                source = (
+                    f"{archive_path.absolute().as_posix()}!/{source_members[image]}"
+                )
+                relative = str(image.relative_to(content_root))
+                member = (
+                    source_members[image]
+                    if unchanged
+                    else Path(renamed.get(relative, relative)).as_posix()
+                )
+                target = f"{final_path.absolute().as_posix()}!/{member}"
+                if source == target:
+                    logger.info("⏩ 无需重命名: %s -> %s", source, target)
+                else:
+                    logger.info("🔁 %s -> %s", source, target)
+
         def record_publication(final_path: Path, rows: list[list[str]]) -> None:
             nonlocal published_rows, published_changes
             for row in rows:
@@ -268,11 +290,13 @@ class Renamer:
             if report_results is not None and archive_results is not None:
                 for result in archive_results:
                     result.output_path = (
-                        f"{final_path.absolute()}!/{result.output_path}"
+                        f"{final_path.absolute().as_posix()}!/{result.output_path}"
                     )
                     if result.file != result.output_path:
                         result.status = Status.SUCCEEDED
                 report_results.extend(archive_results)
+            # 解压副本改名不代表用户文件已提交，只在实际发布后记录成功。
+            log_members(final_path, rows)
 
         try:
             with tempfile.TemporaryDirectory(prefix="koma_rename_") as temp_dir:
@@ -283,6 +307,10 @@ class Renamer:
                     control=control,
                 )
                 content_root = extracted.root
+                source_members = {
+                    path: member.replace("\\", "/")
+                    for member, path in extracted.members.items()
+                }
                 images = []
                 for path in self.archive_handler._iter_files(
                     content_root, control=control
@@ -301,6 +329,7 @@ class Renamer:
                         None,
                         control=control,
                         report_results=archive_results,
+                        log_results=False,
                     )
                 except RenameBatchError as e:
                     # 解压副本的未提交修改不能进入用户文件映射报告。
@@ -308,24 +337,26 @@ class Renamer:
                         f"压缩包内重命名失败: {archive_path}: {e}"
                     ) from e
                 if archive_results is not None:
-                    source_members = {
-                        path: member.replace("\\", "/")
-                        for member, path in extracted.members.items()
-                    }
                     for result in archive_results:
                         source_member = source_members[cast(Path, result.file)]
-                        result.file = f"{archive_path.absolute()}!/{source_member}"
+                        result.file = (
+                            f"{archive_path.absolute().as_posix()}!/{source_member}"
+                        )
                         result.output_path = (
                             cast(Path, result.output_path)
                             .relative_to(content_root)
                             .as_posix()
                         )
                 if not changed_rows and pack_format == source_format:
-                    logger.info(f"⏩ 压缩包内无需重命名，跳过: {archive_path}")
                     if report_results is not None and archive_results is not None:
                         for result in archive_results:
                             result.output_path = result.file
                         report_results.extend(archive_results)
+                    log_members(archive_path, [], unchanged=True)
+                    logger.info(
+                        "⏩ 压缩包内无需重命名，跳过: %s",
+                        archive_path.absolute().as_posix(),
+                    )
                     return []
 
                 if owned_root is None:
@@ -410,8 +441,8 @@ class Renamer:
                     finally:
                         if not keep_staged:
                             shutil.rmtree(pack_dir)
-
             logger.info(f"✅ 压缩包处理完成: {final_path.name}")
+
         except TaskCancelled:
             if path_changes is not None:
                 path_changes.extend(published_changes)
@@ -440,6 +471,7 @@ class Renamer:
         path_changes: list[PathChange] | None = None,
         control: TaskControl | None = None,
         report_results: list[ConversionResult] | None = None,
+        log_results: bool = True,
     ) -> list:
         """核心重命名逻辑"""
         validate_prefix(prefix)
@@ -459,7 +491,8 @@ class Renamer:
         all_images = natsorted(files)
 
         if len(all_images) == 1 and all_images[0].stem.lower() == "cover":
-            logger.info(f"⏩ {root_path.name} 仅含封面图，跳过")
+            if log_results:
+                logger.info(f"⏩ {root_path.name} 仅含封面图，跳过")
             if report_results is not None:
                 source = all_images[0].absolute()
                 size = source.stat().st_size
@@ -516,7 +549,8 @@ class Renamer:
         if not pending_ops:
             return []
 
-        logger.info(f"{dir_name}")
+        if log_results:
+            logger.info(f"{dir_name}")
 
         # 保存完整原路径，嵌套目录回滚时不能把文件恢复到根目录。
         staged: list[tuple[Path, Path, Path]] = []
@@ -543,7 +577,8 @@ class Renamer:
                 move_no_replace(temp_path, final_path)
                 staged[i] = (final_path, final_path, original_path)
                 done = i + 1
-                logger.info(f"🔁 {original_path} -> {final_path.name}")
+                if log_results:
+                    logger.info(f"🔁 {original_path} -> {final_path.name}")
                 if progress_callback:
                     progress_callback(
                         done,

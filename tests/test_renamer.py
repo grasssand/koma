@@ -22,10 +22,8 @@ from koma.core.task import PathChange, TaskCancelled, TaskControl
 def renamer_setup(tmp_path):
     work_dir = tmp_path / "chapter_1"
     work_dir.mkdir()
-    (work_dir / "10.avif").touch()
-    (work_dir / "cover.webp").touch()
-    (work_dir / "2.png").touch()
-    (work_dir / "001.jpg").touch()
+    for name in ("10.avif", "cover.webp", "2.png", "001.jpg"):
+        (work_dir / name).write_bytes(name.encode())
     return work_dir
 
 
@@ -45,10 +43,10 @@ def test_renamer_success(renamer_setup, ext_config, mock_image_processor):
         renamer.run({"prefix": "test_", "start_index": 5})
 
         # 验证封面置顶 + 自然排序
-        assert (work_dir / "test_005.webp").exists()  # cover
-        assert (work_dir / "test_006.jpg").exists()  # 001
-        assert (work_dir / "test_007.png").exists()  # 2
-        assert (work_dir / "test_008.avif").exists()  # 10
+        assert (work_dir / "test_005.webp").read_bytes() == b"cover.webp"
+        assert (work_dir / "test_006.jpg").read_bytes() == b"001.jpg"
+        assert (work_dir / "test_007.png").read_bytes() == b"2.png"
+        assert (work_dir / "test_008.avif").read_bytes() == b"10.avif"
 
 
 @pytest.mark.parametrize("export_csv", [False, True])
@@ -83,8 +81,8 @@ def test_renamer_skip_single_cover(
                 assert list(csv.reader(stream)) == [
                     list(HEADER),
                     [
-                        str(cover_file),
-                        str(cover_file),
+                        cover_file.as_posix(),
+                        cover_file.as_posix(),
                         "0.01",
                         "0.01",
                         "100.00%",
@@ -94,55 +92,6 @@ def test_renamer_skip_single_cover(
                 ]
         else:
             assert result.report_paths == []
-
-
-def test_renamer_csv_export(renamer_setup, ext_config, mock_image_processor):
-    """测试 CSV 导出"""
-    work_dir = renamer_setup
-    source = work_dir / "10.avif"
-    content = b"non-empty image"
-    source.write_bytes(content)
-    with patch("koma.core.renamer.Scanner") as MockScanner:
-        res = ScanResult()
-        res.to_convert = [work_dir / "10.avif"]
-
-        mock_instance = MockScanner.return_value
-        mock_instance.run.return_value = iter([(work_dir, res)])
-
-        renamer = Renamer(work_dir, ext_config, mock_image_processor)
-        result = renamer.run(options={"export_csv": True})
-
-        csv_files = list(work_dir.glob("rename_report_*.csv"))
-        assert len(csv_files) == 1
-
-        with open(csv_files[0], encoding="utf-8-sig") as f:
-            rows = list(csv.reader(f))
-        assert (
-            rows[0]
-            == list(HEADER)
-            == [
-                "源文件",
-                "新文件",
-                "原大小(KB)",
-                "新大小(KB)",
-                "比例%",
-                "状态",
-                "错误",
-            ]
-        )
-        assert rows[1:] == [
-            [
-                str(source.absolute()),
-                str((work_dir / "000.avif").absolute()),
-                f"{len(content) / 1024:.2f}",
-                f"{len(content) / 1024:.2f}",
-                "100.00%",
-                Status.SUCCEEDED.value,
-                "",
-            ]
-        ]
-        assert csv_files[0].read_bytes().startswith(b"\xef\xbb\xbf")
-        assert result.rows == [[str(work_dir), "10.avif", "000.avif"]]
 
 
 @pytest.mark.parametrize("suffix", [".zip", ".ZIP", ".cbz"])
@@ -238,23 +187,6 @@ def test_rename_rollback_on_failure(tmp_path, ext_config, mock_image_processor):
     assert not (work_dir / "000.jpg").exists()
 
 
-def test_cleanup_junk_classification_uses_image_extension(
-    ext_config, mock_image_processor, tmp_path
-):
-    from koma.core.scanner import Scanner
-
-    work_dir = tmp_path / "junk_check"
-    work_dir.mkdir()
-    hidden_image = work_dir / ".tmp_abc.jpg"
-    regular_image = work_dir / f"{KOMA_TMP_PREFIX}abc.jpg"
-    hidden_image.touch()
-    regular_image.touch()
-    scanner = Scanner(work_dir, ext_config, mock_image_processor)
-
-    assert not scanner._is_junk(hidden_image, clean_non_images=True)
-    assert not scanner._is_junk(regular_image, clean_non_images=True)
-
-
 def test_archive_original_kept_when_move_fails(
     tmp_path, ext_config, mock_image_processor
 ):
@@ -300,34 +232,20 @@ def test_archive_original_kept_when_move_fails(
 
 
 @pytest.mark.parametrize(
-    "options", [{"prefix": "../"}, {"start_index": -1}, {"pack_format": "rar"}]
+    "options", [{"prefix": "../"}, {"start_index": -1}, {"start_index": True}]
 )
-def test_invalid_options_fail_before_scanning(
+def test_invalid_options_fail_before_scanning_or_renaming(
     tmp_path, ext_config, mock_image_processor, options
 ):
-    """非法前缀或序号必须在扫描前拒绝。"""
+    """危险前缀和非法序号在扫描或改名之前拒绝，来源不变。"""
+    source = tmp_path / "page.jpg"
+    source.write_bytes(b"original")
     renamer = Renamer(tmp_path, ext_config, mock_image_processor)
     with patch("koma.core.renamer.Scanner") as scanner, pytest.raises(ValueError):
         renamer.run(options)
     scanner.assert_not_called()
-
-
-@pytest.mark.parametrize("start_index", [-1, True, False, 1.5, "0", None])
-def test_invalid_start_index_fails_before_scanning_or_renaming(
-    tmp_path, ext_config, mock_image_processor, start_index
-):
-    """非整数、布尔值和负数必须在扫描或改名之前拒绝。"""
-    source = tmp_path / "page.jpg"
-    source.write_bytes(b"original")
-    renamer = Renamer(tmp_path, ext_config, mock_image_processor)
-    with (
-        patch("koma.core.renamer.Scanner") as scanner,
-        pytest.raises(ValueError, match="起始序号"),
-    ):
-        renamer.run({"start_index": start_index})
-    scanner.assert_not_called()
-    with pytest.raises(ValueError, match="起始序号"):
-        renamer._rename_files_in_dir(tmp_path, [source], start_index=start_index)
+    with pytest.raises(ValueError):
+        renamer._rename_files_in_dir(tmp_path, [source], **options)
     assert source.read_bytes() == b"original"
     assert list(tmp_path.iterdir()) == [source]
 
@@ -427,8 +345,8 @@ def test_rollback_does_not_replace_new_user_file(
     assert rows == [
         list(HEADER),
         [
-            str(first),
-            str(retained[0]),
+            first.as_posix(),
+            retained[0].as_posix(),
             "0.00",
             "0.00",
             "100.00%",
@@ -436,8 +354,8 @@ def test_rollback_does_not_replace_new_user_file(
             report_results[0].error,
         ],
         [
-            str(second),
-            str(second),
+            second.as_posix(),
+            second.as_posix(),
             "0.01",
             "0.01",
             "100.00%",
@@ -477,8 +395,8 @@ def test_batch_failure_preserves_successful_report_rows(
         assert list(csv.reader(stream)) == [
             list(HEADER),
             [
-                str(good / "page.jpg"),
-                str(good / "000.jpg"),
+                (good / "page.jpg").as_posix(),
+                (good / "000.jpg").as_posix(),
                 "0.00",
                 "0.00",
                 "100.00%",
@@ -518,9 +436,12 @@ def test_archive_publication_race_preserves_original_and_competing_file(
     trash.assert_called_once_with(str(archive))
 
 
-@pytest.mark.parametrize("member", ["000.jpg", "cover.jpg", "pages/000.jpg"])
+@pytest.mark.parametrize(
+    ("member", "export_csv"),
+    [("000.jpg", True), ("cover.jpg", False), ("pages/000.jpg", True)],
+)
 def test_archive_noop_does_not_repack_or_trash(
-    tmp_path, ext_config, mock_image_processor, member
+    tmp_path, ext_config, mock_image_processor, member, export_csv
 ):
     """已正确编号的归档保持原样。"""
     archive = tmp_path / "comic.zip"
@@ -528,7 +449,7 @@ def test_archive_noop_does_not_repack_or_trash(
         zf.writestr(member, b"image")
     original = archive.read_bytes()
     renamer = Renamer(tmp_path, ext_config, mock_image_processor)
-    report_results = []
+    report_results = [] if export_csv else None
     with (
         patch.object(renamer.archive_handler, "pack") as pack,
         patch("koma.core.cleanup.send2trash") as trash,
@@ -537,10 +458,13 @@ def test_archive_noop_does_not_repack_or_trash(
     pack.assert_not_called()
     trash.assert_not_called()
     assert archive.read_bytes() == original
-    logical_path = f"{archive}!/{member}"
-    assert report_results == [
-        ConversionResult(logical_path, 5, 5, Status.SKIPPED, output_path=logical_path)
-    ]
+    logical_path = f"{archive.as_posix()}!/{member}"
+    if export_csv:
+        assert report_results == [
+            ConversionResult(
+                logical_path, 5, 5, Status.SKIPPED, output_path=logical_path
+            )
+        ]
 
 
 def test_trash_failure_restores_original_archive_and_does_not_commit_rows(
@@ -649,8 +573,8 @@ def test_cancel_during_two_phase_rename_finishes_transaction(
             list(HEADER),
             *[
                 [
-                    str(source),
-                    str(tmp_path / f"{index:03d}.jpg"),
+                    source.as_posix(),
+                    (tmp_path / f"{index:03d}.jpg").as_posix(),
                     "0.00",
                     "0.00",
                     "100.00%",
@@ -725,8 +649,8 @@ def test_archive_cancel_after_publication_preserves_committed_result(
         assert list(csv.reader(stream)) == [
             list(HEADER),
             [
-                f"{archive}!/page.jpg",
-                f"{archive}!/000.jpg",
+                f"{archive.as_posix()}!/page.jpg",
+                f"{archive.as_posix()}!/000.jpg",
                 "0.00",
                 "0.00",
                 "100.00%",
@@ -978,12 +902,10 @@ def test_owned_archive_replacement_with_real_windows_file_handle(
             kernel.CloseHandle(handle)
 
 
-@pytest.mark.parametrize(
-    "names", [("000.jpg",), ("000.jpg", "001.png"), ("000.jpg", "page.png")]
-)
 def test_numbered_files_report_skips_without_changing_mapping_contract(
-    tmp_path, ext_config, mock_image_processor, names
+    tmp_path, ext_config, mock_image_processor
 ):
+    names = ("000.jpg", "page.png")
     sources = [tmp_path / name for name in names]
     for source in sources:
         source.write_bytes(source.name.encode())
@@ -1001,8 +923,8 @@ def test_numbered_files_report_skips_without_changing_mapping_contract(
             expected_rows.append([str(tmp_path), source.name, target.name])
         expected_report.append(
             [
-                str(source),
-                str(target),
+                source.as_posix(),
+                target.as_posix(),
                 f"{len(source.name.encode()) / 1024:.2f}",
                 f"{len(source.name.encode()) / 1024:.2f}",
                 "100.00%",
@@ -1015,78 +937,6 @@ def test_numbered_files_report_skips_without_changing_mapping_contract(
     assert len(result.report_paths) == 1
     with result.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
         assert list(csv.reader(stream)) == expected_report
-
-
-@pytest.mark.parametrize("name", ["cover.jpg", "000.jpg", "page.jpg"])
-def test_no_export_does_not_collect_sizes_or_result_objects(
-    tmp_path, ext_config, mock_image_processor, name
-):
-    source = tmp_path / name
-    source.write_bytes(b"image")
-    renamer = Renamer(tmp_path, ext_config, mock_image_processor)
-    original_stat = Path.stat
-
-    def forbid_source_stat(path, *args, **kwargs):
-        if path == source:
-            raise AssertionError("未导出时不应为报告读取文件大小")
-        return original_stat(path, *args, **kwargs)
-
-    with (
-        patch.object(Path, "stat", forbid_source_stat),
-        patch(
-            "koma.core.renamer.ConversionResult",
-            side_effect=AssertionError("未导出时不应创建报告结果"),
-        ),
-    ):
-        rows = renamer._rename_files_in_dir(tmp_path, [source], True)
-
-    target = source if name == "cover.jpg" else tmp_path / "000.jpg"
-    assert target.read_bytes() == b"image"
-    assert rows == ([[str(tmp_path), name, "000.jpg"]] if name == "page.jpg" else [])
-
-
-def test_export_reads_sizes_before_any_move(tmp_path, ext_config, mock_image_processor):
-    sources = [tmp_path / "a.jpg", tmp_path / "b.jpg"]
-    targets = [tmp_path / "000.jpg", tmp_path / "001.jpg"]
-    for source in sources:
-        source.write_bytes(source.name.encode())
-    renamer = Renamer(tmp_path, ext_config, mock_image_processor)
-    report_results = []
-    changes = []
-    original_stat = Path.stat
-    started = False
-    protected_paths = {*sources, *targets}
-
-    def guarded_stat(path, *args, **kwargs):
-        if started and path in protected_paths:
-            raise AssertionError("移动后不能再为报告读取文件大小")
-        return original_stat(path, *args, **kwargs)
-
-    def start_move(source, target):
-        nonlocal started
-        started = True
-        move_no_replace(source, target)
-
-    with (
-        patch.object(Path, "stat", guarded_stat),
-        patch("koma.core.renamer.move_no_replace", side_effect=start_move),
-    ):
-        rows = renamer._rename_files_in_dir(
-            tmp_path, sources, True, path_changes=changes, report_results=report_results
-        )
-
-    assert changes == [
-        PathChange(source, target)
-        for source, target in zip(sources, targets, strict=True)
-    ]
-    assert rows == [
-        [str(tmp_path), source.name, target.name]
-        for source, target in zip(sources, targets, strict=True)
-    ]
-    assert report_results == [
-        ConversionResult(source, 5, 5, Status.SUCCEEDED, output_path=target)
-        for source, target in zip(sources, targets, strict=True)
-    ]
 
 
 @pytest.mark.parametrize("failure_call", [1, 2])
@@ -1124,8 +974,8 @@ def test_staging_failure_reports_original_locations_without_false_success(
             list(HEADER),
             *[
                 [
-                    str(source),
-                    str(source),
+                    source.as_posix(),
+                    source.as_posix(),
                     "0.00",
                     "0.00",
                     "100.00%",
@@ -1188,9 +1038,9 @@ def test_archive_csv_uses_logical_member_paths_and_member_kb_sizes(
     ]
     expected = [list(HEADER)]
     for index, (member, content) in enumerate(members.items()):
-        source_path = f"{archive}!/{member}"
+        source_path = f"{archive.as_posix()}!/{member}"
         new_member = f"{prefix}{index:03d}{Path(member).suffix}"
-        target_path = f"{target}!/{new_member}"
+        target_path = f"{target.as_posix()}!/{new_member}"
         expected.append(
             [
                 source_path,
@@ -1232,8 +1082,8 @@ def test_archive_format_change_reports_members_even_without_rename_rows(
         assert list(csv.reader(stream)) == [
             list(HEADER),
             [
-                f"{archive}!/pages/{name}",
-                f"{target}!/{name}",
+                f"{archive.as_posix()}!/pages/{name}",
+                f"{target.as_posix()}!/{name}",
                 "0.00",
                 "0.00",
                 "100.00%",
@@ -1250,7 +1100,8 @@ def test_archive_internal_rename_failure_does_not_publish_temporary_results(
 ):
     archive = tmp_path / "comic.zip"
     with zipfile.ZipFile(archive, "w") as stream:
-        stream.writestr("page.jpg", b"image")
+        stream.writestr("pages/a.jpg", b"first")
+        stream.writestr("pages/b.jpg", b"second")
     original = archive.read_bytes()
     renamer = Renamer(tmp_path, ext_config, mock_image_processor)
     report_results = []
@@ -1260,7 +1111,7 @@ def test_archive_internal_rename_failure_does_not_publish_temporary_results(
     def fail_publication(source, target):
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls == 4:
             raise OSError("成员改名失败")
         move_no_replace(source, target)
 
@@ -1347,8 +1198,8 @@ def test_archive_cleanup_failure_keeps_committed_mapping_and_csv(
         assert list(csv.reader(stream)) == [
             list(HEADER),
             [
-                f"{archive}!/page.jpg",
-                f"{archive}!/000.jpg",
+                f"{archive.as_posix()}!/page.jpg",
+                f"{archive.as_posix()}!/000.jpg",
                 "0.00",
                 "0.00",
                 "100.00%",

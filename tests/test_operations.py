@@ -96,8 +96,8 @@ def test_convert_warning_remains_successful_with_output_and_csv(
     with result.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
         row = next(csv.DictReader(stream))
     assert row["状态"] == Status.WARNING.value
-    assert row["错误"] == converted.error
-    assert row["新文件"] == str(result.path_changes[0].new_path)
+    assert row["信息"] == converted.error
+    assert row["新文件"] == result.path_changes[0].new_path.as_posix()
 
 
 def test_service_snapshots_config(global_config, mock_image_processor):

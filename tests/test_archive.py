@@ -116,8 +116,8 @@ def test_7z_command_generation(tmp_path, handler_with_7z):
         assert kwargs["cwd"] == str(src)
 
 
-def test_real_zip_pack_preserves_all_files(tmp_path, handler_no_7z):
-    """真实打包保留所有成员；清理过滤仅由扫描清理负责。"""
+def test_real_zip_pack_preserves_all_files(tmp_path, handler_no_7z, caplog):
+    """真实打包保留全部成员并记录原生 ZIP 后端。"""
     src_dir = tmp_path / "source"
     src_dir.mkdir()
 
@@ -131,7 +131,9 @@ def test_real_zip_pack_preserves_all_files(tmp_path, handler_no_7z):
         (src_dir / name).write_bytes(content)
 
     out_cbz = tmp_path / "output.cbz"
-    assert handler_no_7z.pack(src_dir, out_cbz, fmt="cbz")
+    with caplog.at_level(logging.INFO, logger="koma.core.archive"):
+        assert handler_no_7z.pack(src_dir, out_cbz, fmt="cbz")
+    assert "使用 Python 原生打包: output.cbz (Level: normal)" in caplog.text
 
     with zipfile.ZipFile(out_cbz) as archive:
         assert set(archive.namelist()) == {

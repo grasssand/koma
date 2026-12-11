@@ -45,6 +45,7 @@ class ConversionResult:
     status: Status = Status.PENDING
     error: str = ""
     output_path: Path | str | None = None
+    action: str = ""
 
     @property
     def ratio(self) -> float:
@@ -61,8 +62,12 @@ class ConversionResult:
         return format_size(self.out_size)
 
     def __str__(self) -> str:
-        file = self.file if isinstance(self.file, Path) else Path(self.file)
-        name = f"{file.parent.name}/{file.name}"
+        source = str(self.file).replace("\\", "/")
+        if "!/" in source:
+            archive, member = source.split("!/", 1)
+            name = f"{archive.rsplit('/', 1)[-1]}!/{member}"
+        else:
+            name = "/".join(source.rsplit("/", 2)[-2:])
         limit = 50
         if len(name) > limit:
             remain = limit - 3

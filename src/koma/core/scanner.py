@@ -36,6 +36,7 @@ class ScanResult:
     ads: list[Path] = field(default_factory=list)
     junk: list[Path] = field(default_factory=list)
     archives: list[Path] = field(default_factory=list)
+    scanned_files: list[Path] = field(default_factory=list)
     processed_archives: int = 0
     failed_archives: int = 0
 
@@ -69,6 +70,7 @@ class Scanner:
         progress_callback: Callable[[int, int, str], None] | None = None,
         *,
         control: TaskControl | None = None,
+        track_all_files: bool = False,
     ) -> Generator[tuple[Path, ScanResult], None, None]:
         options = options or {}
         if control:
@@ -144,6 +146,8 @@ class Scanner:
                                 result.failed_archives += 1
 
                         continue
+                    if track_all_files:
+                        result.scanned_files.append(f_path)
 
                     # 垃圾分类只属于扫描清理；其他工具只消费图片和白名单类别。
                     if clean_non_images and self._is_junk(
@@ -191,6 +195,7 @@ class Scanner:
                     or result.junk
                     or result.archives
                     or result.processed_archives > 0
+                    or (track_all_files and result.scanned_files)
                 ):
                     yield root_path, result
 
@@ -233,6 +238,10 @@ class Scanner:
                     archive_path, temp_root, control=control
                 )
                 content_root = extracted.root
+                archive_members = {
+                    path: member.replace("\\", "/")
+                    for member, path in extracted.members.items()
+                }
                 deleted_paths = []
 
                 # 清理
@@ -242,6 +251,8 @@ class Scanner:
                     options.get("enable_custom_ad_scan", False),
                     control=control,
                     deleted_paths=deleted_paths,
+                    display_archive_source=archive_path,
+                    archive_members=archive_members,
                 )
                 if deleted_count == 0:
                     logger.info(f"⏩ 跳过干净压缩包: {archive_path.name}")
@@ -275,9 +286,16 @@ class Scanner:
                         ),
                         deleted.relative_to(content_root).as_posix(),
                     )
-                    logger.info("已删除归档成员: %s!/%s", archive_path, member)
+                    logger.info(
+                        "已删除归档成员: %s!/%s",
+                        archive_path.absolute().as_posix(),
+                        member,
+                    )
                 logger.info(
-                    f"✅ 已清理 {deleted_count} 个文件: {archive_path.name} -> {final_path}"
+                    "✅ 已清理 %s 个文件: %s -> %s",
+                    deleted_count,
+                    archive_path.name,
+                    final_path.absolute().as_posix(),
                 )
 
                 return True
@@ -303,6 +321,8 @@ class Scanner:
         enable_custom_ad_scan: bool,
         *,
         control: TaskControl | None = None,
+        display_archive_source: Path | None = None,
+        archive_members: dict[Path, str] | None = None,
         deleted_paths: list[Path] | None = None,
     ) -> int:
         """递归清理临时目录中的垃圾和广告，成功发布后才记录成员删除。"""
@@ -336,7 +356,13 @@ class Scanner:
             # 删广告
             if enable_ad_scan and image_candidates:
                 ads = self._detect_ads_in_folder(
-                    root_path, image_candidates, enable_custom_ad_scan, control=control
+                    root_path,
+                    image_candidates,
+                    enable_custom_ad_scan,
+                    log_candidates=True,
+                    display_archive_source=display_archive_source,
+                    archive_members=archive_members,
+                    control=control,
                 )
                 for ad in ads:
                     if control:
@@ -365,6 +391,8 @@ class Scanner:
         enable_custom_ad_scan: bool = False,
         *,
         display_archive_source: Path | None = None,
+        log_candidates: bool = True,
+        archive_members: dict[Path, str] | None = None,
         control: TaskControl | None = None,
     ) -> set[str]:
         """检测结尾二维码和自定义广告图"""
@@ -410,28 +438,41 @@ class Scanner:
                 if features is None:
                     continue
                 if features.ambiguous:
-                    logger.info(
-                        "自定义广告候选信息不足，不自动确认，保留供人工判断: %s",
-                        self._display_path(img_path, display_archive_source),
-                    )
+                    if log_candidates:
+                        logger.info(
+                            "自定义广告候选信息不足，不自动确认，保留供人工判断: %s",
+                            self._display_path(
+                                img_path, display_archive_source, archive_members
+                            ),
+                        )
                     continue
 
                 for template in self.custom_ad_features:
                     if control:
                         control.checkpoint()
                     if self._matches_custom_ad(features, template):
-                        logger.debug(
-                            "发现自定义广告: %s",
-                            self._display_path(img_path, display_archive_source),
-                        )
+                        if log_candidates:
+                            logger.debug(
+                                "发现自定义广告: %s",
+                                self._display_path(
+                                    img_path, display_archive_source, archive_members
+                                ),
+                            )
                         confirmed.add(img_name)
                         break
 
         return confirmed
 
-    def _display_path(self, path: Path, archive_source: Path | None) -> str:
+    def _display_path(
+        self,
+        path: Path,
+        archive_source: Path | None,
+        archive_members: dict[Path, str] | None = None,
+    ) -> str:
         if archive_source is None:
             return str(path)
+        if archive_members is not None and path in archive_members:
+            return f"{archive_source.absolute().as_posix()}!/{archive_members[path]}"
         relative = path.absolute().relative_to(self.input_dir.absolute()).as_posix()
         return f"{archive_source}!/{relative}"
 

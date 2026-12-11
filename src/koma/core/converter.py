@@ -97,6 +97,9 @@ class Converter:
         self.ext_config = ext_config if ext_config is not None else ExtensionsConfig()
         self.preserve_whitelist = preserve_whitelist
         self.report_paths: list[Path] = []
+        self.path_changes: list[PathChange] = []
+        self.issues: list[Issue] = []
+        self._interrupted_results: list[ConversionResult] = []
 
         self.cmd_gen = CommandGenerator(
             self.config.format,
@@ -165,8 +168,9 @@ class Converter:
         progress_callback: Callable[[int, int, str], None] | None = None,
         *,
         control: TaskControl | None = None,
-    ) -> list[tuple[Callable[[Path], ConversionResult], Path]]:
-        plan: list[tuple[Callable[[Path], ConversionResult], Path]] = []
+    ) -> list[tuple[Callable, Path]]:
+        plan: list[tuple[Callable, Path]] = []
+        whitelist = {name.casefold() for name in self.ext_config.misc_whitelist}
         for root, result in scanner_generator:
             if control:
                 control.checkpoint()
@@ -181,7 +185,7 @@ class Converter:
                 plan.extend(
                     (self._copy_worker, path)
                     for path in result.misc
-                    if path.name.lower() in self.ext_config.misc_whitelist
+                    if path.name.casefold() in whitelist
                 )
             plan.extend(
                 (self._convert_worker, path)
@@ -193,6 +197,30 @@ class Converter:
                     (self._archive_worker, path)
                     for path in result.archives
                     if path.suffix.lower() in self.ext_config.archive
+                )
+            planned = {path for _, path in plan}
+            for path in result.scanned_files:
+                if control:
+                    control.checkpoint()
+                if path in planned:
+                    continue
+                if path in result.ads:
+                    information = "广告图片已跳过"
+                elif path.name.casefold() in whitelist and not self.preserve_whitelist:
+                    information = "未勾选保留白名单文件"
+                elif path.suffix.lower() not in self.ext_config.all_supported_img:
+                    information = "非图片且不在白名单中"
+                else:
+                    information = "图片格式未配置转换或直通"
+                size = path.stat().st_size
+                self._skipped_results.append(
+                    ConversionResult(
+                        file=path,
+                        in_size=size,
+                        out_size=size,
+                        status=Status.SKIPPED,
+                        error=information,
+                    )
                 )
 
         source_keys = {self._path_key(path) for _, path in plan}
@@ -227,6 +255,10 @@ class Converter:
         workers = self.config.actual_workers
         logger.info(f"🚀 转换器启动 (并发: {workers})")
         self.report_paths = []
+        self.path_changes = []
+        self.issues = []
+        self._interrupted_results = []
+        self._skipped_results = []
         all_results: list[ConversionResult] = []
         global_start = time.monotonic()
         window = max(workers * 4, 16)
@@ -240,7 +272,14 @@ class Converter:
             plan = self._plan_tasks(
                 scanner_generator, progress_callback, control=control
             )
-            total_tasks = len(plan)
+            total_tasks = (
+                0
+                if any(worker == self._archive_worker for worker, _ in plan)
+                else len(plan) + len(self._skipped_results)
+            )
+            all_results.extend(self._skipped_results)
+            for result in self._skipped_results:
+                self._log_result(result)
 
             # 归档逐包处理，包内图片复用同一线程池，编码并发不超过全局设置。
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
@@ -248,11 +287,15 @@ class Converter:
 
                 def record_result(res: ConversionResult) -> None:
                     all_results.append(res)
+                    if res.output_path is not None:
+                        self.path_changes.append(
+                            PathChange(Path(res.file).absolute(), Path(res.output_path))
+                        )
                     if progress_callback:
                         progress_callback(
                             len(all_results),
                             total_tasks,
-                            f"处理中 ({len(all_results)}/{total_tasks}): {res.file}",
+                            f"已处理 {len(all_results)} 个文件: {res.file}",
                         )
 
                 def drain_one() -> None:
@@ -274,9 +317,13 @@ class Converter:
                         if archive_task:
                             while pending:
                                 drain_one()
-                            record_result(
+                            all_results.extend(
                                 worker(path, control=control, executor=executor)
                             )
+                            if progress_callback:
+                                progress_callback(
+                                    len(all_results), 0, "归档成员处理完成"
+                                )
                             continue
                         if control:
                             control.checkpoint()
@@ -299,13 +346,15 @@ class Converter:
                         if future.cancelled():
                             continue
                         try:
-                            all_results.append(future.result())
+                            record_result(future.result())
                         except TaskCancelled:
                             pass
                     raise
         except TaskCancelled as e:
             cancelled = e
+            all_results.extend(self._interrupted_results)
         report_issue = None
+        all_results = natsorted(all_results, key=lambda result: str(result.file))
 
         if all_results and export_report:
             directory = self.output_dir if report_dir is None else Path(report_dir)
@@ -327,7 +376,7 @@ class Converter:
 
         if cancelled is not None:
             if control:
-                issues = [
+                issues = self.issues + [
                     Issue(str(result.file), result.error)
                     for result in all_results
                     if result.status == Status.FAILED
@@ -338,20 +387,16 @@ class Converter:
                     OperationResult(
                         status="cancelled",
                         issues=tuple(issues),
-                        path_changes=tuple(
-                            PathChange(result.file.absolute(), result.output_path)
-                            for result in all_results
-                            if result.output_path is not None
-                        ),
+                        path_changes=tuple(self.path_changes),
                         report_paths=tuple(self.report_paths),
                         conversion_results=tuple(all_results),
                         published_paths=tuple(
-                            result.output_path
-                            for result in all_results
-                            if result.output_path is not None
+                            change.new_path for change in self.path_changes
                         ),
                         stats={
-                            "completed": len(all_results),
+                            "completed": sum(
+                                result.output_path is not None for result in all_results
+                            ),
                             "failed": sum(
                                 result.status == Status.FAILED for result in all_results
                             ),
@@ -366,12 +411,13 @@ class Converter:
     def _log_result(self, res: ConversionResult):
         if res.status == Status.FAILED:
             logger.error(res)
-            # 额外打印一行错误详情
             short_msg = res.error.strip().split("\n")[0][:100]
             logger.error(f"  └── ❌ {short_msg}...")
         elif res.status == Status.WARNING:
             logger.warning(res)
             logger.warning("  └── ⚠️ %s", res.error)
+        elif res.status == Status.SKIPPED:
+            logger.info("%s | 信息: %s", res, res.error)
         else:
             logger.info(res)
 
@@ -662,8 +708,10 @@ class Converter:
         *,
         target_file: Path | None = None,
         control: TaskControl | None = None,
+        log_result: bool = True,
     ) -> ConversionResult:
         res = ConversionResult(file=file_path)
+        warning = ""
 
         for attempt in range(MAX_RETRIES):
             try:
@@ -775,11 +823,18 @@ class Converter:
                 )
                 res.error = warning
                 res.output_path = target_file.absolute()
-                self._log_result(res)
+                if log_result:
+                    self._log_result(res)
                 return res
 
             except TaskCancelled:
-                raise
+                if log_result:
+                    raise
+                res.status = Status.CANCELLED
+                res.error = warning
+                res.output_path = None
+                res.out_size = 0
+                return res
             except (EncodingValidationError, subprocess.CalledProcessError) as error:
                 # 编码参数及保真限制不会因重试改变，且暂存输出尚未发布。
                 res.error = str(error)
@@ -787,7 +842,8 @@ class Converter:
                     res.error = error.stderr.decode("utf-8", errors="replace").strip()
                 res.status = Status.FAILED
                 res.out_size = 0
-                self._log_result(res)
+                if log_result:
+                    self._log_result(res)
                 return res
             except Exception as e:
                 res.error = str(e)
@@ -801,7 +857,8 @@ class Converter:
                         time.sleep(1)
                 else:
                     res.status = Status.FAILED
-                    self._log_result(res)
+                    if log_result:
+                        self._log_result(res)
 
         return res
 
@@ -819,14 +876,13 @@ class Converter:
     def _convert_archive_images(
         self,
         images: list[tuple[Path, Path]],
-        root: Path,
+        results: dict[Path, ConversionResult],
         *,
         control: TaskControl | None,
         executor: concurrent.futures.ThreadPoolExecutor | None,
-    ) -> list[str]:
-        """有界提交包内图片；退出前等待全部编码，避免临时目录提前释放。"""
+    ) -> None:
+        """成员结果先留在工作区，所有编码退出后才允许清理或发布。"""
         window = max(self.config.actual_workers * 4, 16)
-        warnings: list[str] = []
         with (
             nullcontext(executor)
             if executor is not None
@@ -835,6 +891,21 @@ class Converter:
             )
         ) as pool:
             pending: dict[concurrent.futures.Future, tuple[Path, Path]] = {}
+
+            def collect(future: concurrent.futures.Future) -> None:
+                member, destination = pending.pop(future)
+                converted = future.result()
+                results[member] = replace(
+                    converted, file=results[member].file, output_path=None
+                )
+                if converted.status == Status.CANCELLED:
+                    raise TaskCancelled()
+                if converted.status == Status.FAILED:
+                    raise RuntimeError(
+                        f"归档图片转换失败 {results[member].file}: {converted.error}"
+                    )
+                if member != destination:
+                    member.unlink()
 
             def drain_one() -> None:
                 if control:
@@ -845,19 +916,7 @@ class Converter:
                     return_when=concurrent.futures.FIRST_COMPLETED,
                 )
                 for future in done:
-                    member, destination = pending.pop(future)
-                    converted = future.result()
-                    if converted.status == Status.FAILED:
-                        raise RuntimeError(
-                            f"归档图片转换失败 {member.relative_to(root)}: "
-                            f"{converted.error}"
-                        )
-                    if converted.status == Status.WARNING:
-                        warnings.append(
-                            f"{member.relative_to(root).as_posix()}: {converted.error}"
-                        )
-                    if member != destination:
-                        member.unlink()
+                    collect(future)
 
             try:
                 for member, destination in images:
@@ -868,6 +927,7 @@ class Converter:
                         member,
                         target_file=destination,
                         control=control,
+                        log_result=False,
                     )
                     pending[future] = (member, destination)
                     while len(pending) >= window:
@@ -878,7 +938,24 @@ class Converter:
                 for future in pending:
                     future.cancel()
                 concurrent.futures.wait(pending)
-        return warnings
+                # 即使另一页先失败，也不能丢弃其他已返回的失败及警告。
+                for future in tuple(pending):
+                    if future.cancelled():
+                        continue
+                    try:
+                        collect(future)
+                    except (TaskCancelled, RuntimeError):
+                        pass
+
+    @staticmethod
+    def _archive_message(message: str, source: Path, roots: list[Path]) -> str:
+        """成员错误还原来源身份；底层诊断日志保留真实失败路径。"""
+        text = message.replace("\\", "/")
+        archive = source.absolute().as_posix()
+        for root in roots:
+            text = text.replace(root.as_posix() + "/", archive + "!/")
+            text = text.replace(root.as_posix(), archive)
+        return text
 
     def _archive_worker(
         self,
@@ -886,14 +963,18 @@ class Converter:
         *,
         control: TaskControl | None = None,
         executor: concurrent.futures.ThreadPoolExecutor | None = None,
-    ) -> ConversionResult:
-        """归档只在独占工作区内改动，验证完整后以无覆盖移动发布。"""
-        res = ConversionResult(file=file_path)
+    ) -> list[ConversionResult]:
+        """归档发布映射与成员报告分开，提交前不记录成员成功。"""
+        results: dict[Path, ConversionResult] = {}
+        destinations: dict[Path, Path] = {}
+        roots: list[Path] = []
+        target = self._archive_target_path(file_path)
+        published = False
+        cancelled = False
+        failure = ""
         try:
             if control:
                 control.checkpoint()
-            res.in_size = file_path.stat().st_size
-            target = self._archive_target_path(file_path)
             for ancestor in (target.parent, *target.parent.parents):
                 if ancestor.is_symlink() or ancestor.is_junction():
                     raise ValueError(f"归档输出目录不能经过链接: {ancestor}")
@@ -921,6 +1002,7 @@ class Converter:
                     control=control,
                 )
                 root = extracted.root.resolve(strict=True)
+                roots.append(root)
                 if not root.is_relative_to((workspace / "input").resolve()):
                     raise ValueError("归档解压目录不在独占工作区内")
                 entries = self._archive_tree(handler, root, control)
@@ -935,20 +1017,46 @@ class Converter:
                 if member_files != {p for p in entries.values() if p.is_file()}:
                     raise ValueError("归档内容映射与解压内容不一致")
 
-                # 仅在关闭白名单复制时移除白名单文件；不按名称过滤其他成员。
-                for member in natsorted(
-                    entries.values(), key=lambda path: len(path.parts), reverse=True
-                ):
+                # 保留每个归档成员的结果；不携带的非图片也记为跳过。
+                supported_images = self.ext_config.all_supported_img
+                whitelist = {name.casefold() for name in self.ext_config.misc_whitelist}
+                for member in natsorted(entries.values()):
                     if control:
                         control.checkpoint()
-                    if (
-                        not self.preserve_whitelist
-                        and member.is_file()
-                        and member.name.lower() in self.ext_config.misc_whitelist
-                        and member.suffix.lower()
-                        not in self.ext_config.all_supported_img
-                        and member.suffix.lower() not in self.ext_config.archive
+                    if not member.is_file():
+                        continue
+                    relative = member.relative_to(root).as_posix()
+                    source_name = file_path.absolute().as_posix() + "!/" + relative
+                    size = member.stat().st_size
+                    suffix = member.suffix.lower()
+                    is_whitelisted = member.name.casefold() in whitelist
+                    if suffix in supported_images or (
+                        self.preserve_whitelist
+                        and is_whitelisted
+                        and suffix not in self.ext_config.archive
                     ):
+                        results[member] = ConversionResult(
+                            file=source_name,
+                            in_size=size,
+                            out_size=size,
+                            status=Status.COPIED,
+                        )
+                        destinations[member] = member
+                    else:
+                        information = (
+                            "未勾选保留白名单文件"
+                            if is_whitelisted and not self.preserve_whitelist
+                            else "嵌套归档未展开"
+                            if suffix in self.ext_config.archive
+                            else "非图片且不在白名单中"
+                        )
+                        results[member] = ConversionResult(
+                            file=source_name,
+                            in_size=size,
+                            out_size=size,
+                            status=Status.SKIPPED,
+                            error=information,
+                        )
                         member.unlink()
                 entries = self._archive_tree(handler, root, control)
 
@@ -972,8 +1080,9 @@ class Converter:
                         raise ValueError(f"归档内容输出冲突: {relative}")
                     outputs.add(key)
                     images.append((member, destination))
-                warnings = self._convert_archive_images(
-                    images, root, control=control, executor=executor
+                destinations.update(images)
+                self._convert_archive_images(
+                    images, results, control=control, executor=executor
                 )
 
                 staged = workspace / target.name
@@ -994,6 +1103,7 @@ class Converter:
                     unwrap_single_directory=False,
                     control=control,
                 )
+                roots.append(verified.root)
                 expected = self._archive_tree(handler, root, control)
                 actual = self._archive_tree(handler, verified.root, control)
                 if expected.keys() != actual.keys():
@@ -1007,24 +1117,44 @@ class Converter:
                         and not filecmp.cmp(original, restored, shallow=False)
                     ):
                         raise RuntimeError(f"转换归档内容内容不一致: {name}")
-                res.out_size = staged.stat().st_size
                 if control:
                     control.checkpoint()
                 move_no_replace(staged, target)
-                res.output_path = target.absolute()
-                res.status = (
-                    Status.WARNING
-                    if warnings
-                    else conversion_status(res.in_size, res.out_size)
+                published = True
+                self.path_changes.append(
+                    PathChange(file_path.absolute(), target.absolute())
                 )
-                res.error = "\n".join(natsorted(warnings))
+                for member, result in results.items():
+                    if result.status != Status.SKIPPED:
+                        result.output_path = (
+                            target.absolute().as_posix()
+                            + "!/"
+                            + destinations[member].relative_to(root).as_posix()
+                        )
         except TaskCancelled:
-            raise
+            cancelled = True
+            failure = "归档处理已取消，成员未发布"
         except Exception as error:
-            res.status = Status.FAILED
-            res.error = str(error)
-        self._log_result(res)
-        return res
+            failure = self._archive_message(str(error), file_path, roots)
+            self.issues.append(Issue(file_path.absolute().as_posix(), failure))
+            logger.error("归档处理失败 %s: %s", file_path.absolute().as_posix(), error)
+        ordered = natsorted(results.values(), key=lambda result: str(result.file))
+        for result in ordered:
+            result.error = self._archive_message(result.error, file_path, roots)
+            if failure and not published:
+                if result.status not in {Status.FAILED, Status.SKIPPED}:
+                    result.status = Status.CANCELLED if cancelled else Status.FAILED
+                if result.status != Status.SKIPPED:
+                    result.error = "\n".join(
+                        part for part in (result.error, failure) if part
+                    )
+                    result.output_path = None
+                    result.out_size = 0
+            self._log_result(result)
+        if cancelled:
+            self._interrupted_results.extend(ordered)
+            raise TaskCancelled()
+        return ordered
 
     def _copy_worker(
         self, file_path: Path, *, control: TaskControl | None = None
@@ -1088,23 +1218,35 @@ class Converter:
         total_out = 0
         failed_in = 0
         failures = []
+        cancelled_count = 0
+        skipped_count = 0
 
         for r in results:
-            if r.status == Status.FAILED:
+            if r.status == Status.CANCELLED:
+                cancelled_count += 1
+                failed_in += r.in_size
+            elif r.status == Status.FAILED:
                 failures.append(r)
                 failed_in += r.in_size
+            elif r.status == Status.SKIPPED:
+                skipped_count += 1
             else:
                 total_in += r.in_size
                 total_out += r.out_size
-
         total_time = time.monotonic() - start_time
         saved_size = total_in - total_out
         saved_ratio = (saved_size / total_in * 100) if total_in > 0 else 0
 
         logger.info("=" * 100)
         logger.info(
-            f"🏁 任务完成！总计: {len(results)} | 成功: {len(results) - len(failures)} | 失败: {len(failures)}"
+            f"🏁 任务完成！总计: {len(results)} | 成功: "
+            f"{len(results) - len(failures) - cancelled_count - skipped_count} | "
+            f"失败: {len(failures)}"
         )
+        if skipped_count:
+            logger.info("⏭️ 跳过: %s", skipped_count)
+        if cancelled_count:
+            logger.info("🚫 已取消: %s", cancelled_count)
         logger.info(f"⏱️ 总耗时: {total_time:.1f}s")
         logger.info(f"📈 总原体积: {format_size(total_in)}")
         logger.info(f"📉 总新体积: {format_size(total_out)}")

@@ -302,6 +302,13 @@ class Binder:
                     except OSError as e:
                         logger.warning(f"清理装订暂存目录失败 {stage_root}: {e}")
 
+            for source_path, destination in targets:
+                original, member = sources[source_path]
+                source_name = original.as_posix()
+                if member is not None:
+                    source_name += f"!/{member}"
+                logger.info("装订: %s -> %s", source_name, destination.as_posix())
+
             if progress_callback:
                 progress_callback(total_count, total_count, "装订整理完成")
             logger.info(f"🎉 合集整理完成！输出目录: {self.output_dir}")

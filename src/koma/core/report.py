@@ -5,9 +5,9 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from koma.core.file_safety import atomic_output
-from koma.core.results import ConversionResult
+from koma.core.results import ConversionResult, Status
 
-HEADER = ("源文件", "新文件", "原大小(KB)", "新大小(KB)", "比例%", "状态", "错误")
+HEADER = ("源文件", "新文件", "原大小(KB)", "新大小(KB)", "比例%", "状态", "信息")
 
 
 def write_report(path: Path, results: Iterable[ConversionResult]) -> Path:
@@ -20,14 +20,23 @@ def write_report(path: Path, results: Iterable[ConversionResult]) -> Path:
         writer = csv.writer(stream)
         writer.writerow(HEADER)
         for result in results:
-            ratio = result.out_size / result.in_size * 100 if result.in_size else 0.0
+            skipped = result.status == Status.SKIPPED and result.output_path is None
+            ratio = (
+                ""
+                if skipped
+                else f"{result.out_size / result.in_size * 100:.2f}%"
+                if result.in_size
+                else "0.00%"
+            )
             writer.writerow(
                 (
-                    str(result.file),
-                    "" if result.output_path is None else str(result.output_path),
+                    str(result.file).replace("\\", "/"),
+                    ""
+                    if result.output_path is None
+                    else str(result.output_path).replace("\\", "/"),
                     f"{result.in_size / 1024:.2f}",
-                    f"{result.out_size / 1024:.2f}",
-                    f"{ratio:.2f}%",
+                    "" if skipped else f"{result.out_size / 1024:.2f}",
+                    ratio,
                     result.status.value,
                     result.error,
                 )

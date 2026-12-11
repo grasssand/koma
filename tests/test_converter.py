@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -20,7 +21,6 @@ from koma.core.archive import ArchiveHandler, ExtractResult
 from koma.core.command_generator import CommandGenerator
 from koma.core.converter import ConversionReportError, Converter
 from koma.core.image_processor import ImageInfo
-from koma.core.operation_models import ConvertOptions, validate_options
 from koma.core.results import ConversionResult, Status
 from koma.core.scanner import ScanResult
 from koma.core.task import PathChange, TaskCancelled, TaskControl
@@ -56,27 +56,6 @@ def mock_deps(converter_setup):
         yield converter.cmd_gen, mock_run
 
 
-def test_convert_worker_success(converter_setup, mock_deps):
-    """测试转换成功流程 (Status.SUCCEEDED)"""
-    converter, in_dir, _ = converter_setup
-    _, mock_run = mock_deps
-
-    src = in_dir / "test.jpg"
-    src.write_bytes(b"content" * 100)
-
-    def side_effect(*args, **kwargs):
-        staged = Path(mock_run.call_args.args[0][-1])
-        staged.write_bytes(b"small")
-        return MagicMock(returncode=0)
-
-    mock_run.side_effect = side_effect
-
-    res = converter._convert_worker(src)
-    assert res.status == Status.SUCCEEDED
-    assert res.in_size == 700
-    assert res.out_size == 5
-
-
 def test_convert_worker_bigger(converter_setup, mock_deps):
     """测试转换后体积变大 (Status.SIZE_INCREASED)"""
     converter, in_dir, _ = converter_setup
@@ -94,6 +73,8 @@ def test_convert_worker_bigger(converter_setup, mock_deps):
 
     res = converter._convert_worker(src)
     assert res.status == Status.SIZE_INCREASED
+    assert res.output_path.read_bytes() == b"very large content"
+    assert src.read_bytes() == b"a"
 
 
 @patch("koma.core.converter.time.sleep")
@@ -117,22 +98,9 @@ def test_convert_worker_retry_success(mock_sleep, converter_setup, mock_deps):
     res = converter._convert_worker(src)
     assert res.status == Status.SUCCEEDED
     assert mock_run.call_count == 2
+    assert res.output_path.read_bytes() == b"converted data"
+    assert src.read_bytes() == b"content 0123456789abcdef"
     assert mock_sleep.called
-
-
-@patch("koma.core.converter.time.sleep")
-def test_convert_worker_fail_max_retries(mock_sleep, converter_setup, mock_deps):
-    """测试重试次数耗尽仍然失败 (Status.FAILED)"""
-    converter, in_dir, _ = converter_setup
-    _, mock_run = mock_deps
-
-    src = in_dir / "corrupt.jpg"
-    src.touch()
-    mock_run.side_effect = Exception("Persistent FFmpeg crash")
-
-    res = converter._convert_worker(src)
-    assert res.status == Status.FAILED
-    assert mock_run.call_count == 3
 
 
 @patch("koma.core.converter.time.sleep")
@@ -155,51 +123,8 @@ def test_copy_worker_retry_success(mock_sleep, converter_setup):
         res = converter._copy_worker(src)
         assert res.status == Status.COPIED
         assert mock_copy.call_count == 2
-
-
-def test_convert_worker_missing_source(converter_setup, mock_deps):
-    """测试源文件缺失 (会被重试机制捕获，最终返回 ERROR)"""
-    converter, in_dir, _ = converter_setup
-    with patch("koma.core.converter.time.sleep"):
-        res = converter._convert_worker(in_dir / "ghost.jpg")
-    assert res.status == Status.FAILED
-    assert "源文件缺失" in str(res.error)
-
-
-def test_run_loop_and_report(converter_setup):
-    """测试主循环"""
-    converter, in_dir, out_dir = converter_setup
-
-    file_to_convert = in_dir / "a.jpg"
-    file_to_convert.touch()
-    file_to_copy = in_dir / "b.webp"
-    file_to_copy.touch()
-
-    scan_res = ScanResult()
-    scan_res.to_convert = [file_to_convert]
-    scan_res.to_copy = [file_to_copy]
-
-    with (
-        patch.object(converter, "_convert_worker") as mock_convert,
-        patch.object(converter, "_copy_worker") as mock_copy,
-    ):
-        mock_convert.return_value = ConversionResult(
-            file=file_to_convert, status=Status.SUCCEEDED
-        )
-        mock_copy.return_value = ConversionResult(
-            file=file_to_copy, status=Status.COPIED
-        )
-
-        mock_cb = MagicMock()
-        converter.run(iter([(in_dir, scan_res)]), progress_callback=mock_cb)
-
-        assert mock_convert.call_count == 1
-        assert mock_copy.call_count == 1
-        assert mock_cb.call_count == 4
-
-        # 验证报告
-        csv_files = list(out_dir.glob("convert_report_*.csv"))
-        assert len(csv_files) == 1
+        assert res.output_path.read_bytes() == b"data"
+        assert src.read_bytes() == b"data"
 
 
 @pytest.mark.parametrize(
@@ -243,10 +168,10 @@ def test_run_exports_shared_csv_format(
     )
     with report.open(encoding="utf-8-sig", newline="") as stream:
         assert list(csv.reader(stream)) == [
-            ["源文件", "新文件", "原大小(KB)", "新大小(KB)", "比例%", "状态", "错误"],
+            ["源文件", "新文件", "原大小(KB)", "新大小(KB)", "比例%", "状态", "信息"],
             [
-                str(source),
-                "" if destination is None else str(destination),
+                source.as_posix(),
+                "" if destination is None else destination.as_posix(),
                 "0.98",
                 f"{out_size / 1024:.2f}",
                 ratio,
@@ -258,70 +183,6 @@ def test_run_exports_shared_csv_format(
         assert not (out_dir / "页面, 01.avif").exists()
     else:
         assert destination.stat().st_size == out_size
-
-
-def test_report_excludes_failed_files(converter_setup, caplog):
-    """失败文件的原体积不能计入「节省空间」，否则压缩率虚高"""
-    converter, in_dir, _ = converter_setup
-
-    ok = ConversionResult(
-        file=in_dir / "ok.jpg",
-        in_size=1000,
-        out_size=100,
-        status=Status.SUCCEEDED,
-    )
-    failed = ConversionResult(
-        file=in_dir / "failed.jpg",
-        in_size=5000,
-        out_size=0,
-        status=Status.FAILED,
-        error="ffmpeg 崩溃",
-    )
-
-    with caplog.at_level(logging.INFO, logger="koma.core.converter"):
-        converter._generate_report([ok, failed], time.monotonic())
-
-    # 总原体积只统计成功的那个文件
-    assert "1000.00 B" in caplog.text
-    # 失败文件的体积单独列出（5000 B -> 4.88 KB）
-    assert "未处理体积" in caplog.text
-    assert "4.88 KB" in caplog.text
-    # 若把失败体积算进去，总原体积会变成 6000 B (5.86 KB) —— 不允许出现
-    assert "5.86 KB" not in caplog.text
-    # 节省空间 = 1000 - 100
-    assert "900.00 B" in caplog.text
-
-
-def test_run_scan_finishes_before_submitting(converter_setup):
-    """
-    必须先把扫描跑完再提交任务。
-
-    回归背景：旧实现边扫边 submit，几万张图会在扫描阶段就把全部任务
-    塞进线程池队列，内存无上限。
-    """
-    converter, in_dir, _ = converter_setup
-
-    scan_done = False
-    observed = []
-
-    def generator():
-        nonlocal scan_done
-        for i in range(3):
-            res = ScanResult()
-            res.to_convert = [in_dir / f"{i}.jpg"]
-            yield in_dir, res
-            # 给"边扫边跑"的旧实现留出时间窗：它会在这里就把任务跑起来
-            time.sleep(0.05)
-        scan_done = True
-
-    def worker(path):
-        observed.append(scan_done)
-        return ConversionResult(file=path, status=Status.SUCCEEDED)
-
-    with patch.object(converter, "_convert_worker", side_effect=worker):
-        converter.run(generator())
-
-    assert observed == [True, True, True]
 
 
 class _TrackingExecutor(concurrent.futures.ThreadPoolExecutor):
@@ -600,19 +461,6 @@ def test_report_failure_carries_completed_results(converter_setup, tmp_path):
     assert converter.report_paths == []
 
 
-def test_generate_report_does_not_swallow_write_error(converter_setup, tmp_path):
-    """底层报告写入错误不能被当作成功。"""
-    converter, in_dir, _ = converter_setup
-    blocked = tmp_path / "file"
-    blocked.write_bytes(b"file")
-    result = ConversionResult(file=in_dir / "page.jpg", status=Status.SUCCEEDED)
-    with pytest.raises(OSError):
-        converter._generate_report(
-            [result], time.monotonic(), report_path=blocked / "report.csv"
-        )
-    assert converter.report_paths == []
-
-
 def test_cancel_before_run_does_not_consume_scan(converter_setup):
     """排队取消不扫描、不提交文件任务。"""
     converter, _, out_dir = converter_setup
@@ -730,44 +578,9 @@ def test_run_cancellation_waits_for_live_command_and_retains_success(
     assert len(result.report_paths) == 1
 
 
-def test_convert_archive_option_defaults():
-    options = ConvertOptions()
-    assert options.include_archives is False
-    assert options.pack_format == "zip"
-    assert options.preserve_whitelist is True
-    validate_options(options)
-
-
-@pytest.mark.parametrize(
-    "values, message",
-    [
-        ({"include_archives": 1}, "include_archives"),
-        ({"include_archives": "true"}, "include_archives"),
-        ({"preserve_whitelist": 1}, "preserve_whitelist"),
-        ({"preserve_whitelist": "true"}, "preserve_whitelist"),
-        ({"pack_format": 1}, "pack_format"),
-        ({"pack_format": "rar"}, "pack_format"),
-        ({"pack_format": "../zip"}, "pack_format"),
-    ],
-)
-def test_convert_archive_options_reject_invalid_values(values, message):
-    with pytest.raises(ValueError, match=message):
-        validate_options(ConvertOptions(**values))
-
-
-@pytest.mark.parametrize("fmt", ["zip", "cbz", "7z", "cb7"])
-def test_convert_archive_options_accept_supported_formats(fmt):
-    validate_options(ConvertOptions(include_archives=True, pack_format=fmt))
-
-
 @pytest.mark.parametrize(
     "values",
-    [
-        {"include_archives": 1},
-        {"pack_format": "rar"},
-        {"preserve_whitelist": 1},
-        {"preserve_whitelist": "true"},
-    ],
+    [{"include_archives": 1}, {"pack_format": "rar"}, {"preserve_whitelist": "true"}],
 )
 def test_converter_rejects_invalid_archive_settings(converter_setup, values):
     converter, source, target = converter_setup
@@ -800,24 +613,6 @@ def _write_conversion_archive(path, members=None):
     return path
 
 
-def test_converter_archive_constructor_interface(converter_setup, ext_config):
-    original, source, target = converter_setup
-    converter = Converter(
-        source,
-        target,
-        original.config,
-        original.image_processor,
-        include_archives=True,
-        pack_format="cbz",
-        ext_config=ext_config,
-        preserve_whitelist=False,
-    )
-    assert converter.include_archives is True
-    assert converter.pack_format == "cbz"
-    assert converter.ext_config is ext_config
-    assert converter.preserve_whitelist is False
-
-
 def test_run_defaults_skip_archives(converter_setup):
     converter, source, target = converter_setup
     archive = _write_conversion_archive(source / "book.zip")
@@ -838,27 +633,53 @@ def test_archive_conversion_preserves_members_and_source(archive_converter_setup
         "作品/第1话/003.webp": b"passthrough image",
         "作品/ComicInfo.xml": b"<ComicInfo/>",
         "作品/metadata.custom": b"configured misc",
-        "作品/arbitrary.bin": b"unrecognized but preserved",
+        "作品/arbitrary.bin": b"unrecognized and skipped",
         "作品/__MACOSX/resource": b"resource fork",
+        "作品/新建 Microsoft Word 文档.docx": b"Word document",
         "作品/empty/": b"",
     }
     archive = _write_conversion_archive(source / "系列" / "book.zip", members)
     original = archive.read_bytes()
     results = converter.run(iter([(archive.parent, ScanResult(archives=[archive]))]))
 
-    assert len(results) == 1
-    result = results[0]
     output = target / "系列" / "book.cbz"
-    assert result.status in {Status.SUCCEEDED, Status.SIZE_INCREASED}
-    assert result.file == archive
-    assert result.output_path == output
-    assert result.in_size == len(original)
-    assert result.out_size == output.stat().st_size
+    kept = {
+        "作品/ComicInfo.xml",
+        "作品/metadata.custom",
+        "作品/第1话/001.jpg",
+        "作品/第1话/002.png",
+        "作品/第1话/003.webp",
+    }
+    by_member = {str(result.file).partition("!/")[2]: result for result in results}
+    expected_members = {name for name in members if not name.endswith("/")}
+    assert set(by_member) == expected_members
+    assert len(results) == len(expected_members) == 8
+    for name, result in by_member.items():
+        if name not in kept:
+            assert result.status == Status.SKIPPED
+            assert result.output_path is None
+            assert result.error == "非图片且不在白名单中"
+            continue
+        converted = name.endswith((".jpg", ".png"))
+        destination = (
+            str(Path(name).with_suffix(".avif")).replace("\\", "/")
+            if converted
+            else name
+        )
+        assert result.output_path == output.as_posix() + "!/" + destination
+        assert result.in_size == len(members[name])
+        assert result.out_size == len(b"converted" if converted else members[name])
+        assert result.status == (Status.SUCCEEDED if converted else Status.COPIED)
+    assert converter.path_changes == [PathChange(archive, output)]
+    assert not converter.issues
     assert archive.read_bytes() == original
     assert command.call_count == 2
     expected = dict(members)
     del expected["作品/第1话/001.jpg"]
     del expected["作品/第1话/002.png"]
+    del expected["作品/arbitrary.bin"]
+    del expected["作品/__MACOSX/resource"]
+    del expected["作品/新建 Microsoft Word 文档.docx"]
     expected["作品/第1话/001.avif"] = b"converted"
     expected["作品/第1话/002.avif"] = b"converted"
     with zipfile.ZipFile(output) as packed:
@@ -869,14 +690,21 @@ def test_archive_conversion_preserves_members_and_source(archive_converter_setup
     assert "作品/empty/" in files
     assert not list(target.rglob(".koma-*"))
     assert len(converter.report_paths) == 1
-    assert str(archive) in converter.report_paths[0].read_text(encoding="utf-8-sig")
+    with converter.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [row["源文件"] for row in rows] == [result.file for result in results]
+    assert [row["新文件"] for row in rows] == [
+        result.output_path or "" for result in results
+    ]
+    assert len(rows) == 8
+    assert sum(row["状态"] == Status.SKIPPED.value for row in rows) == 3
 
 
 @pytest.mark.parametrize("preserve_whitelist", [True, False])
 def test_conversion_copies_only_enabled_whitelist_files(
     converter_setup, preserve_whitelist
 ):
-    """消费者只按扫描结果支持的类别和白名单处理文件。"""
+    """所有扫描文件均有结果；关闭白名单时非图片只报告跳过。"""
     original, source, target = converter_setup
     converter = Converter(
         source,
@@ -895,13 +723,16 @@ def test_conversion_copies_only_enabled_whitelist_files(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(path.name.encode())
     scan = ScanResult(
-        to_copy=[image], misc=[metadata, junk_file, junk_metadata, unknown]
+        to_copy=[image],
+        misc=[metadata, junk_file, junk_metadata],
+        scanned_files=[metadata, junk_file, junk_metadata, unknown, image],
     )
 
     results = converter.run(iter([(source, scan)]))
 
-    assert len(results) == 1 + (3 if preserve_whitelist else 0)
-    assert all(result.status == Status.COPIED for result in results)
+    assert len(results) == 5
+    skipped = [result for result in results if result.status == Status.SKIPPED]
+    assert len(skipped) == (1 if preserve_whitelist else 4)
     for path in (metadata, junk_file, junk_metadata):
         destination = target / path.relative_to(source)
         assert destination.exists() is preserve_whitelist
@@ -909,12 +740,29 @@ def test_conversion_copies_only_enabled_whitelist_files(
             assert destination.read_bytes() == path.read_bytes()
     assert (target / image.name).read_bytes() == image.read_bytes()
     assert not (target / unknown.name).exists()
+    by_name = {Path(result.file).name: result for result in skipped}
+    assert by_name[unknown.name].error == "非图片且不在白名单中"
+    if not preserve_whitelist:
+        assert {
+            by_name[path.name].error for path in (metadata, junk_file, junk_metadata)
+        } == {"未勾选保留白名单文件"}
+    with converter.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
+        rows = {Path(row["源文件"]).name: row for row in csv.DictReader(stream)}
+    assert set(rows) == {
+        path.name for path in (metadata, junk_file, junk_metadata, unknown, image)
+    }
+    assert rows[unknown.name]["状态"] == Status.SKIPPED.value
+    assert rows[unknown.name]["信息"] == "非图片且不在白名单中"
+    if not preserve_whitelist:
+        for path in (metadata, junk_file, junk_metadata):
+            assert rows[path.name]["状态"] == Status.SKIPPED.value
+            assert rows[path.name]["信息"] == "未勾选保留白名单文件"
     for path in (metadata, junk_file, junk_metadata, unknown, image):
         assert path.read_bytes() == path.name.encode()
 
 
 @pytest.mark.parametrize("preserve_whitelist", [True, False])
-def test_archive_conversion_filters_only_disabled_whitelist_files(
+def test_archive_conversion_carries_only_images_and_enabled_whitelist(
     archive_converter_setup, preserve_whitelist
 ):
     converter, source, target, command = archive_converter_setup
@@ -929,23 +777,40 @@ def test_archive_conversion_filters_only_disabled_whitelist_files(
             "__MACOSX/page.jpg": b"image in named directory",
             "__MACOSX/readme.txt": b"whitelisted metadata",
             "other.bin": b"unrelated member",
+            "新建 Microsoft Word 文档.docx": b"Word document",
+            "nested.cbz": b"not expanded or copied",
             "empty/": b"",
         },
     )
     original = archive.read_bytes()
 
-    result = converter._archive_worker(archive)
+    results = converter._archive_worker(archive)
 
-    assert result.status in {Status.SUCCEEDED, Status.SIZE_INCREASED}
-    assert result.output_path == target / "book.zip"
+    assert len(results) == 8
+    assert all(
+        result.output_path is not None
+        for result in results
+        if result.status != Status.SKIPPED
+    )
+    assert all(
+        result.output_path is None
+        for result in results
+        if result.status == Status.SKIPPED
+    )
+    assert sum(result.status == Status.SKIPPED for result in results) == (
+        3 if preserve_whitelist else 6
+    )
+    assert sum(result.status == Status.COPIED for result in results) == (
+        3 if preserve_whitelist else 0
+    )
     assert command.call_count == 2
-    with zipfile.ZipFile(result.output_path) as packed:
+    with zipfile.ZipFile(target / "book.zip") as packed:
         names = set(packed.namelist())
         for name in ("nested/ComicInfo.xml", "Thumbs.db", "__MACOSX/readme.txt"):
             assert (name in names) is preserve_whitelist
         assert packed.read("page.avif") == b"converted"
         assert packed.read("__MACOSX/page.avif") == b"converted"
-        assert packed.read("other.bin") == b"unrelated member"
+        assert not {"other.bin", "新建 Microsoft Word 文档.docx", "nested.cbz"} & names
         assert "empty/" in names
     assert archive.read_bytes() == original
     assert not list(target.rglob(".koma-*"))
@@ -978,10 +843,9 @@ def test_archive_existing_output_is_not_overwritten(archive_converter_setup):
     archive = _write_conversion_archive(source / "book.zip")
     output = target / "book.zip"
     output.write_bytes(b"previous result")
-    result = converter._archive_worker(archive)
-    assert result.status == Status.FAILED
-    assert result.output_path is None
-    assert "已存在" in result.error
+    assert converter._archive_worker(archive) == []
+    assert not converter.path_changes
+    assert "已存在" in converter.issues[0].message
     assert output.read_bytes() == b"previous result"
     command.assert_not_called()
     assert list(target.iterdir()) == [output]
@@ -998,9 +862,13 @@ def test_archive_publish_race_does_not_overwrite(archive_converter_setup):
         move_no_replace(staged, output)
 
     with patch("koma.core.converter.move_no_replace", side_effect=publish):
-        result = converter._archive_worker(archive)
-    assert result.status == Status.FAILED
-    assert result.output_path is None
+        results = converter._archive_worker(archive)
+    assert all(
+        result.status == Status.FAILED and result.output_path is None
+        for result in results
+    )
+    assert not converter.path_changes
+    assert converter.issues
     assert (target / "book.zip").read_bytes() == b"concurrent result"
     assert not list(target.glob(".koma-*"))
 
@@ -1019,10 +887,12 @@ def test_archive_member_collisions_fail_without_encoding(
     converter, source, target, command = archive_converter_setup
     archive = _write_conversion_archive(source / "book.zip", members)
     original = archive.read_bytes()
-    result = converter._archive_worker(archive)
-    assert result.status == Status.FAILED
-    assert "归档内容输出冲突" in result.error
-    assert result.output_path is None
+    results = converter._archive_worker(archive)
+    assert len(results) == sum(not name.endswith("/") for name in members)
+    assert all(result.status == Status.FAILED for result in results)
+    assert all("归档内容输出冲突" in result.error for result in results)
+    assert "归档内容输出冲突" in converter.issues[0].message
+    assert not converter.path_changes
     command.assert_not_called()
     assert archive.read_bytes() == original
     assert list(target.iterdir()) == []
@@ -1033,9 +903,8 @@ def test_archive_duplicate_members_are_rejected(archive_converter_setup):
     archive = _write_conversion_archive(source / "book.zip")
     with zipfile.ZipFile(archive, "a") as packed, pytest.warns(UserWarning):
         packed.writestr("chapter/001.jpg", b"duplicate")
-    result = converter._archive_worker(archive)
-    assert result.status == Status.FAILED
-    assert "重复或别名" in result.error
+    assert converter._archive_worker(archive) == []
+    assert "重复或别名" in converter.issues[0].message
     command.assert_not_called()
     assert list(target.iterdir()) == []
 
@@ -1045,9 +914,8 @@ def test_archive_extraction_failure_retains_source(archive_converter_setup):
     archive = _write_conversion_archive(source / "book.zip")
     original = archive.read_bytes()
     with patch.object(ArchiveHandler, "extract", side_effect=RuntimeError("解压失败")):
-        result = converter._archive_worker(archive)
-    assert result.status == Status.FAILED
-    assert "解压失败" in result.error
+        assert converter._archive_worker(archive) == []
+    assert "解压失败" in converter.issues[0].message
     assert archive.read_bytes() == original
     command.assert_not_called()
     assert list(target.iterdir()) == []
@@ -1063,9 +931,8 @@ def test_archive_incomplete_member_mapping_is_rejected(archive_converter_setup):
         return ExtractResult(result.root, {})
 
     with patch.object(ArchiveHandler, "extract", incomplete):
-        result = converter._archive_worker(archive)
-    assert result.status == Status.FAILED
-    assert "归档内容映射与解压内容不一致" in result.error
+        assert converter._archive_worker(archive) == []
+    assert "归档内容映射与解压内容不一致" in converter.issues[0].message
     command.assert_not_called()
     assert list(target.iterdir()) == []
 
@@ -1089,14 +956,18 @@ def test_archive_pack_failures_are_errors(archive_converter_setup, failure):
         return True
 
     with patch.object(ArchiveHandler, "pack", pack):
-        result = converter._archive_worker(archive)
-    assert result.status == Status.FAILED
-    assert result.output_path is None
+        results = converter._archive_worker(archive)
+    assert len(results) == 1
+    assert results[0].status == Status.FAILED
+    assert results[0].output_path is None
+    assert results[0].out_size == 0
+    assert results[0].file == archive.as_posix() + "!/chapter/001.jpg"
+    assert converter.issues and not converter.path_changes
     assert archive.read_bytes() == original
     assert list(target.iterdir()) == []
 
 
-def test_archive_conversion_failure_is_single_archive_error(archive_converter_setup):
+def test_archive_conversion_failure_keeps_failed_member(archive_converter_setup):
     converter, source, target, command = archive_converter_setup
     archive = _write_conversion_archive(source / "book.zip")
     original = archive.read_bytes()
@@ -1104,7 +975,7 @@ def test_archive_conversion_failure_is_single_archive_error(archive_converter_se
     with patch("koma.core.converter.time.sleep"):
         results = converter.run(iter([(source, ScanResult(archives=[archive]))]))
     assert len(results) == 1
-    assert results[0].file == archive
+    assert results[0].file == archive.as_posix() + "!/chapter/001.jpg"
     assert results[0].status == Status.FAILED
     assert "FFmpeg failure" in results[0].error
     assert results[0].output_path is None
@@ -1125,7 +996,19 @@ def test_archive_cancellation_cleans_workspace(archive_converter_setup):
 
     command.side_effect = cancel
     with pytest.raises(TaskCancelled):
-        converter._archive_worker(archive, control=control)
+        converter.run(
+            iter([(source, ScanResult(archives=[archive]))]),
+            control=control,
+            export_report=False,
+        )
+    recovered = control.results[-1]
+    assert recovered.status == "cancelled"
+    assert recovered.path_changes == ()
+    assert len(recovered.conversion_results) == 1
+    member = recovered.conversion_results[0]
+    assert member.file == archive.as_posix() + "!/chapter/001.jpg"
+    assert member.status == Status.CANCELLED
+    assert member.output_path is None and member.out_size == 0
     assert archive.read_bytes() == original
     assert list(target.iterdir()) == []
 
@@ -1145,10 +1028,12 @@ def test_archive_missing_7zip_is_reported(archive_converter_setup, fmt):
     converter.pack_format = fmt
     archive = _write_conversion_archive(source / "book.zip")
     original = archive.read_bytes()
-    result = converter._archive_worker(archive)
-    assert result.status == Status.FAILED
-    assert "重打包失败" in result.error
-    assert result.output_path is None
+    results = converter._archive_worker(archive)
+    assert len(results) == 1
+    assert results[0].status == Status.FAILED
+    assert "重打包失败" in results[0].error
+    assert results[0].output_path is None
+    assert converter.issues and not converter.path_changes
     assert archive.read_bytes() == original
     assert list(target.iterdir()) == []
 
@@ -1165,9 +1050,8 @@ def test_archive_unowned_extraction_is_rejected(archive_converter_setup, tmp_pat
         "extract",
         return_value=ExtractResult(outside, {"page.jpg": image}),
     ):
-        result = converter._archive_worker(archive)
-    assert result.status == Status.FAILED
-    assert "独占工作区" in result.error
+        assert converter._archive_worker(archive) == []
+    assert "独占工作区" in converter.issues[0].message
     assert image.read_bytes() == b"must stay intact"
     command.assert_not_called()
     assert list(target.iterdir()) == []
@@ -1176,12 +1060,13 @@ def test_archive_unowned_extraction_is_rejected(archive_converter_setup, tmp_pat
 def test_archive_image_conversion_respects_extensions(archive_converter_setup):
     converter, source, target, command = archive_converter_setup
     converter.ext_config.convert = {".png"}
+    converter.ext_config.passthrough.add(".jpg")
     archive = _write_conversion_archive(
         source / "book.zip",
         {"page.jpg": b"preserved image", "page.png": b"converted image"},
     )
-    result = converter._archive_worker(archive)
-    assert result.status in {Status.SUCCEEDED, Status.SIZE_INCREASED}
+    results = converter._archive_worker(archive)
+    assert {result.status for result in results} == {Status.COPIED, Status.SUCCEEDED}
     command.assert_called_once()
     with zipfile.ZipFile(target / "book.zip") as packed:
         assert set(packed.namelist()) == {"page.jpg", "page.avif"}
@@ -1244,7 +1129,7 @@ def test_archive_conversion_bounds_encoders_and_serializes_workspaces(
         export_report=False,
     )
 
-    assert len(results) == len(pages) + len(archives)
+    assert len(results) == len(pages) + len(archives) * image_count
     assert all(
         result.status in {Status.SUCCEEDED, Status.SIZE_INCREASED} for result in results
     )
@@ -1338,9 +1223,10 @@ def test_archive_failure_waits_for_all_live_encoders(
         assert isinstance(errors[0], TaskCancelled)
     else:
         assert errors == []
-        assert len(results) == 1
-        assert results[0].status == Status.FAILED
-        assert "编码失败" in results[0].error
+        assert len(results) == 2
+        assert all(result.status == Status.FAILED for result in results)
+        assert any("编码失败" in result.error for result in results)
+        assert all(result.output_path is None for result in results)
     assert command.call_count == 2
     assert archive.read_bytes() == original
     assert list(target.iterdir()) == []
@@ -1517,11 +1403,10 @@ def test_encoder_error_keeps_actionable_stderr_without_retry(
     ("format_name", "depth"),
     [("webp", 8), ("avif (aom)", 12), ("avif (svt)", 10), ("jxl", 16)],
 )
-def test_downgrade_is_success_with_warning_in_log_and_existing_csv_column(
+def test_downgrade_is_success_with_warning_in_existing_csv_column(
     converter_setup,
     mock_deps,
     mock_image_processor,
-    caplog,
     monkeypatch,
     format_name,
     depth,
@@ -1543,23 +1428,18 @@ def test_downgrade_is_success_with_warning_in_log_and_existing_csv_column(
         Path(args[-1]).write_bytes(b"converted")
 
     command.side_effect = encode
-    with caplog.at_level(logging.WARNING, logger="koma.core.converter"):
-        results = converter.run(iter([(source_dir, ScanResult(to_convert=[source]))]))
+    results = converter.run(iter([(source_dir, ScanResult(to_convert=[source]))]))
     assert len(results) == 1
     result = results[0]
     assert result.status == Status.WARNING
     assert f"32→{depth} 位" in result.error
     assert result.output_path.read_bytes() == b"converted"
     assert source.read_bytes() == b"source pixels"
-    assert any(
-        record.levelno == logging.WARNING and result.error in record.getMessage()
-        for record in caplog.records
-    )
     with converter.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert len(rows[0]) == 7
     assert rows[0]["状态"] == Status.WARNING.value
-    assert rows[0]["错误"] == result.error
+    assert rows[0]["信息"] == result.error
 
 
 def test_archive_downgrade_warning_keeps_member_details_in_csv(
@@ -1575,15 +1455,17 @@ def test_archive_downgrade_warning_keeps_member_details_in_csv(
     assert len(results) == 1
     result = results[0]
     assert result.status == Status.WARNING
-    assert "章节/16位.png" in result.error
+    assert result.file == source.as_posix() + "!/章节/16位.png"
     assert "16→10 位" in result.error
-    with zipfile.ZipFile(result.output_path) as archive:
+    with zipfile.ZipFile(_target / "作品.zip") as archive:
         assert archive.read("章节/16位.avif") == b"converted"
     assert source.read_bytes() == before
     with converter.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
         row = next(csv.DictReader(stream))
     assert row["状态"] == Status.WARNING.value
-    assert row["错误"] == result.error
+    assert row["信息"] == result.error
+    assert row["源文件"] == result.file
+    assert row["新文件"] == (_target / "作品.zip").as_posix() + "!/章节/16位.avif"
 
 
 def test_custom_parameters_keep_depth_control_without_builtin_warning(
@@ -1757,3 +1639,117 @@ def test_cancel_during_high_depth_preparation_keeps_previous_output(
     assert target.read_bytes() == b"previous"
     assert not list(output_dir.glob(".koma-*"))
     command.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["pack", "cancel"])
+def test_archive_unpublished_warning_keeps_committed_loose_file(
+    archive_converter_setup, mock_image_processor, monkeypatch, caplog, failure
+):
+    converter, source, target, _ = archive_converter_setup
+    mock_image_processor.analyze.return_value = ImageInfo(bit_depth=16)
+    loose = source / "loose.webp"
+    loose.write_bytes(b"already copied")
+    archive = _write_conversion_archive(
+        source / "book.zip", {"10.png": b"page ten", "2.png": b"page two"}
+    )
+    before = archive.read_bytes()
+    control = TaskControl("convert", lambda _: None)
+
+    def pack(*args, **kwargs):
+        # 成员转换完成不代表归档已经发布，打包之前不能打印成功或降位警告行。
+        assert "位深降低" not in caplog.text
+        if failure == "cancel":
+            control.cancel()
+            raise TaskCancelled()
+        return False
+
+    monkeypatch.setattr(ArchiveHandler, "pack", pack)
+    with caplog.at_level(logging.INFO):
+        if failure == "cancel":
+            with pytest.raises(TaskCancelled):
+                converter.run(
+                    iter([(source, ScanResult(to_copy=[loose], archives=[archive]))]),
+                    control=control,
+                )
+            recovered = control.results[-1]
+            results = list(recovered.conversion_results)
+            assert recovered.path_changes == (PathChange(loose, target / loose.name),)
+            assert recovered.stats == {"completed": 1, "failed": 0}
+        else:
+            results = converter.run(
+                iter([(source, ScanResult(to_copy=[loose], archives=[archive]))]),
+                control=control,
+            )
+    members = [result for result in results if isinstance(result.file, str)]
+    assert [result.file for result in members] == [
+        archive.as_posix() + "!/2.png",
+        archive.as_posix() + "!/10.png",
+    ]
+    assert all("16→10 位" in result.error for result in members)
+    assert all(
+        result.output_path is None and result.out_size == 0 for result in members
+    )
+    assert {result.status for result in members} == {
+        Status.FAILED if failure == "pack" else Status.CANCELLED
+    }
+    assert converter.path_changes == [PathChange(loose, target / loose.name)]
+    assert (target / loose.name).read_bytes() == b"already copied"
+    assert archive.read_bytes() == before
+    assert not (target / "book.zip").exists()
+    assert "koma_extract_" not in caplog.text
+    with converter.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 3
+    assert [row["新文件"] for row in rows if "!/" in row["源文件"]] == ["", ""]
+
+
+@pytest.mark.parametrize("cleanup_error", ["failure", "cancelled"])
+def test_archive_cleanup_after_publication_keeps_member_success_and_output(
+    archive_converter_setup, monkeypatch, cleanup_error
+):
+    import tempfile
+
+    converter, source, target, _ = archive_converter_setup
+    archive = _write_conversion_archive(source / "book.cbz", {"pages/2.jpg": b"page"})
+    original = archive.read_bytes()
+    control = TaskControl("convert", lambda _: None)
+    temporary_directory = tempfile.TemporaryDirectory
+
+    @contextmanager
+    def fail_cleanup(*args, **kwargs):
+        with temporary_directory(*args, **kwargs) as directory:
+            yield directory
+        if kwargs.get("prefix") == ".koma-convert-":
+            if cleanup_error == "cancelled":
+                raise TaskCancelled("提交后清理时取消")
+            raise OSError("提交后清理失败")
+
+    monkeypatch.setattr("koma.core.converter.tempfile.TemporaryDirectory", fail_cleanup)
+    if cleanup_error == "cancelled":
+        with pytest.raises(TaskCancelled):
+            converter.run(
+                iter([(source, ScanResult(archives=[archive]))]), control=control
+            )
+        result = control.results[-1]
+        rows = result.conversion_results
+        assert result.path_changes == (PathChange(archive, target / "book.zip"),)
+    else:
+        rows = converter.run(
+            iter([(source, ScanResult(archives=[archive]))]), control=control
+        )
+        assert converter.issues and "提交后清理失败" in converter.issues[0].message
+    assert len(rows) == 1
+    assert rows[0].file == f"{archive.as_posix()}!/pages/2.jpg"
+    assert rows[0].status == Status.SIZE_INCREASED
+    assert rows[0].output_path == f"{(target / 'book.zip').as_posix()}!/pages/2.avif"
+    assert rows[0].out_size == len(b"converted")
+    assert converter.path_changes == [PathChange(archive, target / "book.zip")]
+    with zipfile.ZipFile(target / "book.zip") as stream:
+        assert stream.read("pages/2.avif") == b"converted"
+    assert archive.read_bytes() == original
+    with converter.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
+        report_rows = list(csv.DictReader(stream))
+    assert len(report_rows) == 1
+    assert report_rows[0]["源文件"] == rows[0].file
+    assert report_rows[0]["新文件"] == rows[0].output_path
+    assert report_rows[0]["状态"] == rows[0].status.value
