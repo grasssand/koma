@@ -3,7 +3,7 @@ repos:
     hooks:
       - id: ruff-check
         name: Ruff Check
-        entry: uv run ruff check --fix
+        entry: uv run --no-sync ruff check --fix
         language: system
         types: [python]
         require_serial: true
@@ -11,7 +11,7 @@ repos:
 
       - id: ruff-format
         name: Ruff Format
-        entry: uv run ruff format
+        entry: uv run --no-sync ruff format
         language: system
         types: [python]
         require_serial: true
@@ -19,6 +19,6 @@ repos:
 
       - id: commitizen
         name: Commitizen check
-        entry: uv run cz check --commit-msg-file
+        entry: uv run --no-sync cz check --commit-msg-file
         language: system
         stages: [commit-msg]
