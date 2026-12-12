@@ -78,6 +78,50 @@ def decode_image(path: Path, size: QSize | None = None) -> tuple[QImage, bool, s
         return QImage(), False, f"无法预览此图片：{error}"
 
 
+def decode_result_image(
+    path: Path, expected_size: tuple[int, int]
+) -> tuple[QImage, bool, str]:
+    """后台解码受管模型结果；保持原生像素，不改变来源或 Qt 全局限制。"""
+    from PIL import Image
+
+    from koma.core.upscale.png import open_result_png
+
+    try:
+        with open_result_png(path, expected_size) as source:
+            if source.mode not in {"L", "RGB", "RGBA"} or "transparency" in source.info:
+                source = source.convert("RGBA")
+            formats = {
+                "L": QImage.Format.Format_Grayscale8,
+                "RGB": QImage.Format.Format_RGB888,
+                "RGBA": QImage.Format.Format_RGBA8888,
+            }
+            image = QImage(source.width, source.height, formats[source.mode])
+            if image.isNull():
+                raise MemoryError("无法为结果图片分配显示内存")
+            # 写入 QImage 自有内存；沿用 Pillow tobytes 的 raw encoder，但逐块
+            # 消费数据，不创建整张 RGBA、Python bytes 再 copy 的多份大图。
+            encoder = Image._getencoder(
+                source.mode, "raw", (source.mode, image.bytesPerLine(), 1)
+            )
+            try:
+                encoder.setimage(source.im, (0, 0, source.width, source.height))
+                pixels = memoryview(image.bits())
+                offset = 0
+                while True:
+                    _, status, data = encoder.encode(max(65536, source.width * 4))
+                    pixels[offset : offset + len(data)] = data
+                    offset += len(data)
+                    if status:
+                        break
+                if status < 0 or offset != image.sizeInBytes():
+                    raise ValueError("结果 PNG 像素转换不完整")
+            finally:
+                encoder.cleanup()
+        return image, False, ""
+    except Exception as error:
+        return QImage(), False, f"无法预览高清化结果：{error}"
+
+
 class _DecodeSignals(QObject):
     completed = Signal(int, int, QImage, bool, str)
 
@@ -119,7 +163,9 @@ class _PreviewGraphicsView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setRenderHints(self.renderHints())
-        self.setBackgroundBrush(self.palette().base())
+
+    def drawBackground(self, painter, rect) -> None:
+        painter.fillRect(rect, self.palette().base())
 
     def wheelEvent(self, event) -> None:
         if event.angleDelta().y() == 0:

@@ -33,7 +33,8 @@ from PySide6.QtWidgets import (
 
 import koma
 from koma.config import IMG_OUTPUT_FORMATS, ConfigManager, GlobalConfig
-from koma.ui.forms import IntegerSlider
+from koma.core.upscale.devices import device_choices
+from koma.ui.forms import IntegerSlider, OptionsForm, UpscaleDeviceCombo
 from koma.ui.tasks import TaskManager
 from koma.ui.theme import apply_theme
 from koma.utils import (
@@ -48,6 +49,8 @@ class SettingsPage(QWidget):
     """设置编辑不影响排队或运行任务已经捕获的配置快照。"""
 
     saved = Signal()
+    upscale_preferences_saved = Signal()
+    model_manager_requested = Signal()
 
     FILTER_LABELS: ClassVar[dict[str, str]] = {
         "convert": "需要转换的图片格式",
@@ -63,6 +66,8 @@ class SettingsPage(QWidget):
         tasks: TaskManager,
         manager: ConfigManager,
         parent: QWidget | None = None,
+        *,
+        upscale_devices: tuple[tuple[str, str], ...] | None = None,
     ):
         super().__init__(parent)
         self.config = config
@@ -89,6 +94,9 @@ class SettingsPage(QWidget):
         self._build_app()
         self._build_scanner()
         self._build_converter()
+        self._build_upscaler(
+            device_choices() if upscale_devices is None else upscale_devices
+        )
         self._build_deduplicator()
         self._build_extensions()
         self._build_about()
@@ -272,7 +280,29 @@ class SettingsPage(QWidget):
         self._converter_form.setRowVisible(self.webp_compression_level, is_webp)
         self._converter_form.setRowVisible(self.webp_preset, is_webp and not lossless)
 
+    def _build_upscaler(self, devices: tuple[tuple[str, str], ...]) -> None:
+        layout = self._tab("高清放大")
+        group = QGroupBox("默认参数")
+        form = QVBoxLayout(group)
+        self.upscale_device = UpscaleDeviceCombo(devices, self.config.upscaler.device)
+        network = QComboBox()
+        network.setMinimumContentsLength(9)
+        self.upscale_preferences = OptionsForm(
+            self.config.upscaler,
+            inline_after={"color_model": network},
+            controls_override={"color_network": network, "device": self.upscale_device},
+            embedded_fields={"color_network"},
+        )
+        self.upscale_preferences.layout().setContentsMargins(0, 0, 0, 0)
+        form.addWidget(self.upscale_preferences)
+        layout.addWidget(group)
+        self.upscale_manage_models = QPushButton("管理模型")
+        self.upscale_manage_models.clicked.connect(self.model_manager_requested)
+        layout.addWidget(self.upscale_manage_models)
+        layout.addStretch()
+
     def _build_deduplicator(self) -> None:
+        self._dedupe_tab_index = self.tabs.count()
         layout = self._tab("归档查重")
         layout.addWidget(
             self._note(
@@ -399,6 +429,9 @@ class SettingsPage(QWidget):
             self.enable_custom_ad_scan.setChecked(section.enable_custom_ad_scan)
             self.enable_archive_scan.setChecked(section.enable_archive_scan)
             self.editors["qr"].setPlainText("\n".join(sorted(section.qr_whitelist)))
+        elif name == "upscaler":
+            self.upscale_preferences.load_upscale_preferences(section)
+            self.upscale_device.set_device(section.device)
         elif name == "deduplicator":
             self.editors["regex"].setPlainText(section.comic_dir_regex)
         elif name == "extensions":
@@ -410,6 +443,22 @@ class SettingsPage(QWidget):
     def _load_values(self) -> None:
         for name in ("app", "converter", "scanner", "deduplicator", "extensions"):
             self._load_section(name, getattr(self.config, name))
+        self._reload_upscale_preferences()
+
+    def _reload_upscale_preferences(self) -> None:
+        self._load_section("upscaler", self.config.upscaler)
+        self._loaded_upscale_preferences = self.upscale_preferences.value(
+            validate=False
+        )
+
+    def refresh_upscale_preferences(self) -> None:
+        """进入设置页时，更新从工具页记住的偏好并保留未保存更改。"""
+        if (
+            self.config.upscaler != self._loaded_upscale_preferences
+            and self.upscale_preferences.value(validate=False)
+            == self._loaded_upscale_preferences
+        ):
+            self._reload_upscale_preferences()
 
     def _discard(self) -> None:
         answer = QMessageBox.question(
@@ -460,11 +509,11 @@ class SettingsPage(QWidget):
         try:
             compiled = re.compile(regex)
         except re.error as exc:
-            self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentIndex(self._dedupe_tab_index)
             self.editors["regex"].setFocus()
             raise ValueError(f"查重正则无效：{exc}") from exc
         if not {"artist", "title"} <= compiled.groupindex.keys():
-            self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentIndex(self._dedupe_tab_index)
             self.editors["regex"].setFocus()
             raise ValueError("查重正则必须包含 artist 和 title 命名分组。")
         candidate = deepcopy(self.config)
@@ -490,11 +539,21 @@ class SettingsPage(QWidget):
         candidate.scanner.qr_whitelist = sorted(self._tokens(self.editors["qr"]))
         for name in self.FILTER_LABELS:
             setattr(candidate.extensions, name, self._tokens(self.editors[name]))
+        upscale_preferences = self.upscale_preferences.value(validate=False)
+        if upscale_preferences != self._loaded_upscale_preferences:
+            candidate.upscaler = upscale_preferences
         return candidate
 
     def _apply_config(self, candidate: GlobalConfig) -> None:
         """保留共享根对象及所有子配置对象的身份。"""
-        for name in ("app", "converter", "extensions", "scanner", "deduplicator"):
+        for name in (
+            "app",
+            "converter",
+            "extensions",
+            "scanner",
+            "deduplicator",
+            "upscaler",
+        ):
             source = getattr(candidate, name)
             target = getattr(self.config, name)
             for config_field in fields(source):
@@ -513,7 +572,9 @@ class SettingsPage(QWidget):
             QMessageBox.warning(self, "保存失败", str(exc))
             return False
 
+        upscale_changed = candidate.upscaler != self.config.upscaler
         self._apply_config(candidate)
+        self._reload_upscale_preferences()
         app = QApplication.instance()
         if isinstance(app, QApplication):
             apply_theme(app, self.config)
@@ -530,6 +591,8 @@ class SettingsPage(QWidget):
         self.status.setText(f"配置已保存，主题与字体已应用。{log_warning}")
         if log_warning:
             QMessageBox.warning(self, "配置已保存", log_warning)
+        if upscale_changed:
+            self.upscale_preferences_saved.emit()
         self.saved.emit()
         return True
 

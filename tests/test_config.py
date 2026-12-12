@@ -12,6 +12,7 @@ from koma.config import (
     ConfigManager,
     GlobalConfig,
     ScannerConfig,
+    UpscaleConfig,
 )
 from koma.utils import get_log_file_path, setup_file_logging
 
@@ -64,6 +65,13 @@ def test_save_load_roundtrip(tmp_path):
     cfg.scanner.enable_archive_scan = True
     cfg.extensions.convert = {".jpg", ".webp"}
     cfg.scanner.qr_whitelist = ["example.com", "aaa.com"]
+    cfg.upscaler = UpscaleConfig(
+        "realcugan",
+        "illustrationjanai-detail",
+        4,
+        "fdat_xl",
+        "gpu:0123456789abcdef0123456789abcdef",
+    )
     before = deepcopy(cfg)
 
     manager.save(cfg)
@@ -74,6 +82,91 @@ def test_save_load_roundtrip(tmp_path):
     assert cfg == before
     before.scanner.qr_whitelist = ["aaa.com", "example.com"]
     assert loaded == before
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [("color_model", '"unknown"'), ("scale", "true"), ("device", '"gpu:0"')],
+)
+def test_invalid_upscaler_field_defaults_only_itself(tmp_path, caplog, setting, value):
+    """非法高清化字段单独回退并警告，合法的同节与其它节均保留。"""
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    valid = {
+        "bw_model": '"realcugan"',
+        "color_model": '"waifu2x"',
+        "scale": "4",
+        "color_network": '"fdat_m"',
+        "device": '"cpu"',
+    }
+    valid[setting] = value
+    manager.config_path.write_text(
+        '[app]\nwidth = 1234\n[converter]\nformat = "webp"\n[upscaler]\n'
+        + "\n".join(f"{name} = {item}" for name, item in valid.items()),
+        encoding="utf-8",
+    )
+    expected = UpscaleConfig("realcugan", "waifu2x", 4, "fdat_m", device="cpu")
+    setattr(expected, setting, getattr(UpscaleConfig(), setting))
+
+    with caplog.at_level(logging.WARNING):
+        cfg = manager.load()
+
+    assert cfg.upscaler == expected
+    assert cfg.app.width == 1234
+    assert cfg.converter.format == "webp"
+    assert f"upscaler.{setting}" in caplog.records[0].message
+
+
+def test_unknown_upscaler_fields_are_warned_and_ignored(tmp_path, caplog):
+    """不接纳自定义模型路径或下载地址，未知字段也不能丢失其它设置。"""
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    manager.config_path.write_text(
+        "[app]\nwidth = 1234\n[upscaler]\nscale = 4\n"
+        'model_path = "C:/weights/custom.onnx"\n'
+        'url = "https://example.com/model.zip"\n'
+        'page_mode = "color"\ndevice = "cpu"\n',
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        cfg = manager.load()
+
+    assert cfg.app.width == 1234
+    assert cfg.upscaler == UpscaleConfig(scale=4, device="cpu")
+    assert "upscaler.model_path" in caplog.text
+    assert "upscaler.url" in caplog.text
+    assert "upscaler.page_mode" in caplog.text
+    assert "upscaler.device" not in caplog.text
+    assert all(record.levelno == logging.WARNING for record in caplog.records)
+    manager.save(cfg)
+    raw = tomllib.loads(manager.config_path.read_text(encoding="utf-8"))
+    assert raw["upscaler"] == vars(cfg.upscaler)
+    assert raw["app"]["width"] == 1234
+
+
+@pytest.mark.parametrize(
+    "preferences",
+    [
+        ("realcugan", "waifu2x", 4, "", "cpu"),
+        ("none", "none", 2, "", "auto"),
+    ],
+)
+def test_upscaler_roundtrip_preserves_draft_and_live_config(tmp_path, preferences):
+    """有效偏好完整往返；两类均不处理也允许保存草稿，不检查安装状态。"""
+    manager = ConfigManager()
+    manager.config_path = tmp_path / "config.toml"
+    cfg = manager.get_default_config()
+    cfg.app.width = 1234
+    cfg.upscaler = UpscaleConfig(*preferences)
+    before = deepcopy(cfg)
+
+    manager.save(cfg)
+
+    assert cfg == before
+    assert manager.load() == before
+    raw = tomllib.loads(manager.config_path.read_text(encoding="utf-8"))
+    assert raw["upscaler"] == vars(cfg.upscaler)
 
 
 @pytest.mark.parametrize("layout", ["root", "ancestor", "data"])
@@ -196,6 +289,7 @@ def test_legacy_config_does_not_enable_startup_update(tmp_path):
     assert cfg.app.check_update_on_startup is False
     assert cfg.app.width == 1234
     assert cfg.converter.format == "webp"
+    assert cfg.upscaler == UpscaleConfig()
 
 
 @pytest.mark.parametrize("value", ['"true"', "1"])
@@ -339,6 +433,8 @@ def test_save_invalid_string_preserves_original_file(tmp_path):
     [
         ("app", "check_update_on_startup", "true"),
         ("converter", "max_workers", True),
+        ("upscaler", "scale", True),
+        ("upscaler", "device", "gpu:0"),
     ],
 )
 def test_invalid_config_save_preserves_disk_and_live_config(

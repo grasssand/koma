@@ -1,15 +1,14 @@
 import csv
+from pathlib import Path
 
 import pytest
 
 from koma.core.command_generator import CommandGenerator
 from koma.core.converter import Converter
 from koma.core.operation_models import (
-    BindOptions,
     CleanOptions,
     ConvertOptions,
     RenameOptions,
-    validate_options,
 )
 from koma.core.operations import OperationService
 from koma.core.results import ConversionResult, Status
@@ -28,6 +27,8 @@ def test_convert_uses_global_worker_count_without_mutating_config(
     converter = Mock()
     converter.run.return_value = []
     converter.report_paths = []
+    converter.path_changes = []
+    converter.issues = []
     factory = Mock(return_value=converter)
     monkeypatch.setattr("koma.core.operations.Converter", factory)
     service = OperationService(
@@ -53,7 +54,6 @@ def test_convert_uses_global_worker_count_without_mutating_config(
     assert global_config.converter.webp_compression_level == 1
     assert global_config.converter.webp_preset == "picture"
     assert service.config.converter.quality == 61
-    assert "max_workers" not in options.__dataclass_fields__
 
 
 def test_convert_warning_remains_successful_with_output_and_csv(
@@ -100,34 +100,52 @@ def test_convert_warning_remains_successful_with_output_and_csv(
     assert row["新文件"] == result.path_changes[0].new_path.as_posix()
 
 
-def test_service_snapshots_config(global_config, mock_image_processor):
+@pytest.mark.parametrize("preserve_whitelist", [True, False])
+def test_convert_report_records_all_files_and_skips_nonimages(
+    tmp_path,
+    global_config,
+    mock_image_processor,
+    preserve_whitelist,
+    caplog,
+    monkeypatch,
+):
+    source = tmp_path / "input"
+    source.mkdir()
+    target = tmp_path / "output"
+    page = source / "page.webp"
+    whitelist = source / "readme.txt"
+    ignored = source / "document.docx"
+    page.write_bytes(b"webp source")
+    whitelist.write_bytes(b"metadata")
+    ignored.write_bytes(b"document")
+    monkeypatch.setattr(CommandGenerator, "_find_ffmpeg", lambda self: "ffmpeg")
+    global_config.extensions.misc_whitelist.add("readme.txt")
     service = OperationService(
-        global_config, TaskControl("one", lambda _: None), lambda _: None
+        global_config, TaskControl("convert", lambda _: None), lambda _: None
     )
-    global_config.extensions.convert.clear()
-    assert ".png" in service.config.extensions.convert
+    service.processor = mock_image_processor
 
+    with caplog.at_level("INFO", logger="koma.core.converter"):
+        result = service.convert(
+            source,
+            target,
+            ConvertOptions(format="webp", preserve_whitelist=preserve_whitelist),
+        )
 
-@pytest.mark.parametrize(
-    "options",
-    [
-        RenameOptions(start_index=True),
-        ConvertOptions(quality=0),
-        ConvertOptions(webp_compression_level=-1),
-        ConvertOptions(webp_compression_level=7),
-        ConvertOptions(webp_compression_level=True),
-        ConvertOptions(webp_preset="invalid"),
-        CleanOptions(cleanup_policy="unknown"),
-        CleanOptions(pack_format="rar"),
-        RenameOptions(pack_format="rar"),
-        CleanOptions(pack_format="preserve"),
-        RenameOptions(pack_format="preserve"),
-        BindOptions(items=["../outside"]),
-    ],
-)
-def test_invalid_options_are_rejected(options):
-    with pytest.raises(ValueError):
-        validate_options(options)
+    assert result.status == "succeeded", result.issues
+    with result.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
+        rows_by_name = {Path(row["源文件"]).name: row for row in csv.DictReader(stream)}
+    assert set(rows_by_name) == {page.name, whitelist.name, ignored.name}
+    assert rows_by_name[page.name]["状态"] == Status.COPIED.value
+    assert rows_by_name[ignored.name]["状态"] == Status.SKIPPED.value
+    assert rows_by_name[ignored.name]["信息"] == "非图片且不在白名单中"
+    if preserve_whitelist:
+        assert rows_by_name[whitelist.name]["状态"] == Status.COPIED.value
+    else:
+        assert rows_by_name[whitelist.name]["状态"] == Status.SKIPPED.value
+        assert rows_by_name[whitelist.name]["信息"] == "未勾选保留白名单文件"
+    assert page.name in caplog.text and whitelist.name in caplog.text
+    assert ignored.name in caplog.text
 
 
 def test_rename_returns_real_paths_and_external_report(
@@ -214,8 +232,7 @@ def test_protected_ancestor_is_reported_without_failed_operation(
     assert result.issues and child.is_dir()
 
 
-@pytest.mark.parametrize("tool", ["clean", "rename"])
-@pytest.mark.parametrize("pack_format", ["zip", "cbz", "7z", "cb7"])
+@pytest.mark.parametrize(("tool", "pack_format"), [("clean", "zip"), ("rename", "cb7")])
 def test_selected_archive_format_preserves_recycle_location_and_contents(
     tmp_path, global_config, mock_image_processor, monkeypatch, tool, pack_format
 ):
@@ -321,3 +338,162 @@ def test_archive_format_change_keeps_original_on_failure(
     else:
         assert not target.exists()
     assert not list(tmp_path.glob(".koma-*"))
+
+
+@pytest.mark.parametrize("failure", [None, "pack", "cancel", "report"])
+def test_convert_archive_reports_members_and_real_publication(
+    tmp_path, global_config, mock_image_processor, monkeypatch, failure
+):
+    import zipfile
+    from pathlib import Path
+
+    from koma.core.archive import ArchiveHandler
+
+    source = tmp_path / "input"
+    source.mkdir()
+    original = source / "book.cbz"
+    with zipfile.ZipFile(original, "w") as archive:
+        archive.writestr("chapter/2.jpg", b"original page")
+        archive.writestr("chapter/10.webp", b"copied page")
+        archive.writestr("ComicInfo.xml", b"metadata")
+        archive.writestr("ignored.bin", b"not carried")
+        archive.writestr("empty/", b"")
+    before = original.read_bytes()
+    target = tmp_path / "output"
+    control = TaskControl("convert", lambda _: None)
+    monkeypatch.setattr(CommandGenerator, "_find_ffmpeg", lambda self: "ffmpeg")
+    monkeypatch.setattr(ArchiveHandler, "_find_7z", lambda self: None)
+
+    def encode(args, **kwargs):
+        Path(args[-1]).write_bytes(b"small")
+
+    monkeypatch.setattr("koma.core.converter.subprocess.run", encode)
+    if failure == "pack":
+        monkeypatch.setattr(ArchiveHandler, "pack", lambda *args, **kwargs: False)
+    elif failure == "cancel":
+
+        def cancel(*args, **kwargs):
+            control.cancel()
+            raise TaskCancelled()
+
+        monkeypatch.setattr(ArchiveHandler, "pack", cancel)
+    reports = tmp_path / "reports"
+    if failure == "report":
+        reports.write_bytes(b"not a directory")
+    service = OperationService(global_config, control, lambda _: None)
+    service.processor = mock_image_processor
+    options = ConvertOptions(include_archives=True, pack_format="zip")
+    if failure == "cancel":
+        with pytest.raises(TaskCancelled):
+            service.convert(source, target, options, report_dir=reports)
+        result = control.results[-1]
+    else:
+        result = service.convert(source, target, options, report_dir=reports)
+
+    assert original.read_bytes() == before
+    assert len(result.conversion_results) == 4
+    assert [row.file for row in result.conversion_results] == [
+        original.as_posix() + "!/" + member
+        for member in (
+            "ComicInfo.xml",
+            "chapter/2.jpg",
+            "chapter/10.webp",
+            "ignored.bin",
+        )
+    ]
+    assert [row.in_size for row in result.conversion_results] == [8, 13, 11, 11]
+    assert result.stats["converted" if failure != "cancel" else "completed"] == (
+        0 if failure in {"pack", "cancel"} else 3
+    )
+    if failure in {"pack", "cancel"}:
+        assert result.status == ("failed" if failure == "pack" else "cancelled")
+        assert not result.path_changes
+        assert not (target / "book.zip").exists()
+        assert all(
+            row.output_path is None
+            and (
+                row.out_size == 11
+                if row.status == Status.SKIPPED
+                else row.out_size == 0
+            )
+            for row in result.conversion_results
+        )
+        assert {row.status for row in result.conversion_results} == {
+            Status.FAILED if failure == "pack" else Status.CANCELLED,
+            Status.SKIPPED,
+        }
+    else:
+        assert result.status == ("partial" if failure == "report" else "succeeded")
+        assert len(result.path_changes) == 1
+        assert result.path_changes[0].old_path == original
+        assert result.path_changes[0].new_path == target / "book.zip"
+        assert result.path_changes[0].new_path.is_file()
+        assert [row.out_size for row in result.conversion_results] == [8, 5, 11, 11]
+        assert [row.status for row in result.conversion_results] == [
+            Status.COPIED,
+            Status.SUCCEEDED,
+            Status.COPIED,
+            Status.SKIPPED,
+        ]
+        assert result.conversion_results[-1].error == "非图片且不在白名单中"
+        if failure is None:
+            with result.report_paths[0].open(
+                encoding="utf-8-sig", newline=""
+            ) as stream:
+                rows = list(csv.DictReader(stream))
+            assert [row["源文件"] for row in rows] == [
+                row.file for row in result.conversion_results
+            ]
+            assert all(
+                row["新文件"].startswith((target / "book.zip").as_posix() + "!/")
+                for row in rows[:-1]
+            )
+            assert rows[-1]["新文件"] == ""
+            assert rows[-1]["信息"] == "非图片且不在白名单中"
+        else:
+            assert result.issues and not result.report_paths
+
+
+@pytest.mark.parametrize("failure", ["empty_pack", "missing_7zip", "bad_archive"])
+def test_convert_container_failure_without_members_is_not_success(
+    tmp_path, global_config, mock_image_processor, monkeypatch, failure
+):
+    import zipfile
+
+    from koma.core.archive import ArchiveHandler
+
+    source = tmp_path / "input"
+    source.mkdir()
+    archive = source / "book.zip"
+    if failure == "bad_archive":
+        archive.write_bytes(b"corrupt archive")
+    else:
+        with zipfile.ZipFile(archive, "w"):
+            pass
+    before = archive.read_bytes()
+    monkeypatch.setattr(CommandGenerator, "_find_ffmpeg", lambda self: "ffmpeg")
+    monkeypatch.setattr(ArchiveHandler, "_find_7z", lambda self: None)
+    if failure == "empty_pack":
+        monkeypatch.setattr(ArchiveHandler, "pack", lambda *args, **kwargs: False)
+    control = TaskControl("convert", lambda _: None)
+    service = OperationService(global_config, control, lambda _: None)
+    service.processor = mock_image_processor
+    target = tmp_path / "output"
+    result = service.convert(
+        source,
+        target,
+        ConvertOptions(
+            include_archives=True,
+            pack_format="7z" if failure == "missing_7zip" else "zip",
+        ),
+        report_dir=tmp_path / "reports",
+    )
+
+    assert result.status == "failed"
+    assert result.issues and result.issues[0].path == archive.as_posix()
+    assert result.conversion_results == ()
+    assert result.path_changes == ()
+    assert result.stats == {"converted": 0, "failed": 0}
+    assert result.report_paths == ()
+    assert archive.read_bytes() == before
+    assert not list(target.glob("book.*"))

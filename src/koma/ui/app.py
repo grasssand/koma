@@ -1,5 +1,6 @@
 """Fusion 主窗口与安全退出。"""
 
+import logging
 import sys
 
 from PySide6.QtCore import QSize, Qt, QTimer
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from koma.config import ConfigManager, GlobalConfig
+from koma.core.upscale.models import ModelStore
 from koma.ui.icons import icon as feature_icon
 from koma.ui.pages.bind import BindPage
 from koma.ui.pages.convert import ConvertPage
@@ -30,12 +32,14 @@ from koma.ui.pages.dedupe import DedupePage
 from koma.ui.pages.rename import RenamePage
 from koma.ui.pages.scan import ScanPage
 from koma.ui.pages.settings import SettingsPage
+from koma.ui.pages.upscale import UpscalePage
 from koma.ui.pages.workflow import WorkflowPage
 from koma.ui.platform import initialize_application, set_process_identity
 from koma.ui.preview import has_pending_previews
 from koma.ui.review import ReviewDialog
 from koma.ui.tasks import TaskManager
 from koma.ui.theme import apply_theme
+from koma.ui.upscale import ModelManagerDialog
 from koma.ui.widgets import (
     LogView,
     StatusLabel,
@@ -52,10 +56,12 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(QApplication.windowIcon())
         self.config = config
         self.config_manager = manager
-        self.setWindowTitle("Koma 1.6.0")
+        self.setWindowTitle("Koma")
         self.resize(config.app.width, config.app.height)
         self.setMinimumSize(900, 640)
         self.tasks = TaskManager(self)
+        self.model_store = ModelStore(config.config_dir)
+        self._model_manager_dialog: ModelManagerDialog | None = None
         self._exit_requested = False
         self._thread_stopped = False
         self.reviews = {}
@@ -76,6 +82,12 @@ class MainWindow(QMainWindow):
         self.workflow = WorkflowPage(config, self.tasks)
         self.scan = ScanPage(config, self.tasks)
         self.rename = RenamePage(config, self.tasks)
+        self.upscale = UpscalePage(
+            config,
+            self.tasks,
+            self.model_store,
+            manager_opener=self._open_model_manager,
+        )
         self.convert = ConvertPage(config, self.tasks)
         self.dedupe = DedupePage(config, self.tasks)
         self.bind = BindPage(config, self.tasks)
@@ -84,11 +96,16 @@ class MainWindow(QMainWindow):
             ("扫描清理", self.scan, "scan_clean"),
             ("重命名", self.rename, "rename"),
             ("格式转换", self.convert, "convert"),
+            ("高清放大", self.upscale, "upscale"),
             ("归档查重", self.dedupe, "dedupe"),
             ("合集装订", self.bind, "bind"),
         ):
             self.add_page(title, page, icon)
-        self.settings = SettingsPage(config, self.tasks, manager)
+        self.settings = SettingsPage(
+            config, self.tasks, manager, upscale_devices=self.upscale.device.choices
+        )
+        self.settings.upscale_preferences_saved.connect(self.upscale.load_preferences)
+        self.settings.model_manager_requested.connect(self._open_model_manager)
         settings_index = self.stack.addWidget(self.settings)
         navigation_panel = QWidget()
         navigation_layout = QVBoxLayout(navigation_panel)
@@ -124,6 +141,7 @@ class MainWindow(QMainWindow):
         task_layout = QVBoxLayout(task_panel)
         task_layout.setContentsMargins(0, 0, 0, 0)
         self.task_list = QTreeWidget()
+        self.task_list.setRootIsDecorated(False)
         self.task_list.setHeaderLabels(
             ["任务", "状态", "开始时间", "结束时间", "运行时间", "当前节点 / 文件"]
         )
@@ -146,16 +164,17 @@ class MainWindow(QMainWindow):
         self.dock.setWidget(dock_body)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.dock)
         self.dock.visibilityChanged.connect(self._dock_visibility_changed)
-        self.dock.setFeatures(
-            QDockWidget.DockWidgetFeature.DockWidgetMovable
-            | QDockWidget.DockWidgetFeature.DockWidgetFloatable
-        )
+        self.dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable)
         self.dock.setMinimumHeight(150)
         self.task_elapsed_timer = QTimer(self)
         self.task_elapsed_timer.setInterval(1000)
         self.task_elapsed_timer.timeout.connect(self._refresh_tasks)
         self.task_elapsed_timer.start()
+        self._previous_logger_level = logger.level
+        if logger.getEffectiveLevel() > logging.INFO:
+            logger.setLevel(logging.INFO)
         self.log_handler = ThreadSafeLogHandler(self.log.queue)
+        self.log_handler.setLevel(logging.INFO)
         logger.addHandler(self.log_handler)
         self.progress = QProgressBar()
         self.progress.setMaximumWidth(240)
@@ -177,7 +196,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.settings.check_startup_update)
 
     def add_page(self, title, page, icon):
-        if isinstance(page, (WorkflowPage, RenamePage, ConvertPage)):
+        if isinstance(page, (WorkflowPage, RenamePage, ConvertPage, UpscalePage)):
             self.stack.addWidget(page)
         else:
             scroll = QScrollArea()
@@ -187,8 +206,26 @@ class MainWindow(QMainWindow):
         self.navigation.addItem(title)
         self.navigation.item(self.navigation.count() - 1).setIcon(feature_icon(icon))
 
+    def _open_model_manager(self) -> None:
+        dialog = self._model_manager_dialog
+        if dialog is None:
+            dialog = ModelManagerDialog(
+                self.model_store,
+                self.tasks,
+                self._model_resources_changed,
+                self,
+            )
+            self._model_manager_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _model_resources_changed(self) -> None:
+        self.upscale.model_changed()
+
     def _show_settings(self, index: int) -> None:
         self.navigation.setCurrentRow(-1)
+        self.settings.refresh_upscale_preferences()
         self.stack.setCurrentIndex(index)
 
     def _show_main_page(self, row: int) -> None:
@@ -209,6 +246,8 @@ class MainWindow(QMainWindow):
             for index in range(self.task_list.topLevelItemCount())
         }
         for task_id, record in self.tasks.records.items():
+            if not record.show_in_tasks:
+                continue
             item = existing.get(task_id)
             if item is None:
                 item = QTreeWidgetItem()
@@ -231,6 +270,8 @@ class MainWindow(QMainWindow):
         self.log_toggle.setText("隐藏日志" if visible else "显示日志")
 
     def _event(self, event):
+        if not self.tasks.records[event.task_id].show_in_tasks:
+            return
         self.task_status.setText(event.message)
         if event.kind == "state":
             if event.payload in {"running", "cancelling"}:
@@ -293,8 +334,10 @@ class MainWindow(QMainWindow):
                 self.task_status.setText("等待图片解码安全结束")
                 QTimer.singleShot(25, self.close)
                 return
+            self.upscale.close_sessions()
             logger.removeHandler(self.log_handler)
             self.log_handler.close()
+            logger.setLevel(self._previous_logger_level)
             event.accept()
             return
         event.ignore()
@@ -302,7 +345,7 @@ class MainWindow(QMainWindow):
             box = QMessageBox(self)
             box.setWindowTitle("任务尚未安全结束")
             box.setText(
-                "取消可能等待当前 FFmpeg/复制完成；不会强制中止或丢弃工作线程。"
+                "取消可能等待当前图片推理、FFmpeg 或复制完成；不会强制中止工作线程。"
             )
             wait_button = box.addButton(
                 "等待完成后退出", QMessageBox.ButtonRole.AcceptRole
@@ -335,6 +378,7 @@ class MainWindow(QMainWindow):
             self._exit_requested = False
             return
         self._exit_requested = True
+        self.upscale.prepare_shutdown()
         self.tasks.shutdown()
 
     def _shutdown_finished(self):

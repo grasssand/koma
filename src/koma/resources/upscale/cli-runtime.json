@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "revision": "v0.11.0-runtime-2",
+  "source_url": "https://github.com/the-database/MangaJaNaiCLI/tree/v0.11.0",
+  "inference_source_url": "https://github.com/the-database/animejanai-inference/tree/runtime-2",
+  "assets": [
+    {
+      "url": "https://github.com/the-database/MangaJaNaiCLI/releases/download/v0.11.0/mangajanai-windows-x64.zip",
+      "size_bytes": 84254436,
+      "sha256": "bb71182e7988977d0bc284f9b3694eaf05ea8edc747021c0b92b2af00db57858",
+      "format": "zip",
+      "files": [
+        {"path": "mangajanai.exe", "size_bytes": 22498304, "sha256": "b463d56cdd4a270ba49370d63f091e5aa7f1a533a8ebec938c7e726e965f33cc", "role": "runtime"},
+        {"path": "aji.dll", "size_bytes": 176640, "sha256": "20b439b2a1181fa5ae60d747c1b90ab356c9883a762ddd42523db55160d7e078", "role": "runtime"},
+        {"path": "aji_dml.dll", "size_bytes": 333312, "sha256": "a101ed5dd53d08fe22e23f86f4769dd90ae2e877bf3e78f755d3cf78ecbeca6a", "role": "runtime"},
+        {"path": "concrt140.dll", "size_bytes": 368064, "sha256": "8efda0374a4b4df975feeefbea3d86cafdd36802a0144c3d261295bd268071c7", "role": "runtime"},
+        {"path": "msvcp140_1.dll", "size_bytes": 35696, "sha256": "1c6522f4d005539109aa040f063659704bfda94a224142f50942573cfbcf7ec9", "role": "runtime"},
+        {"path": "msvcp140_2.dll", "size_bytes": 271800, "sha256": "56318c983acc3914f8523be61f6b1f1c91e6c1ae4b6c531169882aa59baaec6b", "role": "runtime"},
+        {"path": "msvcp140_atomic_wait.dll", "size_bytes": 58736, "sha256": "8b10c6bd4c3c427ce7c8be96ef0fef0f8187bc236962be62a03caef834b37dcd", "role": "runtime"},
+        {"path": "msvcp140_codecvt_ids.dll", "size_bytes": 31080, "sha256": "695dbb4921cc1536429d238488cbee73581357a2fa05bb5c87b0f6ae48efcaca", "role": "runtime"},
+        {"path": "msvcp140.dll", "size_bytes": 652136, "sha256": "59d325227321d52b9a523ea401ce6787a5d59f78229a0ff3a6f124e5d3445685", "role": "runtime"},
+        {"path": "vccorlib140.dll", "size_bytes": 351600, "sha256": "d247b63cf9b93a5769b5ac205e10fe29029c8ddce1b800159dc6061a36a1c149", "role": "runtime"},
+        {"path": "vcruntime140_1.dll", "size_bytes": 50544, "sha256": "a14b4a42a2c6df04d6d53a8340816023d953406f7f3d94996c7cab30c414ff63", "role": "runtime"},
+        {"path": "vcruntime140_threads.dll", "size_bytes": 38840, "sha256": "44a0a0b925242699f2b31bf40a43b54ab3513584dfe7869521d1983e40ea1f06", "role": "runtime"},
+        {"path": "vcruntime140.dll", "size_bytes": 176488, "sha256": "eb1ee979bf02324712346e5bdbfc59c785388bc50d18cc2688aae4b0734915a0", "role": "runtime"}
+      ]
+    },
+    {
+      "url": "https://github.com/the-database/animejanai-inference/releases/download/runtime-2/dml-runtime-windows-x64.7z",
+      "size_bytes": 13056557,
+      "sha256": "c53692042bdaca616044834b87f9c126634f0e397c12dc7b4c0709917de1e3d4",
+      "format": "7z",
+      "files": [
+        {"path": "DirectML.dll", "size_bytes": 18527776, "sha256": "9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1", "role": "runtime"},
+        {"path": "DirectML_LICENSE.txt", "size_bytes": 10439, "sha256": "a05138e3a085ff60a44881eedfa58dccb03ecc1d7b1f6ae888418e8c2fec4b8d", "role": "license"},
+        {"path": "onnxruntime.dll", "size_bytes": 17328152, "sha256": "e7eedec6a6f26dc39dc948276a75ef6d2bee3fff944d874ceed0bbd3b97bff40", "role": "runtime"}
+      ]
+    }
+  ]
+}

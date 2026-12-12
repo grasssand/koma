@@ -3,7 +3,7 @@ import os
 import re
 import sys
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -96,6 +96,16 @@ enable_archive_scan = {scanner_enable_archive_str}
 # 二维码白名单 (包含这些域名的二维码不视为广告)
 qr_whitelist = {scanner_qr}
 
+[upscaler]
+# 黑白页模型
+bw_model = {upscaler_bw_model}
+# 彩色页模型与网络
+color_model = {upscaler_color_model}
+color_network = {upscaler_color_network}
+# 放大倍率，仅支持 2 或 4
+scale = {upscaler.scale}
+# 运行设备：auto、cpu 或已选择 GPU 的稳定标识
+device = {upscaler_device}
 """
 
 
@@ -308,6 +318,54 @@ class ScannerConfig:
     )
 
 
+_UPSCALE_CHOICES = {
+    "bw_model": ("mangajanai", "realcugan", "waifu2x", "none"),
+    "color_model": (
+        "illustrationjanai-denoise",
+        "illustrationjanai-detail",
+        "realcugan",
+        "waifu2x",
+        "none",
+    ),
+    "color_network": ("", "fdat_m", "span_s", "fdat_xl"),
+    "scale": (2, 4),
+}
+
+
+def is_upscale_device(value: object) -> bool:
+    """校验设备偏好格式，不依赖当前硬件或后端是否可用。"""
+    return type(value) is str and (
+        value in {"auto", "cpu"} or re.fullmatch(r"gpu:[0-9a-f]{32}", value) is not None
+    )
+
+
+def _valid_upscale_value(name: str, value: object) -> bool:
+    if name == "device":
+        return is_upscale_device(value)
+    choices = _UPSCALE_CHOICES[name]
+    return type(value) is type(choices[0]) and value in choices
+
+
+@dataclass
+class UpscaleConfig:
+    bw_model: str = "mangajanai"
+    color_model: str = "illustrationjanai-denoise"
+    scale: int = 2
+    color_network: str = "fdat_m"
+    device: str = "auto"
+
+    def __post_init__(self):
+        for config_field in fields(self):
+            name = config_field.name
+            if not _valid_upscale_value(name, getattr(self, name)):
+                logger.warning(
+                    "高清化设置 upscaler.%s 无效，恢复默认值 %r",
+                    name,
+                    config_field.default,
+                )
+                setattr(self, name, config_field.default)
+
+
 @dataclass
 class GlobalConfig:
     """根配置对象"""
@@ -317,6 +375,7 @@ class GlobalConfig:
     deduplicator: DeduplicatorConfig = field(default_factory=DeduplicatorConfig)
     extensions: ExtensionsConfig = field(default_factory=ExtensionsConfig)
     scanner: ScannerConfig = field(default_factory=ScannerConfig)
+    upscaler: UpscaleConfig = field(default_factory=UpscaleConfig)
     config_dir: Path = field(default_factory=Path)
 
     def __post_init__(self) -> None:
@@ -433,6 +492,14 @@ class ConfigManager:
                 raw_data = tomllib.load(f)
 
             scanner_data = raw_data.get("scanner", {}).copy()
+            upscaler_data = raw_data.get("upscaler", {})
+            if not isinstance(upscaler_data, dict):
+                logger.warning("高清化配置 [upscaler] 必须是配置节，将使用默认值")
+                upscaler_data = {}
+            upscaler_fields = {item.name for item in fields(UpscaleConfig)}
+            for name in upscaler_data:
+                if name not in upscaler_fields:
+                    logger.warning("忽略未知高清化设置 upscaler.%s", name)
             # 迁移短期使用的新键；原有配置键优先，保存时统一恢复原名。
             if "include_archives" in scanner_data:
                 scanner_data.setdefault(
@@ -447,6 +514,13 @@ class ConfigManager:
                 deduplicator=DeduplicatorConfig(**raw_data.get("deduplicator", {})),
                 extensions=ExtensionsConfig(**extension_data),
                 scanner=ScannerConfig(**scanner_data),
+                upscaler=UpscaleConfig(
+                    **{
+                        name: value
+                        for name, value in upscaler_data.items()
+                        if name in upscaler_fields
+                    }
+                ),
                 config_dir=self.config_path.parent,
             )
             return cfg
@@ -487,6 +561,16 @@ class ConfigManager:
         }:
             raise ValueError("WebP 预设无效")
 
+        for config_field in fields(cfg.upscaler):
+            name = config_field.name
+            if not _valid_upscale_value(name, getattr(cfg.upscaler, name)):
+                allowed = (
+                    "auto、cpu 或 gpu: 后接 32 位小写十六进制标识"
+                    if name == "device"
+                    else "、".join(str(choice) for choice in _UPSCALE_CHOICES[name])
+                )
+                raise ValueError(f"高清化设置 upscaler.{name} 无效，允许值：{allowed}")
+
         def fmt_list(items) -> str:
             quoted = [_toml_string(x) for x in sorted(items)]
             return "[\n    " + ",\n    ".join(quoted) + "\n]"
@@ -519,6 +603,11 @@ class ConfigManager:
             ext_document=fmt_list(cfg.extensions.document),
             ext_misc=fmt_list(cfg.extensions.misc_whitelist),
             scanner_qr=fmt_list(cfg.scanner.qr_whitelist),
+            upscaler=cfg.upscaler,
+            upscaler_bw_model=_toml_string(cfg.upscaler.bw_model),
+            upscaler_color_model=_toml_string(cfg.upscaler.color_model),
+            upscaler_color_network=_toml_string(cfg.upscaler.color_network),
+            upscaler_device=_toml_string(cfg.upscaler.device),
         )
         # 确保配置结构有效后再原位写入。
         tomllib.loads(content)

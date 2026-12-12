@@ -41,6 +41,18 @@ class ConvertOptions:
 
 
 @dataclass
+class UpscaleOptions:
+    bw_model: str = "mangajanai"
+    color_model: str = "illustrationjanai-denoise"
+    color_network: str = "fdat_m"
+    scale: int = 2
+    include_archives: bool = True
+    pack_format: str = "zip"
+    preserve_whitelist: bool = True
+    export_csv: bool = True
+
+
+@dataclass
 class DedupeOptions:
     mode: str = "filename"
     threshold: int = 85
@@ -100,6 +112,25 @@ def validate_options(options: object, *, check_paths: bool = True) -> None:
             validate_prefix(extension)
             if not extension or extension[-1] in ". ":
                 raise ValueError("custom_ext: 无效的扩展名")
+    if isinstance(options, UpscaleOptions):
+        if options.bw_model not in {"mangajanai", "realcugan", "waifu2x", "none"}:
+            raise ValueError("bw_model: 不支持的黑白页模型")
+        if options.color_model not in {
+            "illustrationjanai-denoise",
+            "illustrationjanai-detail",
+            "realcugan",
+            "waifu2x",
+            "none",
+        }:
+            raise ValueError("color_model: 不支持的彩色页模型")
+        if options.color_network not in {"", "fdat_m", "span_s", "fdat_xl"}:
+            raise ValueError("color_network: 不支持的网络")
+        if options.scale not in {2, 4}:
+            raise ValueError("scale: 倍率必须是 2 或 4")
+        if options.pack_format not in ARCHIVE_OUTPUT_FORMATS:
+            raise ValueError("pack_format: 不支持的归档格式")
+        if options.bw_model == options.color_model == "none":
+            raise ValueError("至少启用一类页面的高清化")
     if isinstance(options, DedupeOptions):
         if options.mode not in {"filename", "cover"} or options.policy not in {
             "manual",

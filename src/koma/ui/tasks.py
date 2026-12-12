@@ -37,6 +37,7 @@ class TaskRecord:
     finished_at: datetime | None = None
     started_monotonic: float | None = None
     finished_monotonic: float | None = None
+    show_in_tasks: bool = False
 
     @property
     def elapsed_seconds(self) -> int:
@@ -57,8 +58,8 @@ class _Worker(QObject):
         try:
             record.control.checkpoint()
             result = record.work(record.control, self.event.emit)
-            # 工作流 commit 后的成功不被晚到取消降级。
-            if not isinstance(result, RunResult):
+            # 整批已发布的结果不因晚到取消降级；提交前仍由操作内检查点取消。
+            if not isinstance(result, RunResult) and not result.published_paths:
                 record.control.checkpoint()
         except TaskCancelled:
             committed = record.control.results
@@ -109,12 +110,14 @@ class TaskManager(QObject):
         self._thread.finished.connect(self.shutdown_finished)
         self._thread.start()
 
-    def submit(self, work: Work, *, title: str = "文件任务") -> str:
+    def submit(
+        self, work: Work, *, title: str = "文件任务", show_in_tasks: bool = False
+    ) -> str:
         if self._closing:
             raise RuntimeError("应用正在退出，不能提交新任务")
         task_id = uuid.uuid4().hex
         control = TaskControl(task_id, self._worker.event.emit)
-        record = TaskRecord(task_id, work, control, title)
+        record = TaskRecord(task_id, work, control, title, show_in_tasks=show_in_tasks)
         self.records[task_id] = record
         self._queue.append(task_id)
         self._state(record, "queued", "已排队")

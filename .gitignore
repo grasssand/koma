@@ -23,6 +23,7 @@ src/koma/resources/7z/
 custom_ads/
 data/
 logs/
+models/
 workflows/
 config.toml
 HANDOFF.md

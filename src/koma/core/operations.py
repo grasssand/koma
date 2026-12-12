@@ -31,6 +31,7 @@ from koma.core.operation_models import (
     ConvertOptions,
     DedupeOptions,
     RenameOptions,
+    UpscaleOptions,
     validate_options,
 )
 from koma.core.renamer import RenameBatchError, Renamer
@@ -102,6 +103,28 @@ class OperationService:
     def _finish(self, result: OperationResult) -> OperationResult:
         self.control.results.append(result)
         return result
+
+    def upscale(
+        self,
+        source: Path,
+        target: Path,
+        options: UpscaleOptions,
+        *,
+        report_dir: Path | None = None,
+    ) -> OperationResult:
+        """独立工具与工作流共用逐页输出、归档校验和来源只读契约。"""
+        from koma.core.upscale.processor import UpscaleProcessor
+
+        return self._finish(
+            UpscaleProcessor(self.config).run(
+                source,
+                target,
+                copy.deepcopy(options),
+                control=self.control,
+                emit=self.emit,
+                report_dir=report_dir,
+            )
+        )
 
     def analyze_clean(
         self,

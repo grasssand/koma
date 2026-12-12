@@ -1,0 +1,519 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "id": "mangajanai",
+      "revision": "1.0.0",
+      "display_name": "MangaJaNai V1",
+      "runtime": "onnx",
+      "scales": [
+        2,
+        4
+      ],
+      "platforms": [
+        "win32-amd64"
+      ],
+      "license": {
+        "id": "CC-BY-NC-SA-4.0",
+        "source": "https://github.com/the-database/MangaJaNai/tree/1.0.0",
+        "file": "mangajanai-1.0.0-LICENSE.txt"
+      },
+      "assets": [
+        {
+          "url": "https://github.com/the-database/MangaJaNai/releases/download/1.0.0/MangaJaNai_V1_ONNX_fp16.7z",
+          "size_bytes": 421712283,
+          "sha256": "2c3809d712e3e96d107e2a59802186c284fac49d91a211435c8c896432ba27ab",
+          "format": "7z",
+          "files": [
+            {
+              "path": "2x_MangaJaNai_1200p_V1_ESRGAN_70k_fp16.onnx",
+              "size_bytes": 33838648,
+              "sha256": "4dd1d4a17a7c91414b3c9ac3b1dc724c5d7fbaf413b457ca6fcdf3aa18a3241e",
+              "role": "weight"
+            },
+            {
+              "path": "2x_MangaJaNai_1300p_V1_ESRGAN_75k_fp16.onnx",
+              "size_bytes": 33838648,
+              "sha256": "fcb1e5a0b85796f412f55f17b2168f0217e6f8d2e62534b418fab8fdf31c240a",
+              "role": "weight"
+            },
+            {
+              "path": "2x_MangaJaNai_1400p_V1_ESRGAN_70k_fp16.onnx",
+              "size_bytes": 33838648,
+              "sha256": "22a72d1afde7005cafa36bbc7e337075ec4182385b1b51ffb0ddabcd51b2354a",
+              "role": "weight"
+            },
+            {
+              "path": "2x_MangaJaNai_1500p_V1_ESRGAN_90k_fp16.onnx",
+              "size_bytes": 33838648,
+              "sha256": "f9e153c5d485174870d6190a346bf8cfa2a3130d4fb2e71214879097f737d9df",
+              "role": "weight"
+            },
+            {
+              "path": "2x_MangaJaNai_1600p_V1_ESRGAN_90k_fp16.onnx",
+              "size_bytes": 33838648,
+              "sha256": "f06bb093a7c69517baf0b60c90a5fa7fbf2c93183e56d3829716e82534ccd78b",
+              "role": "weight"
+            },
+            {
+              "path": "2x_MangaJaNai_1920p_V1_ESRGAN_70k_fp16.onnx",
+              "size_bytes": 33838648,
+              "sha256": "3f9ef3c21c9bf0c44e6521a1f911d8b7ff7b47a72af0ab1012ef3ccc3042bcff",
+              "role": "weight"
+            },
+            {
+              "path": "2x_MangaJaNai_2048p_V1_ESRGAN_95k_fp16.onnx",
+              "size_bytes": 33838648,
+              "sha256": "fe45cce48c2d5d9538a5801ed4566b75cc8eaf9f6ce7fdfd10f9ba2cc5388a49",
+              "role": "weight"
+            },
+            {
+              "path": "4x_MangaJaNai_1200p_V1_ESRGAN_70k_fp16.onnx",
+              "size_bytes": 34050873,
+              "sha256": "e2f4bf91be6555104377c9c5b7996b85a0037a763ebe2878394f349ae723c0fb",
+              "role": "weight"
+            },
+            {
+              "path": "4x_MangaJaNai_1300p_V1_ESRGAN_75k_fp16.onnx",
+              "size_bytes": 34050873,
+              "sha256": "5c8b5f4f65ac27acbfbef19a72b11b4a7e07d3d6d636d2aed15f312971edfb2e",
+              "role": "weight"
+            },
+            {
+              "path": "4x_MangaJaNai_1400p_V1_ESRGAN_105k_fp16.onnx",
+              "size_bytes": 34050873,
+              "sha256": "afcaa9d2f8bd0fdb1bc7420bc9a14c69a38066874b20546f2c5507ab3d7e2d62",
+              "role": "weight"
+            },
+            {
+              "path": "4x_MangaJaNai_1500p_V1_ESRGAN_105k_fp16.onnx",
+              "size_bytes": 34050873,
+              "sha256": "e971db885c0ffbde1ba577c4f46e3df239981f55488377e0ee45f4ee88f4aaa1",
+              "role": "weight"
+            },
+            {
+              "path": "4x_MangaJaNai_1600p_V1_ESRGAN_70k_fp16.onnx",
+              "size_bytes": 34050873,
+              "sha256": "e3c1e31818d0b928779170fa7a15615b0e22e86d89e1fff5f576e04f0a50dc36",
+              "role": "weight"
+            },
+            {
+              "path": "4x_MangaJaNai_1920p_V1_ESRGAN_105k_fp16.onnx",
+              "size_bytes": 34050873,
+              "sha256": "738cdf38bb8a3c5f68967b1f4858712e95a14e42475756f5ad1ccd5979eb6e59",
+              "role": "weight"
+            },
+            {
+              "path": "4x_MangaJaNai_2048p_V1_ESRGAN_70k_fp16.onnx",
+              "size_bytes": 34050873,
+              "sha256": "83cb47eafc689c7591e248b575b3af47f4396936296014934256898f81e483a7",
+              "role": "weight"
+            }
+          ]
+        }
+      ],
+      "weights": [
+        {
+          "id": "2x_MangaJaNai_1200p_V1_ESRGAN_70k_fp16.onnx",
+          "path": "2x_MangaJaNai_1200p_V1_ESRGAN_70k_fp16.onnx",
+          "scale": 2,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1250
+        },
+        {
+          "id": "2x_MangaJaNai_1300p_V1_ESRGAN_75k_fp16.onnx",
+          "path": "2x_MangaJaNai_1300p_V1_ESRGAN_75k_fp16.onnx",
+          "scale": 2,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1350
+        },
+        {
+          "id": "2x_MangaJaNai_1400p_V1_ESRGAN_70k_fp16.onnx",
+          "path": "2x_MangaJaNai_1400p_V1_ESRGAN_70k_fp16.onnx",
+          "scale": 2,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1450
+        },
+        {
+          "id": "2x_MangaJaNai_1500p_V1_ESRGAN_90k_fp16.onnx",
+          "path": "2x_MangaJaNai_1500p_V1_ESRGAN_90k_fp16.onnx",
+          "scale": 2,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1550
+        },
+        {
+          "id": "2x_MangaJaNai_1600p_V1_ESRGAN_90k_fp16.onnx",
+          "path": "2x_MangaJaNai_1600p_V1_ESRGAN_90k_fp16.onnx",
+          "scale": 2,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1760
+        },
+        {
+          "id": "2x_MangaJaNai_1920p_V1_ESRGAN_70k_fp16.onnx",
+          "path": "2x_MangaJaNai_1920p_V1_ESRGAN_70k_fp16.onnx",
+          "scale": 2,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1984
+        },
+        {
+          "id": "2x_MangaJaNai_2048p_V1_ESRGAN_95k_fp16.onnx",
+          "path": "2x_MangaJaNai_2048p_V1_ESRGAN_95k_fp16.onnx",
+          "scale": 2,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": null
+        },
+        {
+          "id": "4x_MangaJaNai_1200p_V1_ESRGAN_70k_fp16.onnx",
+          "path": "4x_MangaJaNai_1200p_V1_ESRGAN_70k_fp16.onnx",
+          "scale": 4,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1250
+        },
+        {
+          "id": "4x_MangaJaNai_1300p_V1_ESRGAN_75k_fp16.onnx",
+          "path": "4x_MangaJaNai_1300p_V1_ESRGAN_75k_fp16.onnx",
+          "scale": 4,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1350
+        },
+        {
+          "id": "4x_MangaJaNai_1400p_V1_ESRGAN_105k_fp16.onnx",
+          "path": "4x_MangaJaNai_1400p_V1_ESRGAN_105k_fp16.onnx",
+          "scale": 4,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1450
+        },
+        {
+          "id": "4x_MangaJaNai_1500p_V1_ESRGAN_105k_fp16.onnx",
+          "path": "4x_MangaJaNai_1500p_V1_ESRGAN_105k_fp16.onnx",
+          "scale": 4,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1550
+        },
+        {
+          "id": "4x_MangaJaNai_1600p_V1_ESRGAN_70k_fp16.onnx",
+          "path": "4x_MangaJaNai_1600p_V1_ESRGAN_70k_fp16.onnx",
+          "scale": 4,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1760
+        },
+        {
+          "id": "4x_MangaJaNai_1920p_V1_ESRGAN_105k_fp16.onnx",
+          "path": "4x_MangaJaNai_1920p_V1_ESRGAN_105k_fp16.onnx",
+          "scale": 4,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": 1984
+        },
+        {
+          "id": "4x_MangaJaNai_2048p_V1_ESRGAN_70k_fp16.onnx",
+          "path": "4x_MangaJaNai_2048p_V1_ESRGAN_70k_fp16.onnx",
+          "scale": 4,
+          "dtype": "float16",
+          "input_multiple": 2,
+          "height_max": null
+        }
+      ],
+      "description": "适合黑白漫画，侧重线条、文字和网点的放大。长条图、跨页或特殊画风建议先预览，效果会随原图而变化。",
+      "project_url": "https://github.com/the-database/MangaJaNai"
+    },
+    {
+      "id": "illustrationjanai-denoise",
+      "revision": "3.0.0",
+      "display_name": "IllustrationJaNai V3 denoise",
+      "package_id": "illustrationjanai",
+      "package_name": "IllustrationJaNai V3",
+      "runtime": "onnx",
+      "scales": [
+        2,
+        4
+      ],
+      "platforms": [
+        "win32-amd64"
+      ],
+      "license": {
+        "id": "CC-BY-NC-4.0",
+        "source": "https://github.com/the-database/MangaJaNai/tree/3.0.0",
+        "file": "illustrationjanai-3.0.0-LICENSE.txt"
+      },
+      "assets": [
+        {
+          "url": "https://github.com/the-database/MangaJaNai/releases/download/3.0.0/IllustrationJaNai_V3_ONNX_fp16.7z",
+          "size_bytes": 112554037,
+          "sha256": "bd7db0632b37b95b06410e99f95347980010b2ccc54730e2d68501f25bae898c",
+          "format": "7z",
+          "files": [
+            {"path": "2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16.onnx", "size_bytes": 852236, "sha256": "732cad426902ba3542e24c2fced545b0deca7dc663ccc2b19f35155a074bcd73", "role": "weight"},
+            {"path": "2x_IllustrationJaNai_V3denoise_FDAT_M_unshuffle_30k_fp16.onnx", "size_bytes": 8750552, "sha256": "6ddd207c5398287447800583172892d4881825e94b34b00953b8096a244c7d6e", "role": "weight"},
+            {"path": "4x_IllustrationJaNai_V3denoise_FDAT_M_47k_fp16.onnx", "size_bytes": 8726455, "sha256": "25ce1b78dc4366b5fe08b644d097c7feb0a2bd1f3960048421b54169ef82336e", "role": "weight"},
+            {"path": "4x_IllustrationJaNai_V3denoise_FDAT_XL_32k_fp16.onnx", "size_bytes": 47878803, "sha256": "0a7027f34fbfb2797a4f0760df6401988d43473b08eff9029c03008fe113c421", "role": "weight"}
+          ]
+        }
+      ],
+      "weights": [
+        {"id": "2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16.onnx", "path": "2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16.onnx", "scale": 2, "dtype": "float16", "input_multiple": 1, "minimum_input": 1, "network": "span_s"},
+        {"id": "2x_IllustrationJaNai_V3denoise_FDAT_M_unshuffle_30k_fp16.onnx", "path": "2x_IllustrationJaNai_V3denoise_FDAT_M_unshuffle_30k_fp16.onnx", "scale": 2, "dtype": "float16", "input_multiple": 16, "minimum_input": 16, "network": "fdat_m"},
+        {"id": "4x_IllustrationJaNai_V3denoise_FDAT_M_47k_fp16.onnx", "path": "4x_IllustrationJaNai_V3denoise_FDAT_M_47k_fp16.onnx", "scale": 4, "dtype": "float16", "input_multiple": 8, "minimum_input": 8, "network": "fdat_m"},
+        {"id": "4x_IllustrationJaNai_V3denoise_FDAT_XL_32k_fp16.onnx", "path": "4x_IllustrationJaNai_V3denoise_FDAT_XL_32k_fp16.onnx", "scale": 4, "dtype": "float16", "input_multiple": 8, "minimum_input": 8, "network": "fdat_xl"}
+      ],
+      "description": "适合彩色插画和漫画彩页，去噪版侧重减轻噪点与网纹，画面可能更干净，也可能损失细小纹理。",
+      "project_url": "https://github.com/the-database/MangaJaNai"
+    },
+    {
+      "id": "illustrationjanai-detail",
+      "revision": "3.0.0",
+      "display_name": "IllustrationJaNai V3 detail",
+      "package_id": "illustrationjanai",
+      "package_name": "IllustrationJaNai V3",
+      "runtime": "onnx",
+      "scales": [2, 4],
+      "platforms": ["win32-amd64"],
+      "license": {"id": "CC-BY-NC-4.0", "source": "https://github.com/the-database/MangaJaNai/tree/3.0.0", "file": "illustrationjanai-3.0.0-LICENSE.txt"},
+      "assets": [
+        {
+          "url": "https://github.com/the-database/MangaJaNai/releases/download/3.0.0/IllustrationJaNai_V3_ONNX_fp16.7z",
+          "size_bytes": 112554037,
+          "sha256": "bd7db0632b37b95b06410e99f95347980010b2ccc54730e2d68501f25bae898c",
+          "format": "7z",
+          "files": [
+            {"path": "2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.onnx", "size_bytes": 852236, "sha256": "5a6a6ce471d2c5a1e6aa0eb62dcec26f32a70250d093b886d2bb0af368f0cfbe", "role": "weight"},
+            {"path": "2x_IllustrationJaNai_V3detail_FDAT_M_unshuffle_40k_fp16.onnx", "size_bytes": 8750552, "sha256": "7d4309efb7d7c32e5df36b1b018b92269a83f81e5dbf7b47e8611957091cfb5d", "role": "weight"},
+            {"path": "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.onnx", "size_bytes": 8726455, "sha256": "3d4ceeccca093097f0b73089d968d0929fddb11f5d1ad843b7a90c18f92b3ce7", "role": "weight"},
+            {"path": "4x_IllustrationJaNai_V3detail_FDAT_XL_27k_fp16.onnx", "size_bytes": 47878803, "sha256": "32a85960b81bee3a1d21e2b181b01be6914aa58c2a87d029ae942ca169c8f1d4", "role": "weight"}
+          ]
+        }
+      ],
+      "weights": [
+        {"id": "2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.onnx", "path": "2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.onnx", "scale": 2, "dtype": "float16", "input_multiple": 1, "minimum_input": 1, "network": "span_s"},
+        {"id": "2x_IllustrationJaNai_V3detail_FDAT_M_unshuffle_40k_fp16.onnx", "path": "2x_IllustrationJaNai_V3detail_FDAT_M_unshuffle_40k_fp16.onnx", "scale": 2, "dtype": "float16", "input_multiple": 16, "minimum_input": 16, "network": "fdat_m"},
+        {"id": "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.onnx", "path": "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.onnx", "scale": 4, "dtype": "float16", "input_multiple": 8, "minimum_input": 8, "network": "fdat_m"},
+        {"id": "4x_IllustrationJaNai_V3detail_FDAT_XL_27k_fp16.onnx", "path": "4x_IllustrationJaNai_V3detail_FDAT_XL_27k_fp16.onnx", "scale": 4, "dtype": "float16", "input_multiple": 8, "minimum_input": 8, "network": "fdat_xl"}
+      ],
+      "description": "适合彩色插画和漫画彩页，保细节版更侧重线条与纹理，相比去噪版可能保留更多噪点。",
+      "project_url": "https://github.com/the-database/MangaJaNai"
+    },
+    {
+      "id": "realcugan",
+      "revision": "20220728",
+      "display_name": "Real-CUGAN SE",
+      "runtime": "ncnn",
+      "scales": [
+        2,
+        4
+      ],
+      "platforms": [
+        "win32-amd64"
+      ],
+      "license": {
+        "id": "MIT",
+        "source": "https://github.com/nihui/realcugan-ncnn-vulkan/tree/20220728",
+        "file": "ncnn-MIT-LICENSE.txt"
+      },
+      "assets": [
+        {
+          "url": "https://github.com/nihui/realcugan-ncnn-vulkan/releases/download/20220728/realcugan-ncnn-vulkan-20220728-windows.zip",
+          "size_bytes": 45977449,
+          "sha256": "c6e08d46c11704b1e3a1ada9ddd591cb5005f52f132136c8633ba25def400e01",
+          "format": "zip",
+          "files": [
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/LICENSE",
+              "size_bytes": 1093,
+              "sha256": "0100dda18fae09954490a58690d1ddd9355794a0a60da80609c9a8886ca587c6",
+              "role": "license"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/realcugan-ncnn-vulkan.exe",
+              "size_bytes": 6656512,
+              "sha256": "af5a36b124c993c77d0e69e42f640cdc108060874ed060d34ceef66d52c77a9d",
+              "role": "runtime"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/vcomp140.dll",
+              "size_bytes": 181680,
+              "sha256": "54fe6b087528b33c2969143d811eb62f1bd49071d37de9db0745fc079764d698",
+              "role": "runtime"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-conservative.bin",
+              "size_bytes": 2573648,
+              "sha256": "91c72c136e7ff8556323d4449c5ceeff22d9829bf8463a01137cadb8d59b84a0",
+              "role": "weight"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-conservative.param",
+              "size_bytes": 4818,
+              "sha256": "91efac7489bf249f092faa3764e3a3d1d31ef290051e39f2afd2138c98ccce30",
+              "role": "weight"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up4x-conservative.bin",
+              "size_bytes": 2818348,
+              "sha256": "1ffde324bf3444adade3e70ff4ff4eac7a4bfbf4c01b5aab4563a89e5cec16da",
+              "role": "weight"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up4x-conservative.param",
+              "size_bytes": 5078,
+              "sha256": "63e8f6a5a57acb4b7678fd928612538ae7208c836223becdb66ffb82bd2aab9b",
+              "role": "weight"
+            }
+          ]
+        }
+      ],
+      "weights": [
+        {
+          "id": "up2x-conservative.bin",
+          "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-conservative.bin",
+          "scale": 2,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "up2x-conservative.param",
+          "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-conservative.param",
+          "scale": 2,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "up4x-conservative.bin",
+          "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up4x-conservative.bin",
+          "scale": 4,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "up4x-conservative.param",
+          "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up4x-conservative.param",
+          "scale": 4,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        }
+      ],
+      "description": "适合动漫插画与漫画，侧重线条和色块的放大。当前使用保留原有噪点的模式；扫描件与复杂纹理建议先预览。",
+      "project_url": "https://github.com/nihui/realcugan-ncnn-vulkan",
+      "archive_prefix": "realcugan-ncnn-vulkan-20220728-windows",
+      "model_directory": "models-se",
+      "executable": "realcugan-ncnn-vulkan.exe"
+    },
+    {
+      "id": "waifu2x",
+      "revision": "20250915",
+      "display_name": "waifu2x CUNet",
+      "runtime": "ncnn",
+      "supports_cpu": false,
+      "scales": [
+        2,
+        4
+      ],
+      "platforms": [
+        "win32-amd64"
+      ],
+      "license": {
+        "id": "MIT",
+        "source": "https://github.com/nihui/waifu2x-ncnn-vulkan/tree/20250915",
+        "file": "ncnn-MIT-LICENSE.txt"
+      },
+      "assets": [
+        {
+          "url": "https://github.com/nihui/waifu2x-ncnn-vulkan/releases/download/20250915/waifu2x-ncnn-vulkan-20250915-windows.zip",
+          "size_bytes": 35497352,
+          "sha256": "7425be94b94e4c8f37a1e433ac0e0100c43790e2c37418f4b65d8235adfbdc87",
+          "format": "zip",
+          "files": [
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/LICENSE",
+              "size_bytes": 1093,
+              "sha256": "0100dda18fae09954490a58690d1ddd9355794a0a60da80609c9a8886ca587c6",
+              "role": "license"
+            },
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/vcomp140.dll",
+              "size_bytes": 193152,
+              "sha256": "55aba23cdcd6484fbb06f4155b8ca75adfce7a881f10afd0c49457165e677164",
+              "role": "runtime"
+            },
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/waifu2x-ncnn-vulkan.exe",
+              "size_bytes": 5094912,
+              "sha256": "7ef2efc4c54e1a963046b3a9b0aee6bca5b1487a7c907373035a10f4187a733d",
+              "role": "runtime"
+            },
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise0_model.bin",
+              "size_bytes": 2767568,
+              "sha256": "b15c356a36bcbf6fb8c2f1404ca016fd917d4e45426bcf41f7a3867022fdd7b0",
+              "role": "weight"
+            },
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise0_model.param",
+              "size_bytes": 7292,
+              "sha256": "8fda717f004e75f02e4eaf9901bd37301fa51b1f5cd80d53a466a274406595d3",
+              "role": "weight"
+            },
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/scale2.0x_model.bin",
+              "size_bytes": 2776400,
+              "sha256": "d82ed30207fd07e1c16726a9ca838ce44e6e25a105b0278c7ca681516ee0e18e",
+              "role": "weight"
+            },
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/scale2.0x_model.param",
+              "size_bytes": 7310,
+              "sha256": "9b06073e039ca93d5bd79f6bb42016cd98d5bdefa0e9761df6b22b844c39965f",
+              "role": "weight"
+            }
+          ]
+        }
+      ],
+      "weights": [
+        {
+          "id": "scale2.0x_model.bin",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/scale2.0x_model.bin",
+          "scale": 2,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "scale2.0x_model.param",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/scale2.0x_model.param",
+          "scale": 2,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "noise0_model.bin",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise0_model.bin",
+          "scale": 4,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "noise0_model.param",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise0_model.param",
+          "scale": 4,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        }
+      ],
+      "description": "适合动漫风格的插画与漫画，侧重较平滑的线条和色块。当前不额外去噪，细小纹理的表现需预览判断；需要兼容的显卡。",
+      "project_url": "https://github.com/nihui/waifu2x-ncnn-vulkan",
+      "archive_prefix": "waifu2x-ncnn-vulkan-20250915-windows",
+      "model_directory": "models-cunet",
+      "executable": "waifu2x-ncnn-vulkan.exe"
+    }
+  ]
+}

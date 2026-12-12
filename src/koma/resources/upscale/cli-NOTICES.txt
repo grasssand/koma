@@ -1,0 +1,28 @@
+按需 JaNai GPU 组件及源码位置
+
+Koma 不在发行包内包含 MangaJaNaiCLI、模型权重或用户运行目录。
+用户在模型管理点击下载安装后，从固定官方地址获取未经修改的文件。
+Koma 只安装 mangajanai.exe、aji.dll、aji_dml.dll、MSVC DLL，
+以及 DirectML runtime-2 的 onnxruntime.dll、DirectML.dll、DirectML_LICENSE.txt。
+官方 CLI ZIP 同时含有其他后端文件，这些文件不会发布到组件目录；
+不调用 setup，不另下载 CUDA、TensorRT 或 PyTorch。
+
+MangaJaNaiCLI v0.11.0：GNU General Public License v3
+许可全文：mangajanai-cli-GPL-3.0.txt
+源码及构建脚本：https://github.com/the-database/MangaJaNaiCLI/tree/v0.11.0
+源码归档：https://github.com/the-database/MangaJaNaiCLI/archive/refs/tags/v0.11.0.zip
+官方发行：https://github.com/the-database/MangaJaNaiCLI/releases/tag/v0.11.0
+
+aji / aji_dml 及固定 runtime-2 官方资源与构建脚本：
+https://github.com/the-database/animejanai-inference/tree/runtime-2
+https://github.com/the-database/animejanai-inference/releases/tag/runtime-2
+
+ONNX Runtime 1.24.4：MIT
+源码、许可与第三方声明：https://github.com/microsoft/onnxruntime/tree/v1.24.4
+DirectML 1.15.4：Microsoft DirectML 许可及第三方声明随官方包保留为
+组件目录中的 DirectML_LICENSE.txt，不以 Koma 的 MIT 协议替代。
+Microsoft Visual C++ 运行组件来自上述官方 CLI 包，适用 Microsoft 条款：
+https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/
+
+下载包与实际安装成员的固定大小及 SHA-256 见 cli-runtime.json。
+模型权重使用各自的许可，不因 CLI 为 GPL v3 而改变其使用限制。

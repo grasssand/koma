@@ -1,12 +1,17 @@
 """唯一 Qt 入口的 Lite / Full 单文件构建；依赖缺失必须在打包前失败。"""
 
 import hashlib
+import importlib.util
 import json
 import logging
 import os
+import platform
 import re
 import shutil
+import sys
 from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_dynamic_libs
 
 logger = logging.getLogger("koma.build")
 ROOT = Path(SPECPATH)
@@ -95,6 +100,13 @@ for filename in (
     "onnx/wechat_qr/sr_2026april.onnx",
     "onnx/wechat_qr/models.json",
     "onnx/wechat_qr/LICENSE",
+    "upscale/catalog.json",
+    "upscale/cli-runtime.json",
+    "upscale/mangajanai-cli-GPL-3.0.txt",
+    "upscale/cli-NOTICES.txt",
+    "upscale/mangajanai-1.0.0-LICENSE.txt",
+    "upscale/illustrationjanai-3.0.0-LICENSE.txt",
+    "upscale/ncnn-MIT-LICENSE.txt",
     "koma.ico",
     "licenses/Qt-NOTICES.txt",
     "licenses/THIRD-PARTY-NOTICES.txt",
@@ -126,7 +138,21 @@ seven_zip = find_executable("7z.exe", local_7z)
 seven_zip_dll = seven_zip.with_suffix(".dll")
 if not seven_zip_dll.is_file():
     raise RuntimeError(f"7-Zip 配套 DLL 缺失：{seven_zip_dll}")
+
+ort_spec = importlib.util.find_spec("onnxruntime")
+if ort_spec is None or not ort_spec.submodule_search_locations:
+    raise RuntimeError("构建依赖缺失：未安装唯一的 ONNX Runtime 包")
+ort_root = Path(next(iter(ort_spec.submodule_search_locations)))
+ort_binaries = collect_dynamic_libs("onnxruntime")
+if not ort_binaries:
+    raise RuntimeError(f"ONNX Runtime DLL 未收集：{ort_root}")
+if sys.platform == "win32" and platform.machine().casefold() == "amd64":
+    if not any(
+        Path(source).name.casefold() == "directml.dll" for source, _ in ort_binaries
+    ):
+        raise RuntimeError("Windows x64 构建缺少 DirectML.dll；检查互斥 ORT 依赖")
 binaries = [
+    *ort_binaries,
     (str(seven_zip), "koma/resources/7z"),
     (str(seven_zip_dll), "koma/resources/7z"),
 ]
@@ -143,7 +169,12 @@ a = Analysis(
     pathex=[str(ROOT / "src")],
     binaries=binaries,
     datas=datas,
-    hiddenimports=["PySide6.QtWidgets", "PySide6.QtNetwork", "PySide6.QtSvg"],
+    hiddenimports=[
+        "PySide6.QtWidgets",
+        "PySide6.QtNetwork",
+        "PySide6.QtSvg",
+        "onnxruntime",
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

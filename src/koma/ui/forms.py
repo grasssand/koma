@@ -3,7 +3,7 @@
 import copy
 from dataclasses import fields
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -19,13 +19,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from koma.config import ARCHIVE_OUTPUT_FORMATS
+from koma.config import ARCHIVE_OUTPUT_FORMATS, UpscaleConfig
 from koma.core.operation_models import (
     BindOptions,
     CleanOptions,
     ConvertOptions,
     DedupeOptions,
     RenameOptions,
+    UpscaleOptions,
     validate_options,
 )
 from koma.ui.widgets import PathInput
@@ -53,7 +54,13 @@ LABELS = {
     "threshold": "相似度 (80–99)",
     "policy": "查重策略",
     "items": "数据集相对输入（每行一项，空=递归自动枚举）",
+    "bw_model": "黑白页模型",
+    "color_model": "彩色页模型",
+    "color_network": "网络",
+    "scale": "放大倍率",
+    "device": "运行设备",
 }
+
 CHOICES = {
     "archive_mode": [("保留原包", "preserve"), ("展开为目录", "extract")],
     "pack_format": [(v, v) for v in ARCHIVE_OUTPUT_FORMATS],
@@ -72,6 +79,25 @@ CHOICES = {
     ],
     "mode": [("文件名", "filename"), ("封面", "cover")],
     "policy": [("手动选择", "manual"), ("仅保留最新", "keep_newest")],
+    "bw_model": [
+        ("MangaJaNai", "mangajanai"),
+        ("Real-CUGAN (SE)", "realcugan"),
+        ("waifu2x (CUNet)", "waifu2x"),
+        ("不处理", "none"),
+    ],
+    "color_model": [
+        ("IllustrationJaNai V3 denoise", "illustrationjanai-denoise"),
+        ("IllustrationJaNai V3 detail", "illustrationjanai-detail"),
+        ("Real-CUGAN (SE)", "realcugan"),
+        ("waifu2x (CUNet)", "waifu2x"),
+        ("不处理", "none"),
+    ],
+    "color_network": [
+        ("FDAT M", "fdat_m"),
+        ("SPAN S", "span_s"),
+        ("FDAT XL", "fdat_xl"),
+    ],
+    "scale": [("2×", 2), ("4×", 4)],
 }
 
 
@@ -103,6 +129,33 @@ class IntegerSlider(QWidget):
         self.slider.setValue(value)
 
 
+class UpscaleDeviceCombo(QComboBox):
+    def __init__(self, choices: tuple[tuple[str, str], ...], device: str):
+        super().__init__()
+        self.choices = choices
+        self.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.setMinimumContentsLength(18)
+        for index, (label, device_id) in enumerate(choices):
+            self.addItem(label, device_id)
+            self.setItemData(index, label, Qt.ItemDataRole.ToolTipRole)
+        self.setToolTip(
+            "CPU 可选，但部分模型可能不支持 CPU；所选 GPU 不可用时不会自动换卡。"
+        )
+        self.set_device(device)
+
+    def set_device(self, device: str) -> None:
+        with QSignalBlocker(self):
+            if self.count() > len(self.choices):
+                self.removeItem(len(self.choices))
+            index = self.findData(device)
+            if index < 0:
+                self.addItem("所选 GPU（不可用）", device)
+                index = self.count() - 1
+            self.setCurrentIndex(index)
+
+
 class OptionsForm(QWidget):
     changed = Signal()
 
@@ -112,13 +165,18 @@ class OptionsForm(QWidget):
         | RenameOptions
         | ConvertOptions
         | DedupeOptions
-        | BindOptions,
+        | BindOptions
+        | UpscaleOptions
+        | UpscaleConfig,
         parent=None,
         *,
         inline_after: dict[str, QWidget] | None = None,
+        controls_override: dict[str, QWidget] | None = None,
+        embedded_fields: set[str] | None = None,
     ):
         super().__init__(parent)
         self._type = type(options)
+        self._defaults = copy.deepcopy(options)
         self.controls = {}
         self._rows = {}
         layout = QFormLayout(self)
@@ -145,11 +203,21 @@ class OptionsForm(QWidget):
             advanced_group.setChecked(expanded)
             advanced_body.setVisible(expanded)
         inline_after = inline_after or {}
+        controls_override = controls_override or {}
+        embedded_fields = embedded_fields or set()
         option_fields = list(fields(options))
         option_fields.sort(key=lambda item: item.name == "export_csv")
         for item in option_fields:
             value = getattr(options, item.name)
-            if type(value) is bool:
+            if item.name in controls_override:
+                widget = controls_override[item.name]
+                if isinstance(widget, QComboBox):
+                    widget.setCurrentIndex(widget.findData(value))
+                if isinstance(widget, QComboBox):
+                    widget.currentIndexChanged.connect(self.changed)
+                elif isinstance(widget, QCheckBox):
+                    widget.toggled.connect(self.changed)
+            elif type(value) is bool:
                 widget = QCheckBox()
                 widget.setChecked(value)
                 widget.toggled.connect(self.changed)
@@ -171,6 +239,11 @@ class OptionsForm(QWidget):
                 widget.setRange(0, 6)
                 widget.setValue(value)
                 widget.valueChanged.connect(self.changed)
+            elif item.name == "device":
+                from koma.core.upscale.devices import device_choices
+
+                widget = UpscaleDeviceCombo(device_choices(), value)
+                widget.currentIndexChanged.connect(self.changed)
             elif item.name in CHOICES:
                 widget = QComboBox()
                 for label, data in CHOICES[item.name]:
@@ -189,6 +262,8 @@ class OptionsForm(QWidget):
                 widget = QLineEdit(str(value))
                 widget.textChanged.connect(self.changed)
             self.controls[item.name] = widget
+            if item.name in embedded_fields:
+                continue
             target_layout = (
                 advanced_form
                 if advanced_form is not None
@@ -202,6 +277,8 @@ class OptionsForm(QWidget):
             row_layout.addWidget(widget, 0 if isinstance(widget, QCheckBox) else 1)
             if inline_widget is not None:
                 row_layout.addWidget(inline_widget)
+                if isinstance(widget, QCheckBox):
+                    row_layout.addStretch(1)
             if item.name == "preserve_whitelist":
                 hint = QLabel("请在设置中配置“杂项文件白名单”")
                 hint.setObjectName("optionHint")
@@ -218,10 +295,9 @@ class OptionsForm(QWidget):
                     "图像预设固定使用压缩等级 4；自定义压缩等级请选择通用预设（default）。"
                     "无损模式（包括质量 100）不使用图像预设，避免其覆盖无损设置。"
                 )
-            elif isinstance(widget, QCheckBox):
-                row_layout.addStretch()
-            target_layout.addRow(LABELS.get(item.name, item.name), row_widget)
-            self._rows[item.name] = (target_layout, row_widget)
+            if item.name not in embedded_fields:
+                target_layout.addRow(LABELS.get(item.name, item.name), row_widget)
+                self._rows[item.name] = (target_layout, row_widget)
             if isinstance(options, ConvertOptions) and item.name == "include_archives":
                 widget.setToolTip(
                     "在临时目录转换归档内图片，保留其他成员并输出新归档；源归档不改动。"
@@ -267,8 +343,44 @@ class OptionsForm(QWidget):
         archive = controls.get("include_archives")
         if archive is not None and "pack_format" in controls:
             controls["pack_format"].setEnabled(archive.isChecked())
-        if "mode" in controls and "threshold" in controls:
-            controls["threshold"].setEnabled(controls["mode"].currentData() == "cover")
+        if {"color_model", "color_network", "scale"} <= controls.keys():
+            from koma.core.upscale.catalog import catalog
+
+            model = catalog().get(controls["color_model"].currentData())
+            networks = (
+                model.networks_for_scale(controls["scale"].currentData())
+                if model is not None
+                else ()
+            )
+            combo = controls["color_network"]
+            previous = combo.currentData()
+            selected = (
+                previous
+                if previous in networks
+                else (
+                    getattr(self._defaults, "color_network", "")
+                    if getattr(self._defaults, "color_network", "") in networks
+                    else networks[0]
+                    if networks
+                    else ""
+                )
+            )
+            with QSignalBlocker(combo):
+                combo.clear()
+                labels = {
+                    "fdat_m": "FDAT M",
+                    "span_s": "SPAN S",
+                    "fdat_xl": "FDAT XL",
+                }
+                if not networks:
+                    combo.addItem("默认", "")
+                else:
+                    for network in networks:
+                        combo.addItem(labels.get(network, network), network)
+                combo.setCurrentIndex(combo.findData(selected))
+            combo.setVisible(bool(networks))
+            if "color_network" in self._rows:
+                self.set_field_visible("color_network", bool(networks))
         format_control = controls.get("format")
         if format_control is not None:
             is_webp = format_control.currentData() == "webp"
@@ -295,11 +407,19 @@ class OptionsForm(QWidget):
         if label is not None:
             label.setText(text)
 
+    def load_upscale_preferences(self, preferences: UpscaleConfig) -> None:
+        self._defaults.color_network = preferences.color_network
+        with QSignalBlocker(self):
+            for name in ("bw_model", "color_model", "scale", "color_network"):
+                combo = self.controls[name]
+                combo.setCurrentIndex(combo.findData(getattr(preferences, name)))
+            self._update_dependencies()
+
     def value(self, *, validate: bool = True):
         values = {}
         for item in fields(self._defaults):
-            widget = self.controls[item.name]
             default = getattr(self._defaults, item.name)
+            widget = self.controls[item.name]
             if isinstance(widget, QCheckBox):
                 value = widget.isChecked()
             elif isinstance(widget, QComboBox):

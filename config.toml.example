@@ -123,3 +123,14 @@ qr_whitelist = [
     "x.com",
     "youtube.com"
 ]
+
+[upscaler]
+# 黑白页模型
+bw_model = "mangajanai"
+# 彩色页模型与网络
+color_model = "illustrationjanai-denoise"
+color_network = "fdat_m"
+# 放大倍率，仅支持 2 或 4
+scale = 2
+# 运行设备：auto、cpu 或已选择 GPU 的稳定标识
+device = "auto"

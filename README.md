@@ -1,7 +1,7 @@
 # KOMA - 漫画工具箱
 ---
 
-KOMA 是一个专为本地漫画/同人本收藏者设计的整理工具。集成了去广告、格式转换、重命名整理、归档查重以及合集装订功能，旨在通过自动化工作流，让您的本地漫画库井井有条。
+KOMA 是一个专为本地漫画/同人本收藏者设计的整理工具。集成了去广告、格式转换、高清放大、重命名整理、归档查重以及合集装订功能，支持自动化工作流，旨在让您的本地漫画库井井有条。
 
 ## ✨ 功能
 
@@ -29,14 +29,23 @@ KOMA 是一个专为本地漫画/同人本收藏者设计的整理工具。集�
 - **高位深降位**: 超过目标能力时自动降位（WebP 8 位、AVIF SVT 10 位、AOM 12 位、JXL 16 位），保留透明通道。成功产物标明降位说明并写入日志和 CSV 。
 - **可视化报告**: 任务结束后生成 CSV 统计报表，详细列出压缩率和体积变化。
 
-#### 5. 📚 归档查重
+#### 5. 🔍 高清放大
+自动识漫画的黑白／彩色页类型，分别使用所选模型进行 2× 或 4× 高清化。
+
+- [MangaJaNai](https://github.com/the-database/MangaJaNai/releases/tag/1.0.0): 适合黑白漫画，侧重线条、文字和网点的放大。
+- [IllustrationJaNai v3 denoise](https://github.com/the-database/MangaJaNai/releases/tag/3.0.0): 适合彩色插画和漫画彩页，去噪版侧重减轻噪点与网纹，画面可能更干净，也可能损失细小纹理。
+- [IllustrationJaNai v3 detail](https://github.com/the-database/MangaJaNai/releases/tag/3.0.0): 适合彩色插画和漫画彩页，保细节版更侧重线条与纹理，相比去噪版可能保留更多噪点。
+- [Real-CUGAN](https://github.com/nihui/realcugan-ncnn-vulkan): 适合动漫插画与漫画，侧重线条和色块的放大。
+- [waifu2x](https://github.com/nihui/waifu2x-ncnn-vulkan): 适合动漫风格的插画与漫画，侧重较平滑的线条和色块。
+
+#### 6. 📚 归档查重
 多个路径内递归扫描所有文件夹及压缩包，找出重复文件。
 
 - 支持从文件名提取 `[社团 (作者)] 作品 (系列) ...`等信息，比对查重
 - 支持按封面相似度生成候选；相似度阈值不是重复概率，封面相同也不代表正文相同。
 - 可先审核再执行；自动清理按每相似组仅保留最新项。
 
-#### 6. 📖 合集装订
+#### 7. 📖 合集装订
 将散乱的单张图片，单话文件夹、压缩包“装订”成整洁的合集。
 
 - 可视化排序：支持拖拽排序，自由调整卷/话顺序。
@@ -47,7 +56,7 @@ KOMA 是一个专为本地漫画/同人本收藏者设计的整理工具。集�
 
 程序优先读取 `KOMA_CONFIG` 环境变量指定的 TOML 文件；否则依次从一下目录中查找 `config.toml` 配置文件：
 
-- 用户配置目录（`~/.config/koma/`，或 `$XDG_CONFIG_HOME/koma/`；若找不到配置文件，则在此目录新建配置文件夹）
+- 用户配置目录（`~/.config/koma/`，或 `$XDG_CONFIG_HOME/koma/`。若未在这三个目录找到配置文件，则在此目录新建配置文件夹）
 - 程序所在目录
 - 当前工作目录
 
@@ -94,6 +103,7 @@ uv run pyinstaller build.spec
 - **7-Zip**：归档解压支持，保留其 LGPL、BSD 条款及 unRAR 限制。
 - **OpenCV & WeChatQRCode**: 二维码识别 (Apache 2.0)
 - **PySide6 / Shiboken6 / Qt 6**：Qt Widgets 界面
+- **MangaJaNaiCLI**：按需下载的独立 GPU 推理程序，采用 GPL v3；[源码及构建脚本](https://github.com/the-database/MangaJaNaiCLI)、[animejanai-inference 源码](https://github.com/the-database/animejanai-inference)。固定版本、运行库来源和许可见程序资源 `upscale/cli-runtime.json`、`upscale/cli-NOTICES.txt` 及 `upscale/mangajanai-cli-GPL-3.0.txt`。
 
 > **免责声明**
 > 本工具仅供个人学习与本地文件整理使用。软件按“原样”提供，不提供任何明示或暗示的保证。在使用本工具处理重要数据前，建议做好备份。

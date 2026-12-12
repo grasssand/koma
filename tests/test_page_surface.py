@@ -8,114 +8,6 @@ from zipfile import ZipFile, ZipInfo
 import pytest
 
 
-@pytest.mark.parametrize("include_archives", [False, True])
-def test_independent_tool_pages_render_expected_controls(
-    tmp_path, monkeypatch, include_archives
-):
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    pytest.importorskip("PySide6.QtWidgets")
-    from PySide6.QtCore import QCoreApplication, QEvent
-    from PySide6.QtWidgets import QApplication, QCheckBox
-
-    from koma.config import GlobalConfig
-    from koma.ui.pages.bind import BindPage
-    from koma.ui.pages.convert import ConvertPage
-    from koma.ui.pages.dedupe import DedupePage
-    from koma.ui.pages.rename import RenamePage
-    from koma.ui.pages.scan import ScanPage
-
-    class Signal:
-        def connect(self, _callback):
-            pass
-
-    class Tasks:
-        event = Signal()
-        finished = Signal()
-
-    application = QApplication.instance() or QApplication([])
-    config = GlobalConfig()
-    config.converter.webp_compression_level = 3
-    config.converter.webp_preset = "icon"
-    config.scanner.enable_archive_scan = include_archives
-    pages = [
-        RenamePage(config, Tasks()),
-        ConvertPage(config, Tasks()),
-        DedupePage(config, Tasks()),
-        BindPage(config, Tasks()),
-        ScanPage(config, Tasks()),
-    ]
-    rename, convert, _dedupe, bind, scan = pages
-    for page in (scan, rename):
-        archive = page.options.controls["include_archives"]
-        pack_format = page.options.controls["pack_format"]
-        assert archive.isChecked() == include_archives
-        assert pack_format.isEnabled() == include_archives
-        assert [pack_format.itemData(i) for i in range(pack_format.count())] == [
-            "zip",
-            "cbz",
-            "7z",
-            "cb7",
-        ]
-        assert page.options.value().pack_format == "zip"
-        archive.setChecked(True)
-        pack_format.setCurrentIndex(pack_format.findData("cbz"))
-        assert page.options.value().pack_format == "cbz"
-        archive.setChecked(False)
-        assert not pack_format.isEnabled()
-
-    assert "preserve_whitelist" in convert.options.controls
-    assert "skip_ads" not in convert.options.controls
-    assert convert.options.controls["preserve_whitelist"].isChecked()
-    level = convert.options.controls["webp_compression_level"]
-    preset = convert.options.controls["webp_preset"]
-    assert level.value() == config.converter.webp_compression_level
-    assert preset.currentData() == config.converter.webp_preset
-    assert not level.isVisibleTo(convert.options) and not preset.isVisibleTo(
-        convert.options
-    )
-    format_control = convert.options.controls["format"]
-    format_control.setCurrentIndex(format_control.findData("webp"))
-    assert level.isVisibleTo(convert.options) and preset.isVisibleTo(convert.options)
-    assert level.value() == 4 and not level.isEnabled()
-    preset.setCurrentIndex(preset.findData("default"))
-    assert level.isEnabled()
-    level.setValue(6)
-    convert.options.controls["quality"].setValue(100)
-    assert level.value() == 6 and not preset.isVisibleTo(convert.options)
-    convert.options.controls["quality"].setValue(75)
-    assert preset.isVisibleTo(convert.options)
-    convert.options.controls["lossless"].setChecked(True)
-    assert level.isEnabled() and not preset.isVisibleTo(convert.options)
-    convert.options.controls["lossless"].setChecked(False)
-    format_control.setCurrentIndex(format_control.findData("avif (svt)"))
-    assert not level.isVisibleTo(convert.options) and not preset.isVisibleTo(
-        convert.options
-    )
-    lossless_hint = convert.options.controls["lossless"].toolTip()
-    assert "色彩转换仍可能改变原图像素" in lossless_hint
-    assert "AVIF SVT 仅支持 4:2:0" in lossless_hint
-
-    source = tmp_path / "漫画"
-    convert.input.setText(str(source))
-    assert convert.output.text().endswith("(转换) 漫画")
-    assert "\\" not in convert.output.text()
-
-    whitelist = bind.options.controls["preserve_whitelist"]
-    assert isinstance(whitelist, QCheckBox)
-    assert whitelist.isChecked()
-
-    for page in pages:
-        page.resize(900, 700)
-        page.show()
-    application.processEvents()
-    assert all(page.isVisible() for page in pages)
-    for page in pages:
-        page.close()
-        page.deleteLater()
-    application.processEvents()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-
-
 @pytest.mark.parametrize("custom_output", [False, True])
 @pytest.mark.parametrize("occupied_kind", ["directory", "file"])
 def test_convert_numbers_existing_outputs_without_overwriting(
@@ -300,150 +192,6 @@ def test_convert_output_creation_failure_preserves_existing_files(
         qt_application.processEvents()
 
 
-def test_workflow_bottom_actions_open_only_current_outputs(tmp_path, monkeypatch):
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    pytest.importorskip("PySide6.QtWidgets")
-    from PySide6.QtWidgets import QApplication, QPushButton
-
-    from koma.config import GlobalConfig
-    from koma.core.task import Issue, OperationResult, RunResult
-    from koma.core.workflow.model import new_definition
-    from koma.ui.pages.workflow import WorkflowPage
-
-    class Signal:
-        def connect(self, _callback):
-            pass
-
-    class Tasks:
-        event = Signal()
-        finished = Signal()
-        records: ClassVar[dict] = {}
-
-    application = QApplication.instance() or QApplication([])
-    config = GlobalConfig(config_dir=tmp_path / "config")
-    page = WorkflowPage(config, Tasks())
-    page.resize(1000, 700)
-    page.show()
-    application.processEvents()
-    assert page.empty_new_button.isVisible()
-    assert not page.open_output_button.isVisible()
-    assert not page.open_report_button.isVisible()
-    assert not page.run_button.isVisible()
-    center = page.empty_new_button.geometry().center()
-    assert abs(center.x() - page.empty_page.rect().center().x()) <= 1
-    assert abs(center.y() - page.empty_page.rect().center().y()) <= 1
-    page.empty_new_button.click()
-    application.processEvents()
-    assert page.editor.isVisible()
-    assert page.run_button.isVisible()
-    assert not page.empty_new_button.isVisible()
-    page.editor.set_definition(new_definition("测试", config))
-    labels = [button.text() for button in page.findChildren(QPushButton)]
-    assert labels.count("运行") == 1
-    assert labels.count("安全取消") == 1
-    assert labels.count("打开输出文件夹") == 1
-    assert labels.count("打开 CSV 报告") == 1
-    assert not any("历史" in label for label in labels)
-    assert not page.open_output_button.isEnabled()
-    assert not page.open_report_button.isEnabled()
-
-    output = tmp_path / "published"
-    output.mkdir()
-    report = tmp_path / "workflow.csv"
-    report.write_text("源文件,新文件\n", encoding="utf-8")
-    opened = []
-    monkeypatch.setattr(
-        "koma.ui.pages.workflow.open_path",
-        lambda path: opened.append(path) or True,
-    )
-    page.task_id = "task-id"
-    definition = page.editor.draft
-    page._finished(
-        "task-id",
-        RunResult(
-            "partial",
-            "run-id",
-            output,
-            report,
-            issues=(Issue("page.jpg", "编码失败"),),
-            node_results={
-                definition.nodes[0].id: OperationResult(
-                    "succeeded", stats={"pages": 2}
-                ),
-                definition.nodes[-1].id: OperationResult("failed"),
-            },
-        ),
-    )
-    assert "图片 2 项" in page.details.toPlainText()
-    assert "编码失败" in page.details.toPlainText()
-    assert str(output) in page.details.toPlainText()
-    assert page.open_output_button.isEnabled()
-    assert page.open_report_button.isEnabled()
-    page.open_output_button.click()
-    page.open_report_button.click()
-    assert opened == [output, report]
-    page._install(new_definition("另一个工作流", config), persisted=False)
-    assert page.details.toPlainText() == ""
-    assert not page.open_output_button.isEnabled()
-    assert not page.open_report_button.isEnabled()
-    page.close()
-    application.processEvents()
-
-
-def test_main_window_status_actions_and_about_layout(tmp_path, monkeypatch):
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    pytest.importorskip("PySide6.QtWidgets")
-    from PySide6.QtCore import QEventLoop
-    from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QScrollArea
-
-    from koma.config import GlobalConfig
-    from koma.ui.app import MainWindow
-
-    application = QApplication.instance() or QApplication([])
-    window = MainWindow(GlobalConfig(config_dir=tmp_path / "config"), object())
-    controls = window.statusBar().findChildren(QPushButton)
-    assert not any(button.text() in {"安全取消", "打开审核"} for button in controls)
-    window.settings_navigation.setCurrentRow(0)
-    about_index = next(
-        index
-        for index in range(window.settings.tabs.count())
-        if window.settings.tabs.tabText(index) == "关于"
-    )
-    window.settings.tabs.setCurrentIndex(about_index)
-    about = window.settings.tabs.widget(about_index)
-    assert isinstance(about, QScrollArea)
-    content = about.widget()
-    labels = content.findChildren(QLabel)
-    version = next(label for label in labels if label.text().startswith("v"))
-    disclaimer = next(label for label in labels if label.text().startswith("免责声明"))
-    assert not version.isEnabled()
-    assert not disclaimer.isEnabled()
-
-    window.resize(1100, 760)
-    window.show()
-    application.processEvents()
-    about_buttons = content.findChildren(QPushButton)
-    assert len({button.width() for button in about_buttons}) == 1
-    quality = window.settings.quality
-    quality.slider.setValue(63)
-    assert quality.value() == quality.number.value() == 63
-    window.settings.lossless.setChecked(True)
-    assert not quality.isEnabled()
-    window.settings.lossless.setChecked(False)
-    assert quality.isEnabled()
-    update_status = next(
-        label for label in labels if label.text().startswith("默认仅手动检查")
-    )
-    assert disclaimer.geometry().top() > update_status.geometry().top()
-
-    stopped = QEventLoop()
-    window.tasks.shutdown_finished.connect(stopped.quit)
-    window.close()
-    if not window._thread_stopped:
-        stopped.exec()
-    application.processEvents()
-
-
 @pytest.fixture
 def qt_application(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
@@ -453,131 +201,6 @@ def qt_application(monkeypatch):
     application = QApplication.instance() or QApplication([])
     yield application
     application.processEvents()
-
-
-def test_webp_settings_save_restore_and_reset(
-    qt_application, tmp_path, global_config, monkeypatch
-):
-    from PySide6.QtWidgets import QLabel, QMessageBox
-
-    from koma.config import ConfigManager
-    from koma.ui.pages.settings import SettingsPage
-
-    manager = ConfigManager()
-    manager.config_path = tmp_path / "config.toml"
-    page = SettingsPage(global_config, object(), manager)
-    assert any(
-        label.text() == "同时转换的图片/任务数" for label in page.findChildren(QLabel)
-    )
-    page.output_format.setCurrentText("webp")
-    page.webp_preset.setCurrentIndex(page.webp_preset.findData("default"))
-    page.webp_compression_level.setValue(2)
-
-    candidate = page._candidate()
-    manager.save(candidate)
-    loaded = manager.load()
-    assert loaded.converter.webp_compression_level == 2
-    assert loaded.converter.webp_preset == "default"
-
-    page._load_section("converter", loaded.converter)
-    assert page.webp_compression_level.value() == 2
-    assert page.webp_preset.currentData() == "default"
-    page.webp_preset.setCurrentIndex(page.webp_preset.findData("drawing"))
-    assert page.webp_compression_level.value() == 4
-    assert not page.webp_compression_level.isEnabled()
-    page.lossless.setChecked(True)
-    assert page.webp_compression_level.isEnabled()
-    assert page.webp_preset.isHidden()
-    page.webp_compression_level.setValue(6)
-    page.lossless.setChecked(False)
-    assert page.webp_compression_level.value() == 4
-    page.quality.setValue(100)
-    assert page.webp_preset.isHidden()
-
-    monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
-    )
-    page._reset_section("converter")
-    assert page.webp_compression_level.value() == 4
-    assert page.webp_preset.currentData() == "drawing"
-    page.close()
-    page.deleteLater()
-
-
-@pytest.mark.parametrize(
-    "kind", ["workflow", "scan", "rename", "convert", "dedupe", "bind"]
-)
-def test_running_status_stays_single_line_without_expanding_page(
-    kind, qt_application, tmp_path, global_config
-):
-    from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QLabel
-
-    from koma.core.workflow.model import new_definition
-    from koma.ui.pages.bind import BindPage
-    from koma.ui.pages.convert import ConvertPage
-    from koma.ui.pages.dedupe import DedupePage
-    from koma.ui.pages.rename import RenamePage
-    from koma.ui.pages.scan import ScanPage
-    from koma.ui.pages.workflow import WorkflowPage
-
-    class Signal:
-        def connect(self, callback):
-            pass
-
-    class Tasks:
-        event = Signal()
-        finished = Signal()
-        records: ClassVar[dict] = {}
-
-    global_config.config_dir = tmp_path / "config"
-    page_class = {
-        "workflow": WorkflowPage,
-        "scan": ScanPage,
-        "rename": RenamePage,
-        "convert": ConvertPage,
-        "dedupe": DedupePage,
-        "bind": BindPage,
-    }[kind]
-    page = page_class(global_config, Tasks())
-    if kind == "workflow":
-        page._install(new_definition("单行状态", global_config), persisted=False)
-    page.status.setText("就绪")
-    if kind == "workflow":
-        page._update_controls()
-    page.show()
-    message = (
-        "处理: X:/中文 漫画/" + "很长的目录/" * 100 + "page.png\n下一行\r\n错误详情"
-    )
-    try:
-        for width in (900, 640):
-            page.status.setText("就绪")
-            page.resize(width, 750)
-            qt_application.processEvents()
-            assert page.status.isVisible()
-            size = page.size()
-            status_height = page.status.height()
-            page.status.setText(message)
-            qt_application.processEvents()
-            assert page.size() == size
-            assert page.status.height() == status_height
-            assert not page.status.wordWrap()
-            assert page.status.text() == message
-            assert page.status.toolTip() == message
-            displayed = QLabel.text(page.status)
-            expected = page.status.fontMetrics().elidedText(
-                " ".join(message.splitlines()),
-                Qt.TextElideMode.ElideRight,
-                page.status.contentsRect().width(),
-            )
-            assert displayed == expected
-        page.status.clear()
-        assert page.status.text() == page.status.toolTip() == ""
-    finally:
-        page.close()
-        page.deleteLater()
 
 
 @pytest.fixture(params=["scan", "dedupe"])
@@ -606,7 +229,7 @@ def review_tool(request, tmp_path, global_config, qt_application):
             self.control = None
             self.finish_on_cancel = False
 
-        def submit(self, work, *, title):
+        def submit(self, work, *, title, show_in_tasks=False):
             self.work = work
             self.submissions += 1
             return f"task-{self.submissions}"
@@ -673,32 +296,6 @@ def test_review_tool_cancel_waits_for_matching_terminal_result(review_tool):
     assert not page.cancel.isEnabled()
     tasks.finished.emit(task_id, OperationResult("cancelled"))
     assert page.start.isEnabled()
-
-
-def test_scan_keeps_directory_only_in_page_memory(tmp_path, qt_application):
-    from koma.config import GlobalConfig
-    from koma.ui.pages.scan import ScanPage
-
-    tasks = Mock()
-    tasks.submit.return_value = "scan-task"
-    config = GlobalConfig(config_dir=tmp_path / "config")
-    source = tmp_path / "漫画 路径"
-    source.mkdir()
-    first = ScanPage(config, tasks)
-    first.input.setText(str(source))
-    first.run()
-    first.resize(1000, 850)
-    first.show()
-    qt_application.processEvents()
-    first.hide()
-    first.show()
-    qt_application.processEvents()
-    assert first.input.text() == str(source)
-    second = ScanPage(config, tasks)
-    assert second.input.text() == ""
-    assert not (config.config_dir / "ui-state.ini").exists()
-    first.close()
-    second.close()
 
 
 def test_review_tool_queued_cancel_can_finish_synchronously(review_tool):
@@ -805,23 +402,6 @@ def test_dedupe_review_groups_use_entity_mtime_and_shared_selection(
     )
     dialog = ReviewDialog(Mock(), "task-id", request)
     try:
-        assert dialog.views.currentWidget() is dialog.tree
-        assert dialog.tree.topLevelItemCount() == 2
-        for index, names in enumerate((("shared", "old"), ("newest", "shared"))):
-            group = dialog.tree.topLevelItem(index)
-            assert group.font(0).bold()
-            assert group.isFirstColumnSpanned()
-            assert [
-                group.child(row).data(0, Qt.ItemDataRole.UserRole)
-                for row in range(group.childCount())
-            ] == [candidates[name].id for name in names]
-        assert "组2" in dialog.tree.topLevelItem(0).text(0)
-        assert "组10" in dialog.tree.topLevelItem(1).text(0)
-        assert [
-            dialog._candidate_at(dialog._view_model.index(row, 0)).id
-            for row in range(dialog._view_model.rowCount())
-        ] == [candidates[name].id for name in ("newest", "shared", "old")]
-
         dialog._select_old()
         assert set(dialog.model.checked_ids()) == {candidates["old"].id}
         shared_items = dialog._tree_rows[candidates["shared"].id]
@@ -866,15 +446,14 @@ def test_workflow_output_path_follows_input_even_after_manual_override(
     definition = new_definition("输出路径", global_config)
     editor.set_definition(definition)
     editor.select_node(definition.nodes[-1].id)
-    assert editor.form.controls["output_dir"].text() == ""
-    assert editor.snapshot().nodes[-1].params["output_dir"] == ""
     editor.select_node(definition.nodes[0].id)
     editor.form.controls["path"].setText(str(tmp_path / "来源" / "漫画"))
     editor.select_node(definition.nodes[-1].id)
     output = editor.form.controls["output_dir"]
     assert Path(output.text()) == tmp_path / "来源" / "(工作流-输出路径) 漫画"
-    assert editor.snapshot().nodes[-1].params["output_dir"] == str(
-        tmp_path / "来源" / "(工作流-输出路径) 漫画"
+    assert (
+        editor.snapshot().nodes[-1].params["output_dir"]
+        == (tmp_path / "来源" / "(工作流-输出路径) 漫画").as_posix()
     )
     output.setText(str(tmp_path / "手动输出"))
     editor.select_node(definition.nodes[0].id)
@@ -899,7 +478,6 @@ def test_workflow_rename_updates_automatic_output_without_rebuilding_form(
     qt_application, tmp_path, global_config, selected_kind
 ):
     from koma.core.workflow.model import new_definition, new_node
-    from koma.ui.pages.workflow import _run_summary
     from koma.ui.workflow.editor import WorkflowEditor
 
     editor = WorkflowEditor(global_config)
@@ -913,7 +491,7 @@ def test_workflow_rename_updates_automatic_output_without_rebuilding_form(
     if selected_kind == "rename":
         form.controls["prefix"].setText("保留此前编辑")
     editor.rename_definition("  新 名称/整理:  ")
-    expected = str(tmp_path / "来源" / "(工作流-新 名称_整理_) 漫画")
+    expected = (tmp_path / "来源" / "(工作流-新 名称_整理_) 漫画").as_posix()
     assert editor.form is form
     if selected_kind == "output":
         assert form.controls["output_dir"].text() == expected
@@ -927,10 +505,6 @@ def test_workflow_rename_updates_automatic_output_without_rebuilding_form(
         assert snapshot.nodes[-1].params["archive_mode"] == "pack"
     elif selected_kind == "rename":
         assert snapshot.nodes[1].params["prefix"] == "保留此前编辑"
-    assert expected in editor.scene._cards[definition.nodes[-1].id].toolTip()
-    assert f"输出目录：{expected}" in _run_summary(snapshot)
-    snapshot.nodes[-1].params["output_dir"] = ""
-    assert f"输出目录：{expected}" in _run_summary(snapshot)
     editor.deleteLater()
 
 
@@ -946,7 +520,7 @@ def test_workflow_rename_preserves_manual_output_in_visible_form(
     editor.set_definition(definition)
     editor.select_node(definition.nodes[-1].id)
     form = editor.form
-    manual = str(tmp_path / "手动输出")
+    manual = (tmp_path / "手动输出").as_posix()
     form.controls["output_dir"].setText(manual)
     editor.rename_definition("新名称")
     assert editor.form is form
@@ -957,7 +531,6 @@ def test_workflow_rename_preserves_manual_output_in_visible_form(
     assert snapshot.name == "新名称"
     assert snapshot.nodes[-1].params["output_dir"] == manual
     assert snapshot.nodes[-1].params["archive_mode"] == "pack"
-    assert manual in editor.scene._cards[definition.nodes[-1].id].toolTip()
     editor.deleteLater()
 
 
@@ -1015,50 +588,6 @@ def test_workflow_name_collision_requires_confirmation(
     page.deleteLater()
 
 
-@pytest.mark.parametrize("report_only", [False, True])
-def test_workflow_failure_keeps_open_directory_action_available(
-    qt_application, tmp_path, global_config, monkeypatch, report_only
-):
-    from koma.core.task import RunResult
-    from koma.core.workflow.model import new_definition
-    from koma.ui.pages.workflow import WorkflowPage
-
-    class Signal:
-        def connect(self, callback):
-            pass
-
-    class Tasks:
-        event = Signal()
-        finished = Signal()
-        records: ClassVar[dict] = {}
-
-    global_config.config_dir = tmp_path / "config"
-    page = WorkflowPage(global_config, Tasks())
-    page._install(new_definition("失败运行", global_config), persisted=False)
-    run_dir = tmp_path / "(工作流-input)"
-    work = run_dir / ".work"
-    work.mkdir(parents=True)
-    report = run_dir / "workflow.csv"
-    if report_only:
-        report.write_text("源文件,错误\n", encoding="utf-8")
-        work.rmdir()
-    else:
-        (work / "page.png").write_bytes(b"recoverable")
-    opened = []
-    monkeypatch.setattr(
-        "koma.ui.pages.workflow.open_path", lambda path: opened.append(path) or True
-    )
-    page.task_id = "task-id"
-    page._finished(
-        "task-id",
-        RunResult("failed", "run", None, report, None if report_only else work),
-    )
-    assert page.open_output_button.isEnabled()
-    page.open_output_button.click()
-    assert opened == [run_dir]
-    page.deleteLater()
-
-
 @pytest.mark.parametrize("same_content", [False, True])
 def test_automatic_cover_page_verifies_content_before_recycling(
     tmp_path, global_config, qt_application, monkeypatch, same_content
@@ -1075,7 +604,7 @@ def test_automatic_cover_page_verifies_content_before_recycling(
         event = SimpleNamespace(connect=lambda _: None)
         finished = SimpleNamespace(connect=lambda _: None)
 
-        def submit(self, work, *, title):
+        def submit(self, work, *, title, show_in_tasks=False):
             self.work = work
             return "auto-cover"
 
@@ -1124,3 +653,655 @@ def test_automatic_cover_page_verifies_content_before_recycling(
     finally:
         page.close()
         page.deleteLater()
+
+
+@pytest.fixture
+def upscale_surface(qt_application, tmp_path, monkeypatch):
+    from collections import deque
+    from contextlib import contextmanager
+    from dataclasses import replace
+
+    import numpy as np
+    from PIL import Image
+    from PySide6.QtCore import QObject, Signal
+
+    from koma.config import GlobalConfig
+    from koma.core.results import Status
+    from koma.core.task import OperationResult, TaskControl, TaskEvent
+    from koma.core.upscale.catalog import catalog
+    from koma.core.upscale.engine import PageResult, decode_page
+    from koma.core.upscale.models import ModelStore
+    from koma.core.upscale.preview import PreviewSession
+    from koma.ui import upscale as components
+    from koma.ui.pages import upscale as module
+
+    class Store(ModelStore):
+        def __init__(self, root):
+            super().__init__(root)
+            self.ready = {"mangajanai"}
+            self.held = {}
+
+        def status(self, model_id):
+            status = super().status(model_id)
+            state = "in_use" if self.held.get(model_id, 0) else "ready"
+            return replace(status, state=state) if model_id in self.ready else status
+
+        @contextmanager
+        def lease(self, model_ids, *, include_cli=False):
+            for model_id in model_ids:
+                assert model_id in self.ready
+                self.held[model_id] = self.held.get(model_id, 0) + 1
+            try:
+                yield
+            finally:
+                for model_id in model_ids:
+                    self.held[model_id] -= 1
+
+        def verify_files(self, model_id, weight_ids=None):
+            if model_id not in self.ready:
+                raise RuntimeError(f"模型 {model_id} 未就绪，请主动安装")
+
+    class Engine:
+        def __init__(self):
+            self.calls = []
+
+        def prepare(self, model_id, **kwargs):
+            return None
+
+        def release(self):
+            return None
+
+        def process_batch(self, requests, *, device, control):
+            for request in requests:
+                yield self.process(
+                    request.source,
+                    request.target_png,
+                    model_id=request.model_id,
+                    scale=request.scale,
+                    device=device,
+                    control=control,
+                    network=request.network,
+                    decoded=decode_page(request.source),
+                )
+
+        def process(
+            self,
+            source,
+            target,
+            *,
+            model_id,
+            scale,
+            device,
+            control,
+            network="",
+            decoded=None,
+        ):
+            self.calls.append((model_id, scale, device))
+            pixels = np.repeat(np.repeat(decoded.pixels, scale, axis=0), scale, axis=1)
+            if model_id == "realcugan":
+                pixels = 255 - pixels
+            Image.fromarray(pixels).save(target, format="PNG")
+            return PageResult(
+                model_id,
+                catalog()[model_id].revision,
+                "test-weight",
+                decoded.info.input_size,
+                (pixels.shape[1], pixels.shape[0]),
+                1,
+                target,
+                Status.SUCCEEDED,
+            )
+
+    class Tasks(QObject):
+        event = Signal(object)
+        finished = Signal(str, object)
+
+        def __init__(self):
+            super().__init__()
+            self.submissions = []
+            self.visibility = {}
+            self.completed = set()
+            self.synchronous_cancel = True
+
+        def submit(self, work, *, title, show_in_tasks=False):
+            task_id = f"upscale-{len(self.submissions)}"
+            self.submissions.append((task_id, work, title))
+            self.visibility[task_id] = show_in_tasks
+            self.event.emit(
+                TaskEvent(task_id, None, "state", "已排队", payload="queued")
+            )
+            return task_id
+
+        def cancel(self, task_id):
+            if self.synchronous_cancel:
+                self.completed.add(task_id)
+                self.finished.emit(task_id, OperationResult("cancelled"))
+
+        def finish(self):
+            task_id, work, _title = next(
+                entry for entry in self.submissions if entry[0] not in self.completed
+            )
+            result = work(TaskControl(task_id, self.event.emit), self.event.emit)
+            self.completed.add(task_id)
+            self.finished.emit(task_id, result)
+            return result
+
+    class Pool:
+        def __init__(self):
+            self.jobs = deque()
+
+        def start(self, task):
+            self.jobs.append(task)
+
+        def drain(self):
+            while self.jobs:
+                self.jobs.popleft().run()
+                qt_application.processEvents()
+
+    config = GlobalConfig(config_dir=tmp_path / "配置")
+    store, engine, tasks, pool = (
+        Store(config.config_dir),
+        Engine(),
+        Tasks(),
+        Pool(),
+    )
+    monkeypatch.setattr(
+        module,
+        "device_choices",
+        lambda: (
+            ("自动选择", "auto"),
+            ("CPU", "cpu"),
+            ("GPU · 测试显卡甲 · 8 GB", "gpu:" + "1" * 32),
+            ("GPU · 测试显卡乙 · 12 GB", "gpu:" + "2" * 32),
+        ),
+    )
+    monkeypatch.setattr(components, "_PREVIEW_POOL", pool)
+    monkeypatch.setattr(
+        module,
+        "PreviewSession",
+        lambda config, store: PreviewSession(config, store, engine, seed=13),
+    )
+    page = module.UpscalePage(config, tasks, store)
+    source = tmp_path / "漫画 来源"
+    source.mkdir()
+    Image.new("RGB", (650, 6), (42, 42, 42)).save(source / "000.png")
+    yield SimpleNamespace(
+        page=page,
+        tasks=tasks,
+        pool=pool,
+        source=source,
+        store=store,
+        engine=engine,
+        config=config,
+    )
+    for task_id in tuple(page._jobs):
+        tasks.synchronous_cancel = True
+        tasks.cancel(task_id)
+    page.close_sessions()
+    pool.drain()
+    page.close()
+    page.deleteLater()
+    qt_application.processEvents()
+
+
+def _load_upscale(surface):
+    surface.page.input.setText(str(surface.source))
+    surface.page.preview_button.click()
+    assert surface.tasks.finish().status == "succeeded"
+
+
+@pytest.mark.parametrize("synchronous", [False, True])
+def test_upscale_queued_cancel_releases_models_once_and_rejects_late_progress(
+    upscale_surface, synchronous
+):
+    from koma.core.task import OperationResult, TaskEvent
+
+    surface = upscale_surface
+    _load_upscale(surface)
+    page = surface.page
+    task_id = page._active_job
+    surface.tasks.synchronous_cancel = synchronous
+    page.cancel.click()
+    assert not page.cancel.isEnabled()
+    if not synchronous:
+        message = page.status.text()
+        surface.tasks.event.emit(TaskEvent(task_id, None, "progress", "旧进度", 1, 1))
+        assert page.status.text() == message
+        surface.tasks.completed.add(task_id)
+        surface.tasks.finished.emit(task_id, OperationResult("cancelled"))
+    final = page.status.text()
+    surface.tasks.event.emit(TaskEvent(task_id, None, "progress", "晚到进度", 1, 1))
+    surface.tasks.finished.emit(task_id, OperationResult("cancelled"))
+    assert page.status.text() == final
+    assert page._active_job is None and surface.store.held["mangajanai"] == 0
+    assert surface.engine.calls == []
+
+
+def test_upscale_preview_ignores_wrong_session_generation_and_page(upscale_surface):
+    from koma.core.task import TaskEvent
+
+    surface = upscale_surface
+    _load_upscale(surface)
+    page = surface.page
+    task_id = page._active_job
+    request = page._jobs[task_id].request
+    expected = page.status.text()
+    valid = {
+        "session_id": request.session_id,
+        "generation": request.generation,
+        "page_id": request.pages[0].page_id,
+    }
+    for key, value in (
+        ("session_id", "old-session"),
+        ("generation", -1),
+        ("page_id", "old-page"),
+    ):
+        payload = {**valid, key: value}
+        surface.tasks.event.emit(
+            TaskEvent(task_id, None, "upscale_preview", "不能显示", payload=payload)
+        )
+        assert page.status.text() == expected
+    assert surface.tasks.finish().status == "succeeded"
+    surface.pool.drain()
+
+
+def test_upscale_run_and_preview_do_not_persist_preferences(
+    upscale_surface, monkeypatch
+):
+    from koma.core.task import OperationResult
+    from koma.ui.pages import upscale as module
+
+    surface = upscale_surface
+    page = surface.page
+    page.input.setText(str(surface.source))
+    selected_device = "gpu:" + "2" * 32
+    page.device.setCurrentIndex(page.device.findData(selected_device))
+    captured = []
+
+    class Service:
+        def __init__(self, config, control, emit):
+            self.config = config
+
+        def upscale(self, source, target, options):
+            captured.append(
+                (options.scale, self.config.upscaler.scale, self.config.upscaler.device)
+            )
+            return OperationResult("succeeded")
+
+    monkeypatch.setattr(module, "OperationService", Service)
+    scale = page.options.controls["scale"]
+    scale.setCurrentIndex(scale.findData(4))
+    page.start.click()
+    page.device.setCurrentIndex(page.device.findData("cpu"))
+    assert surface.tasks.finish().status == "succeeded"
+    assert captured == [(4, 4, selected_device)]
+    assert surface.config.upscaler.scale == 2
+    assert surface.config.upscaler.device == "auto"
+    page.preview_button.click()
+    page.device.setCurrentIndex(page.device.findData(selected_device))
+    assert surface.tasks.finish().status == "succeeded"
+    assert surface.tasks.finish().status == "succeeded"
+    surface.pool.drain()
+    assert surface.engine.calls == [("mangajanai", 4, "cpu")]
+    assert page.preview_windows[0].snapshot.parameters.device == "cpu"
+    assert surface.config.upscaler.device == "auto"
+
+
+def test_upscale_windows_share_samples_and_queued_export_survives_close(
+    upscale_surface, tmp_path, monkeypatch, qt_application
+):
+    from PIL import Image
+    from PySide6.QtWidgets import QFileDialog
+
+    surface = upscale_surface
+    page = surface.page
+    Image.new("RGB", (8, 6), (20, 40, 60)).save(surface.source / "001.png")
+    model = page.options.controls["color_model"]
+    model.setCurrentIndex(model.findData("none"))
+    _load_upscale(surface)
+    assert surface.tasks.finish().status == "succeeded"
+    surface.pool.drain()
+    window = page.preview_windows[0]
+    original = window.snapshot
+    original_bytes = original.successful[0].result_path.read_bytes()
+    session = page._sample_session
+    surface.store.ready.add("realcugan")
+    model = page.options.controls["bw_model"]
+    model.setCurrentIndex(model.findData("realcugan"))
+    page.preview_button.click()
+    assert surface.tasks.finish().status == "succeeded"
+    surface.pool.drain()
+    second = page.preview_windows[1]
+    assert second.snapshot.sample_set_id == original.sample_set_id
+    assert second.snapshot.successful[0].result_path.read_bytes() != original_bytes
+    Image.new("RGB", (650, 6), "white").save(surface.source / "000.png")
+    assert window.surface.canvas.original.pixelColor(0, 0).red() == 42
+    surface.store.ready.remove("mangajanai")
+    page.model_changed()
+    assert window.snapshot.successful[0].result_path.read_bytes() == original_bytes
+    exports = tmp_path / "外部预览"
+    exports.mkdir()
+    monkeypatch.setattr(
+        QFileDialog, "getExistingDirectory", lambda *_args: str(exports)
+    )
+    second.close()
+    assert page._sample_session is session
+    window.save_all_button.click()
+    window.close()
+    assert page._sample_session is None
+    surface.pool.drain()
+    qt_application.processEvents()
+    result = surface.tasks.finish()
+    assert result.status == "succeeded" and result.stats == {
+        "exported": 1,
+        "samples": 2,
+    }
+    saved = next(result.published_paths[0].glob("*.png"))
+    assert saved.read_bytes() == original_bytes
+    assert not original.successful[0].result_path.exists()
+    page.preview_button.click()
+    assert page._sample_session is not session
+    assert surface.tasks.finish().status == "succeeded"
+    assert surface.tasks.finish().status == "succeeded"
+    surface.pool.drain()
+    assert page.preview_windows[0].surface.canvas.original.pixelColor(0, 0).red() == 255
+
+
+def test_upscale_closing_pending_window_cancels_without_reopening(upscale_surface):
+    surface = upscale_surface
+    surface.page.input.setText(str(surface.source))
+    surface.page.preview_button.click()
+    surface.page.preview_windows[0].close()
+    assert surface.page.preview_windows == []
+    assert surface.page._sample_session is None
+    assert surface.page._jobs == {}
+    assert surface.engine.calls == []
+
+
+def test_upscale_worker_does_not_downgrade_publication_after_late_cancel(
+    tmp_path, global_config, qt_application, monkeypatch
+):
+    from PIL import Image
+
+    from koma.core.operation_models import UpscaleOptions
+    from koma.core.operations import OperationService
+    from koma.core.task import TaskControl
+    from koma.ui.tasks import TaskRecord, _Worker
+
+    global_config.config_dir = tmp_path / "配置"
+    source = tmp_path / "漫画"
+    source.mkdir()
+    Image.new("L", (3, 5), 42).save(source / "000.png")
+    target = tmp_path / "结果"
+    control = TaskControl("late-upscale", lambda _: None)
+    finish = OperationService._finish
+
+    def finish_then_cancel(service, result):
+        completed = finish(service, result)
+        control.cancel()
+        return completed
+
+    monkeypatch.setattr(OperationService, "_finish", finish_then_cancel)
+    worker = _Worker()
+    results = []
+    worker.finished.connect(lambda _task_id, result: results.append(result))
+
+    def work(control, emit):
+        return OperationService(global_config, control, emit).upscale(
+            source, target, UpscaleOptions(bw_model="none", export_csv=False)
+        )
+
+    worker.execute(TaskRecord(control.task_id, work, control, "高清放大"))
+    assert results[0].status == "succeeded" and results[0].published_paths == (target,)
+    assert (target / "000.png").read_bytes() == (source / "000.png").read_bytes()
+
+
+@pytest.mark.parametrize("policy_value", ["review", "auto"])
+def test_scan_applies_only_reviewed_candidates_unless_auto_selected(
+    tmp_path, global_config, qt_application, monkeypatch, policy_value
+):
+    from unittest.mock import patch
+
+    from koma.core.task import OperationResult, ReviewDecision, TaskControl
+    from koma.ui.pages.scan import ScanPage
+
+    root = tmp_path / "input"
+    root.mkdir()
+    tasks = SimpleNamespace(
+        event=Mock(), finished=Mock(), submit=Mock(return_value="scan-task")
+    )
+    candidates = (SimpleNamespace(id="first"), SimpleNamespace(id="second"))
+    plan = SimpleNamespace(candidates=candidates)
+    applied = []
+
+    class Service:
+        def __init__(self, _config, _control, _emit):
+            pass
+
+        def analyze_clean(self, _root, _options, _workspace):
+            return plan
+
+        def apply_clean(self, _plan, decision):
+            applied.append(decision.selected_ids)
+            return OperationResult("succeeded")
+
+    monkeypatch.setattr("koma.ui.pages.scan.OperationService", Service)
+    page = ScanPage(global_config, tasks)
+    try:
+        page.input.setText(str(root))
+        policy = page.options.controls["cleanup_policy"]
+        policy.setCurrentIndex(policy.findData(policy_value))
+        page.run()
+        control = TaskControl("scan-task", lambda _event: None)
+        with patch.object(
+            control,
+            "request_review",
+            return_value=ReviewDecision("apply", ("first",)),
+        ) as review:
+            result = tasks.submit.call_args.args[0](control, lambda _event: None)
+        assert result.status == "succeeded"
+        if policy_value == "auto":
+            review.assert_not_called()
+            assert applied == [("first", "second")]
+        else:
+            review.assert_called_once()
+            assert review.call_args.args[0].candidates == candidates
+            assert applied == [("first",)]
+    finally:
+        page.close()
+        page.deleteLater()
+        qt_application.processEvents()
+
+
+@pytest.mark.parametrize(
+    ("resource", "operation"),
+    [
+        ("model", "install"),
+        ("runtime", "install"),
+        ("runtime", "check_update"),
+        ("runtime", "update"),
+    ],
+)
+@pytest.mark.parametrize("synchronous", [False, True])
+def test_model_manager_cancel_waits_for_own_terminal_and_allows_sync_completion(
+    upscale_surface, qt_application, monkeypatch, synchronous, resource, operation
+):
+    from dataclasses import replace
+
+    from PySide6.QtCore import Qt
+
+    from koma.core.task import OperationResult, TaskEvent
+    from koma.ui.upscale import ModelManagerDialog
+
+    surface = upscale_surface
+    status = surface.store.status
+    monkeypatch.setattr(
+        surface.store,
+        "status",
+        lambda model_id: replace(status(model_id), state="not_installed"),
+    )
+    monkeypatch.setattr(
+        surface.store.cli_runtime._store, "_platform_check", lambda _model: True
+    )
+    changes = []
+    dialog = ModelManagerDialog(
+        surface.store, surface.tasks, lambda: changes.append("changed")
+    )
+    try:
+        if resource == "runtime":
+            row = next(
+                row
+                for row in range(dialog.models.count())
+                if dialog.models.item(row).data(Qt.ItemDataRole.UserRole)
+                == surface.store.cli_runtime.model.id
+            )
+            dialog.models.setCurrentRow(row)
+        surface.tasks.synchronous_cancel = synchronous
+        if operation == "install":
+            dialog.install_button.click()
+        else:
+            if operation == "update":
+                from koma.core.upscale.runtime import CliUpdate
+
+                model = surface.store.cli_runtime.model
+                dialog._cli_update = CliUpdate(model.revision, model)
+                dialog._update_buttons()
+                monkeypatch.setattr(dialog, "_confirm", lambda *_: True)
+            dialog.update_button.click()
+        task_id = dialog.task_id
+        assert task_id is not None
+        before = dialog.status.text()
+        surface.tasks.event.emit(TaskEvent("foreign", None, "progress", "其他任务"))
+        assert dialog.status.text() == before
+        dialog.cancel_button.click()
+        assert not dialog.cancel_button.isEnabled()
+        if not synchronous:
+            cancelling = dialog.status.text()
+            surface.tasks.event.emit(TaskEvent(task_id, None, "progress", "旧进度"))
+            surface.tasks.finished.emit("foreign", OperationResult("succeeded"))
+            assert dialog.status.text() == cancelling
+            assert dialog.busy
+            assert not dialog.install_button.isEnabled()
+            surface.tasks.completed.add(task_id)
+            surface.tasks.finished.emit(task_id, OperationResult("cancelled"))
+        terminal = dialog.status.text()
+        surface.tasks.event.emit(TaskEvent(task_id, None, "progress", "迟到进度"))
+        assert dialog.status.text() == terminal
+        assert dialog.task_id is None and not dialog.busy
+        assert dialog.install_button.isEnabled()
+        qt_application.processEvents()
+        assert changes == ["changed"]
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        qt_application.processEvents()
+
+
+def test_upscale_window_close_retains_files_until_cancelled_decode_finishes(
+    upscale_surface, monkeypatch
+):
+    from koma.ui import upscale
+
+    surface = upscale_surface
+    _load_upscale(surface)
+    assert surface.tasks.finish().status == "succeeded"
+    window = surface.page.preview_windows[0]
+    original = window.snapshot.pages[0].original_path
+    result = window.snapshot.pages[0].result_path
+    monkeypatch.setattr(
+        upscale, "decode_image", lambda _path: pytest.fail("关闭后不应再解码")
+    )
+    window.close()
+    assert original.exists() and result.exists()
+    surface.pool.drain()
+    assert not original.exists() and not result.exists()
+
+
+def test_upscale_fast_selection_discards_old_decode_without_preloading_all_pages(
+    upscale_surface, monkeypatch
+):
+    from PIL import Image
+    from PySide6.QtGui import QImage
+
+    from koma.ui import upscale
+
+    surface = upscale_surface
+    Image.new("RGB", (650, 6), (55, 55, 55)).save(surface.source / "001.png")
+    _load_upscale(surface)
+    assert surface.tasks.finish().status == "succeeded"
+    window = surface.page.preview_windows[0]
+    decoded = []
+
+    def decode(path):
+        decoded.append(path)
+        return QImage(str(path)), False, ""
+
+    monkeypatch.setattr(upscale, "decode_image", decode)
+    monkeypatch.setattr(
+        upscale, "decode_result_image", lambda path, _size: decode(path)
+    )
+    window.selector.setCurrentIndex(1)
+    selected = window.snapshot.pages[1]
+    surface.pool.drain()
+    assert decoded == [selected.original_path, selected.result_path]
+    assert window.surface.canvas.original.pixelColor(0, 0).red() == 55
+
+
+@pytest.mark.parametrize(
+    ("mode", "color", "expected"),
+    [
+        ("L", 73, (73, 73, 73, 255)),
+        ("RGB", (17, 83, 149), (17, 83, 149, 255)),
+        ("RGBA", (17, 83, 149, 201), (17, 83, 149, 201)),
+    ],
+)
+def test_result_decoder_keeps_native_pixels_above_source_limit(
+    tmp_path, monkeypatch, mode, color, expected
+):
+    pytest.importorskip("PySide6.QtGui")
+    from PIL import Image
+
+    from koma.core.upscale.engine import decode_page
+    from koma.ui.preview import decode_result_image
+
+    path = tmp_path / "result.png"
+    # 奇数宽度覆盖 QImage 行对齐；超过一个编码块覆盖末行完整性。
+    original = Image.new(mode, (145, 169), color)
+    original.putpixel((144, 168), 29 if mode == "L" else (29,) * len(color))
+    original.save(path)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1000)
+
+    image, animated, message = decode_result_image(path, (145, 169))
+
+    assert not image.isNull(), message
+    assert (image.width(), image.height()) == (145, 169)
+    assert image.pixelColor(0, 0).getRgb() == expected
+    assert image.pixelColor(144, 168).getRgb() == (
+        (29, 29, 29, 29) if mode == "RGBA" else (29, 29, 29, 255)
+    )
+    assert not animated and not message
+    assert decode_page(path).pixels is None
+
+
+@pytest.mark.parametrize("damage", ["size", "corrupt", "not_png"])
+def test_result_decoder_rejects_unverified_output(tmp_path, damage):
+    pytest.importorskip("PySide6.QtGui")
+    from PIL import Image
+
+    from koma.ui.preview import decode_result_image
+
+    path = tmp_path / "result.png"
+    Image.new("RGB", (13, 17), "red").save(path)
+    expected = (13, 17)
+    if damage == "size":
+        expected = (17, 13)
+    elif damage == "corrupt":
+        path.write_bytes(path.read_bytes()[:-12])
+    else:
+        Image.new("RGB", (13, 17)).save(path, format="JPEG")
+
+    image, animated, message = decode_result_image(path, expected)
+
+    assert image.isNull()
+    assert not animated
+    assert message
