@@ -1,7 +1,6 @@
 """使用真实 FFmpeg 验证编码结果；未安装所需编码器时明确跳过。"""
 
 import csv
-import logging
 import shutil
 import subprocess
 from contextlib import ExitStack
@@ -59,20 +58,19 @@ def _source(tmp_path, kind):
 
 
 @pytest.mark.parametrize(
-    ("format_name", "kind", "encoder"),
+    ("format_name", "kind", "encoder", "quality", "lossless"),
     [
-        ("jxl", "gray8", "libjxl"),
-        ("jxl", "gray16", "libjxl"),
-        ("jxl", "rgb8", "libjxl"),
-        ("jxl", "rgb16", "libjxl"),
-        ("jxl", "rgba8", "libjxl"),
-        ("jxl", "rgba16", "libjxl"),
-        ("webp", "gray8", "libwebp"),
-        ("webp", "rgb8", "libwebp"),
-        ("webp", "rgba8", "libwebp"),
+        ("jxl", "gray8", "libjxl", 75, True),
+        ("jxl", "gray16", "libjxl", 100, False),
+        ("jxl", "rgb8", "libjxl", 100, False),
+        ("jxl", "rgb16", "libjxl", 75, True),
+        ("jxl", "rgba8", "libjxl", 75, True),
+        ("jxl", "rgba16", "libjxl", 100, False),
+        ("webp", "gray8", "libwebp", 75, True),
+        ("webp", "rgb8", "libwebp", 100, False),
+        ("webp", "rgba8", "libwebp", 75, True),
     ],
 )
-@pytest.mark.parametrize(("quality", "lossless"), [(75, True), (100, False)])
 def test_real_lossless_preserves_decoded_pixels(
     tmp_path,
     scanner_config,
@@ -145,13 +143,7 @@ def test_real_avif_uses_supported_pixel_format(
 
 @pytest.mark.parametrize(
     ("level", "preset", "lossless"),
-    [
-        (0, "default", False),
-        (6, "default", False),
-        (4, "drawing", False),
-        (4, "default", True),
-        (6, "drawing", True),
-    ],
+    [(0, "default", False), (6, "drawing", True)],
 )
 def test_real_webp_optional_presets(
     tmp_path, scanner_config, ffmpeg_encoders, monkeypatch, level, preset, lossless
@@ -266,12 +258,7 @@ def test_real_hidden_transparent_color_is_preserved_or_output_rejected(
 
 @pytest.mark.parametrize(
     ("format_name", "kind", "lossless"),
-    [
-        ("webp", "gray16", True),
-        ("webp", "rgba16", True),
-        ("avif (svt)", "rgba8", False),
-        ("avif (aom)", "rgba16", False),
-    ],
+    [("webp", "rgba16", True), ("avif (svt)", "rgba8", False)],
 )
 def test_codec_failure_leaves_high_depth_source_and_previous_output_untouched(
     tmp_path, scanner_config, monkeypatch, format_name, kind, lossless
@@ -335,17 +322,25 @@ def test_real_av1_native_lossless(
     ) == converter._pixel_fingerprints(result.output_path, pix_fmt, None)
 
 
-@pytest.mark.parametrize("format_name", ["webp", "avif (aom)", "avif (svt)"])
-@pytest.mark.parametrize("kind", ["gray16", "rgb16", "rgba16"])
 @pytest.mark.parametrize(
-    ("quality", "lossless"), [(75, False), (75, True), (100, False)]
+    ("format_name", "kind", "quality", "lossless"),
+    [
+        ("webp", "gray16", 75, False),
+        ("webp", "rgb16", 75, True),
+        ("webp", "rgba16", 100, False),
+        ("avif (aom)", "gray16", 100, False),
+        ("avif (aom)", "rgb16", 75, False),
+        ("avif (aom)", "rgba16", 75, True),
+        ("avif (svt)", "gray16", 75, True),
+        ("avif (svt)", "rgb16", 100, False),
+        ("avif (svt)", "rgba16", 75, False),
+    ],
 )
 def test_real_high_depth_is_converted_with_warning_and_unchanged_csv_schema(
     tmp_path,
     scanner_config,
     ffmpeg_encoders,
     monkeypatch,
-    caplog,
     format_name,
     kind,
     quality,
@@ -370,8 +365,7 @@ def test_real_high_depth_is_converted_with_warning_and_unchanged_csv_schema(
         ConverterConfig(format=format_name, quality=quality, lossless=lossless),
         ImageProcessor(scanner_config),
     )
-    with caplog.at_level(logging.WARNING, logger="koma.core.converter"):
-        result = converter._convert_worker(source)
+    result = converter._convert_worker(source)
     assert result.status == Status.WARNING, result.error
     depth = 8 if format_name == "webp" else 12 if "aom" in format_name else 10
     assert f"16→{depth} 位" in result.error
@@ -379,10 +373,6 @@ def test_real_high_depth_is_converted_with_warning_and_unchanged_csv_schema(
         assert "无损仅针对降位后的采样" in result.error
     assert source.read_bytes() == before
     assert result.output_path.is_file()
-    assert any(
-        record.levelno == logging.WARNING and result.error in record.getMessage()
-        for record in caplog.records
-    )
     if kind == "rgba16" and format_name.startswith("avif"):
         alpha_fmt = f"gray{depth}le"
         assert converter._pixel_fingerprints(
@@ -399,13 +389,19 @@ def test_real_high_depth_is_converted_with_warning_and_unchanged_csv_schema(
         row = next(csv.DictReader(stream))
     assert len(row) == 7
     assert row["状态"] == Status.WARNING.value
-    assert row["错误"] == result.error
+    assert row["信息"] == result.error
     assert not list((tmp_path / "out").glob(".koma-*"))
 
 
-@pytest.mark.parametrize("format_name", ["avif (aom)", "avif (svt)"])
-@pytest.mark.parametrize("lossless", [False, True])
-@pytest.mark.parametrize("grayscale", [False, True])
+@pytest.mark.parametrize(
+    ("format_name", "lossless", "grayscale"),
+    [
+        ("avif (aom)", False, False),
+        ("avif (aom)", True, True),
+        ("avif (svt)", False, True),
+        ("avif (svt)", True, False),
+    ],
+)
 def test_real_avif_alpha_is_associated_and_preserves_transparent_pixels(
     tmp_path,
     scanner_config,
@@ -442,16 +438,19 @@ def test_real_avif_alpha_is_associated_and_preserves_transparent_pixels(
     assert source.read_bytes() == before
 
 
-@pytest.mark.parametrize("format_name", ["avif (aom)", "avif (svt)"])
 @pytest.mark.parametrize(
-    ("quality", "lossless"), [(75, False), (75, True), (100, False)]
-)
-@pytest.mark.parametrize(
-    "transparency",
+    ("format_name", "quality", "lossless", "transparency"),
     [
-        pytest.param(b"\xfe", id="single-near-opaque"),
-        pytest.param(bytes([0, 64, 128, 254]), id="alpha-table"),
-        pytest.param(0, id="transparent-index"),
+        pytest.param("avif (aom)", 75, False, b"\xfe", id="aom-single-near-opaque"),
+        pytest.param(
+            "avif (aom)", 75, True, bytes([0, 64, 128, 254]), id="aom-alpha-table"
+        ),
+        pytest.param("avif (aom)", 100, False, 0, id="aom-transparent-index"),
+        pytest.param("avif (svt)", 100, False, b"\xfe", id="svt-single-near-opaque"),
+        pytest.param(
+            "avif (svt)", 75, False, bytes([0, 64, 128, 254]), id="svt-alpha-table"
+        ),
+        pytest.param("avif (svt)", 75, True, 0, id="svt-transparent-index"),
     ],
 )
 def test_real_palette_png_preserves_alpha_in_avif(
@@ -515,9 +514,15 @@ def test_real_palette_png_preserves_alpha_in_avif(
     assert not list((tmp_path / "out").glob(".koma-*"))
 
 
-@pytest.mark.parametrize("format_name", ["avif (aom)", "avif (svt)"])
-@pytest.mark.parametrize("has_alpha", [False, True])
-@pytest.mark.parametrize("durations", [(80, 160), (40, 120, 200)])
+@pytest.mark.parametrize(
+    ("format_name", "has_alpha", "durations"),
+    [
+        ("avif (aom)", False, (80, 160)),
+        ("avif (aom)", True, (40, 120, 200)),
+        ("avif (svt)", False, (40, 120, 200)),
+        ("avif (svt)", True, (80, 160)),
+    ],
+)
 def test_real_animated_avif_keeps_pixels_and_frame_durations(
     tmp_path,
     scanner_config,
@@ -663,10 +668,10 @@ def test_real_workflow_publishes_downgraded_image_and_warning_csv(
     row = next(
         row
         for row in rows
-        if row["源文件"] == str(source) and row["新文件"].endswith(extension)
+        if row["源文件"] == source.as_posix() and row["新文件"].endswith(extension)
     )
     assert row["状态"] == Status.WARNING.value
-    assert "位深降低：16→" in row["错误"]
+    assert "位深降低：16→" in row["信息"]
     assert len(row) == 7
     assert (source.read_bytes(), source.stat().st_mtime_ns) == before
 

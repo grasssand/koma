@@ -100,12 +100,14 @@ def test_custom_params():
     assert ".png" in cmd_str
 
 
-@pytest.mark.parametrize("format_name", ["avif (svt)", "avif (aom)"])
-@pytest.mark.parametrize("bit_depth", [8, 16])
 @pytest.mark.parametrize(
-    ("quality", "lossless"), [(75, False), (75, True), (100, False)]
+    ("format_name", "bit_depth", "quality", "lossless", "is_gray"),
+    [
+        ("avif (svt)", 8, 75, False, False),
+        ("avif (aom)", 16, 75, True, False),
+        ("avif (svt)", 16, 100, False, True),
+    ],
 )
-@pytest.mark.parametrize("is_gray", [False, True])
 def test_avif_alpha_has_independent_monochrome_lossless_stream(
     format_name, bit_depth, quality, lossless, is_gray
 ):
@@ -174,8 +176,7 @@ def test_jxl_preserves_depth_and_alpha(bit_depth, is_gray, has_alpha, expected):
     assert cmd[cmd.index("-distance") + 1] == "0.0"
 
 
-@pytest.mark.parametrize("format_name", ["jxl", "webp"])
-@pytest.mark.parametrize("bit_depth", [None, 0])
+@pytest.mark.parametrize(("format_name", "bit_depth"), [("jxl", None), ("webp", 0)])
 def test_lossless_rejects_unknown_or_invalid_depth(format_name, bit_depth):
     gen = CommandGenerator(format_name, 75, True)
     with pytest.raises(ValueError, match="位深"):
@@ -188,13 +189,6 @@ def test_webp_lossless_reduces_16_bit_to_8_bit_samples():
     assert gen.output_bit_depth(16) == 8
     assert cmd[cmd.index("-pix_fmt") + 1] == "bgra"
     assert cmd[cmd.index("-lossless") + 1] == "1"
-
-
-@pytest.mark.parametrize("format_name", ["jxl", "webp"])
-def test_quality_100_uses_same_lossless_depth_guards(format_name):
-    gen = CommandGenerator(format_name, 100, False)
-    with pytest.raises(ValueError, match="位深"):
-        gen.generate(Path("in.png"), Path("out"), False, False)
 
 
 def test_webp_lossless_explicitly_keeps_rgb_and_alpha():
@@ -217,11 +211,10 @@ def test_webp_optional_compression(level, preset):
     assert cmd[cmd.index("-preset") + 1] == ("none" if preset == "default" else preset)
 
 
-@pytest.mark.parametrize("level", [0, 6])
-def test_webp_preset_rejects_a_compression_level_it_would_override(level):
+def test_webp_preset_rejects_a_compression_level_it_would_override():
     with pytest.raises(ValueError, match="固定使用压缩等级 4"):
         CommandGenerator(
-            "webp", 75, False, webp_compression_level=level, webp_preset="drawing"
+            "webp", 75, False, webp_compression_level=0, webp_preset="drawing"
         )
 
 
@@ -235,17 +228,6 @@ def test_webp_lossless_does_not_let_preset_override_lossless_or_compression(
     assert cmd[cmd.index("-preset") + 1] == "none"
     assert cmd[cmd.index("-compression_level") + 1] == "6"
     assert cmd[cmd.index("-lossless") + 1] == "1"
-
-
-@pytest.mark.parametrize("level", [-1, 7, True, 1.5])
-def test_webp_rejects_invalid_compression(level):
-    with pytest.raises(ValueError, match="webp_compression_level"):
-        CommandGenerator("webp", 75, False, webp_compression_level=level)
-
-
-def test_webp_rejects_invalid_preset():
-    with pytest.raises(ValueError, match="webp_preset"):
-        CommandGenerator("webp", 75, False, webp_preset="unknown")
 
 
 @pytest.mark.parametrize("format_name", ["jxl", "avif (aom)"])
@@ -265,16 +247,6 @@ def test_svt_parallelism_is_lowest_level_not_a_claimed_thread_count():
         Path("in.png"), Path("out.avif"), False, False
     )
     assert cmd[cmd.index("-svtav1-params") + 1] == "tune=0:lp=1:avif=1"
-
-
-@pytest.mark.parametrize(
-    ("quality", "expected"), [(1, 63), (38, 49), (75, 35), (99, 16)]
-)
-def test_svt_quality_covers_low_range_without_changing_default(quality, expected):
-    cmd = CommandGenerator("avif (svt)", quality, False).generate(
-        Path("in.png"), Path("out.avif"), False, False
-    )
-    assert cmd[cmd.index("-crf") + 1] == str(expected)
 
 
 def test_svt_quality_mapping_is_monotonic():

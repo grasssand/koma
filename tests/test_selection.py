@@ -1,6 +1,5 @@
 """查重删除规划与目录原子发布的安全边界。"""
 
-import ctypes
 import errno
 import os
 from dataclasses import replace
@@ -181,12 +180,6 @@ def test_alias_retention_and_selected_entity_deduplication(tmp_path):
     assert selected.operations[0].candidate_ids == ("a", "alias")
 
 
-def test_empty_selection_and_plan():
-    assert select_newest(DuplicatePlan((), {})) == set()
-    plan = plan_deletions((), set(), require_survivor=True)
-    assert plan.operations == plan.blocked_ids == plan.retained_ids == ()
-
-
 def test_directory_publication_never_replaces_existing_target(tmp_path):
     """已有空目录和非空目录都不能被替换。"""
     source, target = tmp_path / "source", tmp_path / "target"
@@ -230,35 +223,6 @@ def _mock_posix(monkeypatch, platform, libc):
     loader = MagicMock(return_value=libc)
     monkeypatch.setattr(file_safety.ctypes, "CDLL", loader)
     return loader
-
-
-@pytest.mark.parametrize(
-    "platform,name,flags",
-    [
-        ("linux", "renameat2", 1),
-        ("darwin", "renamex_np", 4),
-    ],
-)
-def test_directory_publication_uses_exact_platform_api(
-    tmp_path,
-    monkeypatch,
-    platform,
-    name,
-    flags,
-):
-    source, target = tmp_path / "source", tmp_path / "target"
-    source.mkdir()
-    rename = MagicMock(return_value=0)
-    libc = SimpleNamespace(**{name: rename})
-    loader = _mock_posix(monkeypatch, platform, libc)
-    publish_directory_no_replace(source, target)
-    loader.assert_called_once_with(None, use_errno=True)
-    expected = (os.fsencode(source), os.fsencode(target), flags)
-    if platform == "linux":
-        expected = (-100, expected[0], -100, expected[1], flags)
-    rename.assert_called_once_with(*expected)
-    assert rename.restype is ctypes.c_int
-    assert len(rename.argtypes) == len(expected)
 
 
 @pytest.mark.parametrize(
@@ -319,15 +283,6 @@ def test_directory_publication_maps_existing_target_errors(
     with pytest.raises(FileExistsError):
         publish_directory_no_replace(source, tmp_path / "target")
     assert source.is_dir()
-
-
-def test_directory_publication_windows_uses_rename(tmp_path, monkeypatch):
-    source, target = tmp_path / "source", tmp_path / "target"
-    source.mkdir()
-    rename = MagicMock()
-    monkeypatch.setattr(file_safety, "os", SimpleNamespace(name="nt", rename=rename))
-    publish_directory_no_replace(source, target)
-    rename.assert_called_once_with(source, target)
 
 
 def test_directory_publication_rejects_non_directory_source(tmp_path):

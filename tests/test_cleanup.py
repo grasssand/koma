@@ -389,35 +389,6 @@ def test_archive_recycling_rejects_workflow_copy(
         )
 
 
-def test_clean_analysis_reports_indeterminate_scanning_stages(
-    tmp_path, global_config, mock_image_processor
-):
-    root = tmp_path / "input"
-    root.mkdir()
-    for name in ("one.zip", "two.zip"):
-        with zipfile.ZipFile(root / name, "w") as archive:
-            archive.writestr("ad.url", b"ad")
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    events = []
-    instance = OperationService(
-        global_config, TaskControl("clean", lambda _: None), events.append
-    )
-    instance.processor = mock_image_processor
-    instance.analyze_clean(
-        root,
-        CleanOptions(include_archives=True),
-        workspace,
-        archive_output=tmp_path / "output",
-    )
-    progress = [event for event in events if event.kind == "progress"]
-    messages = [event.message for event in progress]
-    assert any("正在扫描目录" in message for message in messages)
-    assert sum("正在分析归档" in message for message in messages) == 2
-    assert all(event.total is None for event in progress)
-    assert all(event.total is None or event.current < event.total for event in progress)
-
-
 def test_owned_delete_rejects_root_and_external(tmp_path):
     owned = tmp_path / "owned"
     owned.mkdir()

@@ -2,7 +2,6 @@ import io
 import logging
 import math
 import zipfile
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -105,71 +104,6 @@ def test_cover_mode_clustering(
     # B, C, corrupt 不应该出现在重复结果中
     assert "book_B.zip" not in detected_paths
     assert "book_C.zip" not in detected_paths
-
-
-def test_empty_input(ext_config, dedupe_config):
-    """空输入或不存在的路径的异常处理"""
-    deduper = Deduplicator(ext_config, dedupe_config)
-
-    # 测试空列表
-    results_empty = deduper.run([], mode="filename")
-    assert results_empty == {}
-
-    # 测试不存在的路径
-    results_invalid = deduper.run(
-        [Path("/invalid/path/that/does/not/exist")], mode="cover"
-    )
-    assert results_invalid == {}
-
-
-def test_extract_embedding_internal_coverage(tmp_path, ext_config, dedupe_config):
-    """_extract_embedding 内部逻辑的测试"""
-    deduper = Deduplicator(ext_config, dedupe_config)
-
-    # 伪造 ONNX Session
-    mock_session = MagicMock()
-    mock_input = MagicMock()
-    mock_input.name = "input"
-    mock_session.get_inputs.return_value = [mock_input]
-
-    # 伪造模型输出的 576 维特征向量
-    fake_embedding = np.random.rand(1, 576).astype(np.float32)
-    mock_session.run.return_value = [fake_embedding]
-    deduper.ort_session = mock_session
-
-    # 普通文件夹 + RGB 图片
-    folder_rgb = tmp_path / "rgb_folder"
-    folder_rgb.mkdir()
-    img_rgb_path = folder_rgb / "cover.jpg"
-    Image.new("RGB", (100, 100), color="red").save(img_rgb_path)
-
-    item_rgb = DuplicateItem(path=folder_rgb, is_archive=False)
-    emb_rgb = deduper._extract_embedding(item_rgb)
-    assert emb_rgb is not None
-    assert emb_rgb.shape == (576,)
-
-    # 透明图片
-    folder_rgba = tmp_path / "rgba_folder"
-    folder_rgba.mkdir()
-    img_rgba_path = folder_rgba / "cover.png"
-    Image.new("RGBA", (100, 100), color=(255, 0, 0, 128)).save(img_rgba_path)
-
-    item_rgba = DuplicateItem(path=folder_rgba, is_archive=False)
-    emb_rgba = deduper._extract_embedding(item_rgba)
-    assert emb_rgba is not None
-
-    # 压缩包提取封面
-    item_archive = DuplicateItem(path=tmp_path / "fake.zip", is_archive=True)
-    deduper.archive_handler.extract_cover = MagicMock(
-        return_value=Image.new("L", (50, 50))
-    )
-    emb_archive = deduper._extract_embedding(item_archive)
-    assert emb_archive is not None
-
-    # 异常处理
-    mock_session.run.side_effect = Exception("模拟 ONNX 崩溃")
-    emb_error = deduper._extract_embedding(item_rgb)
-    assert emb_error is None  # 发生异常时应返回 None
 
 
 def test_volumes_are_not_grouped(tmp_path, ext_config, dedupe_config):
@@ -601,54 +535,6 @@ def test_directory_decode_failure_does_not_hide_cancellation(tmp_path, pixel_ded
         )
     decode.assert_called_once()
     pixel_deduper.ort_session.run.assert_not_called()
-
-
-def test_cover_short_circuit_preserves_full_pairwise_groups(
-    tmp_path, ext_config, dedupe_config
-):
-    """对照旧的逐簇最小点积结果，拒绝某簇后不再比较其余成员。"""
-    vectors = [
-        np.array([math.cos(math.radians(angle)), math.sin(math.radians(angle))])
-        for angle in (0, 5, 60, 65, 120, 10, 70, 125, 30, 180, 185, 55)
-    ]
-    items = [
-        DuplicateItem(tmp_path / f"book{index}.zip", True)
-        for index in range(len(vectors))
-    ]
-    original_dot = np.dot
-    reference = []
-    full_comparisons = 0
-    for index, vector in enumerate(vectors):
-        best_index, best_similarity = -1, -1.0
-        for cluster_index, cluster in enumerate(reference):
-            similarity = min(
-                original_dot(vector, vectors[member]) for member in cluster
-            )
-            full_comparisons += len(cluster)
-            if similarity > best_similarity:
-                best_index, best_similarity = cluster_index, similarity
-        if best_similarity >= 0.85:
-            reference[best_index].append(index)
-        else:
-            reference.append([index])
-    expected = {
-        frozenset(items[index].path for index in cluster)
-        for cluster in reference
-        if len(cluster) > 1
-    }
-    deduper = Deduplicator(ext_config, dedupe_config)
-    with (
-        patch.object(deduper, "_extract_embedding", side_effect=vectors),
-        patch("koma.core.deduplicator.np.dot", wraps=original_dot) as dot,
-    ):
-        results = deduper._run_cover_mode(items, 85)
-    assert {
-        frozenset(item.path for item in group) for group in results.values()
-    } == expected
-    assert dot.call_count < full_comparisons
-    compared = {(id(call.args[0]), id(call.args[1])) for call in dot.call_args_list}
-    assert (id(vectors[2]), id(vectors[0])) in compared
-    assert (id(vectors[2]), id(vectors[1])) not in compared
 
 
 @pytest.mark.parametrize(

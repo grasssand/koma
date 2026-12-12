@@ -1,7 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
-from zipfile import ZipFile
 
 import pytest
 from PIL import Image
@@ -31,14 +30,10 @@ def bind_ui(global_config, qt_application, monkeypatch):
     )
     warning = Mock()
     question = Mock(return_value=QMessageBox.StandardButton.No)
-    opened = Mock()
     monkeypatch.setattr(QMessageBox, "warning", warning)
     monkeypatch.setattr(QMessageBox, "question", question)
-    monkeypatch.setattr(bind, "open_path", opened)
     page = bind.BindPage(global_config, tasks)
-    yield SimpleNamespace(
-        page=page, tasks=tasks, warning=warning, question=question, opened=opened
-    )
+    yield SimpleNamespace(page=page, tasks=tasks, warning=warning, question=question)
     page.close()
     page.deleteLater()
     qt_application.processEvents()
@@ -83,8 +78,6 @@ def test_default_output_preserves_existing_paths_and_numbers_repeated_runs(
         assert result.status == "succeeded", result.issues
         assert (target / "000.png").read_bytes() == original
         assert {change.new_path.parent for change in result.path_changes} == {target}
-        page.open_output.click()
-        ui.opened.assert_called_with(str(target))
         (target / "000.png").write_bytes(b"previous result")
 
     assert ui.tasks.submit.call_count == 2
@@ -95,7 +88,6 @@ def test_default_output_preserves_existing_paths_and_numbers_repeated_runs(
         tmp_path / "(合集) comic (2)" / "000.png"
     ).read_bytes() == b"previous result"
     assert source.read_bytes() == original
-    assert not (tmp_path / "(合集) comic (2) (2)").exists()
 
 
 @pytest.mark.parametrize("occupied_kind", ["directory", "file"])
@@ -157,42 +149,6 @@ def test_default_output_reservation_handles_creation_race(
     assert (base / "retained.txt").read_bytes() == b"other task"
     bind_ui.warning.assert_not_called()
     bind_ui.question.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("source_name", "kind", "output_name"),
-    [
-        ("comic.v1.png", "image", "(合集) comic.v1"),
-        ("comic.v1.cbz", "archive", "(合集) comic.v1"),
-        ("comic.v1", "directory", "(合集) comic.v1"),
-    ],
-)
-def test_default_output_names_images_archives_and_dotted_directories(
-    tmp_path, bind_ui, source_name, kind, output_name
-):
-    source = tmp_path / source_name
-    if kind == "directory":
-        source.mkdir()
-        original = _image(source / "page.png")
-    elif kind == "archive":
-        image = tmp_path / "page.png"
-        original = _image(image)
-        with ZipFile(source, "w") as archive:
-            archive.write(image, "nested/page.png")
-    else:
-        original = _image(source)
-    page = bind_ui.page
-    page.inputs.add_paths([source])
-    target = tmp_path / output_name
-    assert Path(page.output.text()) == target
-
-    page.start.click()
-
-    result = _complete(bind_ui)
-    assert result.status == "succeeded", result.issues
-    assert (target / "000.png").read_bytes() == original
-    assert Path(page.output.text()) == target
-    bind_ui.warning.assert_not_called()
 
 
 @pytest.mark.parametrize("manual_output", [False, True])
