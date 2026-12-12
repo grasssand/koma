@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -77,6 +77,7 @@ class UpscalePage(QWidget):
         self._jobs: dict[str, _Job] = {}
         self._active_job: str | None = None
         self._cancelling: set[str] = set()
+        self._preview_requested = False
         self._submitting = False
         self._submission_events: list[TaskEvent] = []
         self._submission_results: list[tuple[str, OperationResult]] = []
@@ -314,8 +315,20 @@ class UpscalePage(QWidget):
         return submitted
 
     def _generate(self) -> None:
-        if self._active_job is not None or self._closing:
+        if self._closing:
             return
+        if self._active_job is not None:
+            job = self._jobs.get(self._active_job)
+            if (
+                self._active_job in self._cancelling
+                and job is not None
+                and job.kind in {"load", "preview"}
+            ):
+                self._preview_requested = True
+                self.status.setText("当前预览正在安全结束；结束后将按新参数生成。")
+                return
+            if job is None or job.kind != "preview":
+                return
         try:
             options = self._options()
             session = self._sample_session
@@ -382,6 +395,8 @@ class UpscalePage(QWidget):
     def _preview_closed(self, window) -> None:
         if window in self.preview_windows:
             self.preview_windows.remove(window)
+        if not self.preview_windows:
+            self._preview_requested = False
         for task_id, job in tuple(self._jobs.items()):
             if job.window is window:
                 self.tasks.cancel(task_id)
@@ -491,6 +506,8 @@ class UpscalePage(QWidget):
                 if event.payload == "running":
                     logger.info("%s：开始运行", job.title)
                 elif event.payload == "queued":
+                    if window is not None and not window.is_closed:
+                        window.set_status("已排队；等待前面的任务结束。")
                     return
             elif (
                 event.kind == "upscale_preview"
@@ -560,7 +577,14 @@ class UpscalePage(QWidget):
                 problem = "\n".join(issue.message for issue in result.issues[:8])
                 if not problem and result.status == "failed":
                     problem = message
-                window.set_status("")
+                if job.kind in {"load", "preview"} and result.status == "cancelled":
+                    window.set_status(
+                        "本次预览已安全取消；正在按新参数准备下一次预览。"
+                        if self._preview_requested
+                        else "本次预览已安全取消。"
+                    )
+                else:
+                    window.set_status("")
                 window.set_problem(problem)
             if job.kind == "load":
                 if result.status == "succeeded" and job.session is not None:
@@ -599,12 +623,20 @@ class UpscalePage(QWidget):
                 job.snapshot.close()
             self._refresh_models()
             self._update_controls()
+            if (
+                self._preview_requested
+                and self._active_job is None
+                and not self._closing
+            ):
+                self._preview_requested = False
+                QTimer.singleShot(0, self._generate)
 
     def _mark_stale(self, *_args) -> None:
         self._update_network_visibility()
         job = self._jobs.get(self._active_job)
-        if job is not None and job.kind in {"load", "preview"}:
+        if job is not None and job.kind == "load":
             self._cancel()
+            self._update_controls()
 
     def _queue_export(self, snapshot, destination, page_ids) -> None:
         held = snapshot.retain()
@@ -682,8 +714,19 @@ class UpscalePage(QWidget):
                     )
 
     def _update_controls(self) -> None:
+        active = self._jobs.get(self._active_job)
+        preview_can_queue = (
+            active is not None and active.kind == "preview" and not self._closing
+        ) or (
+            self._active_job in self._cancelling
+            and active is not None
+            and active.kind == "load"
+            and not self._closing
+        )
         idle = self._active_job is None and not self._closing
-        self.preview_button.setEnabled(idle and bool(self.input.text().strip()))
+        self.preview_button.setEnabled(
+            (idle or preview_can_queue) and bool(self.input.text().strip())
+        )
         self.start.setEnabled(
             idle
             and bool(self.input.text().strip())
@@ -705,6 +748,7 @@ class UpscalePage(QWidget):
 
     def prepare_shutdown(self) -> None:
         self._closing = True
+        self._preview_requested = False
         self._update_controls()
 
     def close_sessions(self) -> None:

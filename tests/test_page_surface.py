@@ -947,6 +947,55 @@ def test_upscale_run_and_preview_do_not_persist_preferences(
     assert surface.config.upscaler.device == "auto"
 
 
+def test_ncnn_preview_click_queues_new_model_without_cancelling_current(
+    upscale_surface,
+):
+    from koma.core.task import TaskEvent
+
+    surface = upscale_surface
+    surface.store.ready.add("realcugan")
+    page = surface.page
+    page.options.controls["bw_model"].setCurrentIndex(
+        page.options.controls["bw_model"].findData("realcugan")
+    )
+    _load_upscale(surface)
+    surface.store.ready.add("waifu2x")
+    first_window = page.preview_windows[0]
+    first_task_id = page._active_job
+    assert first_task_id is not None
+    surface.tasks.event.emit(
+        TaskEvent(first_task_id, None, "state", "正在生成模型结果", payload="running")
+    )
+    assert first_window._status_message == "正在生成模型结果"
+
+    page.options.controls["bw_model"].setCurrentIndex(
+        page.options.controls["bw_model"].findData("waifu2x")
+    )
+    assert first_task_id not in page._cancelling
+    assert page.preview_button.isEnabled()
+    page.preview_button.click()
+
+    second_task_id = surface.tasks.submissions[-1][0]
+    assert second_task_id != first_task_id
+    assert page._active_job == first_task_id
+    assert page._jobs[second_task_id].request.parameters.bw_model == "waifu2x"
+    assert surface.tasks.finish().status == "succeeded"
+    surface.pool.drain()
+    assert first_window.snapshot.complete
+    assert first_window.snapshot.pages[0].model_id == "realcugan"
+    assert first_window._status_message != "正在生成模型结果"
+    assert page._active_job == second_task_id
+
+    assert surface.tasks.finish().status == "succeeded"
+    surface.pool.drain()
+    assert surface.engine.calls == [
+        ("realcugan", 2, "auto"),
+        ("waifu2x", 2, "auto"),
+    ]
+    assert page.preview_windows[1].snapshot.pages[0].model_id == "waifu2x"
+    assert not page._preview_requested
+
+
 def test_upscale_windows_share_samples_and_queued_export_survives_close(
     upscale_surface, tmp_path, monkeypatch, qt_application
 ):

@@ -351,7 +351,8 @@ class PreviewSession:
     ) -> OperationResult:
         if (
             request.session_id != self.session_id
-            or request.generation != self.generation
+            or request.sample_set_id != self.sample_set_id
+            or self._closed
         ):
             return OperationResult("cancelled")
         generation_files = None
@@ -583,7 +584,7 @@ class PreviewSession:
                                 raise RuntimeError("高清化批次返回了多余的页面结果")
             inventory.verify()
             control.checkpoint()
-            if request.generation != self.generation:
+            if request.sample_set_id != self.sample_set_id or self._closed:
                 return OperationResult("cancelled")
             snapshot = replace(snapshot, pages=tuple(rows)).retain()
             generation_files.close()

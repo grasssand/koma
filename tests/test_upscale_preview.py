@@ -350,19 +350,33 @@ def test_pinned_a_survives_b_regeneration_source_change_and_main_close(tmp_path)
     assert all(not root.exists() for root in roots)
 
 
-def test_generation_and_source_changes_cannot_publish_new_results(tmp_path):
+def test_queued_generations_run_and_source_changes_do_not_publish(tmp_path):
     item, engine, source = session(tmp_path)
+    frozen = None
     try:
-        request = item.request(UpscaleOptions(), device="cpu")
-        item.request(UpscaleOptions(scale=4), device="cpu")
-        result = item.generate(request, control=control(), emit=lambda _event: None)
-        assert result.status == "cancelled" and not engine.calls
+        first = item.request(UpscaleOptions(), device="cpu")
+        second = item.request(UpscaleOptions(scale=4), device="cpu")
+        assert first.sample_set_id == second.sample_set_id
+
+        result = item.generate(first, control=control(), emit=lambda _event: None)
+        assert result.status == "succeeded"
+        frozen = item.current.retain()
+        result = item.generate(second, control=control(), emit=lambda _event: None)
+        assert result.status == "succeeded"
+        assert frozen.parameters.scale == 2
+        assert item.current.parameters.scale == 4
+        assert frozen.pages[0].result_path.is_file()
+        assert engine.calls
+
+        previous = item.current
         request = item.request(UpscaleOptions(), device="cpu")
         (source / "001.png").write_bytes(b"modified")
         result = item.generate(request, control=control(), emit=lambda _event: None)
         assert result.status == "failed"
-        assert item.current is None
+        assert item.current is previous
     finally:
+        if frozen is not None:
+            frozen.close()
         item.close()
 
 
