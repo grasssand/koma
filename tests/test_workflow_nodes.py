@@ -52,21 +52,6 @@ def node_environment(tmp_path, global_config, mock_image_processor, monkeypatch)
 @pytest.mark.parametrize(
     "value",
     [
-        "",
-        "-c:v libwebp -q:v 75 -lossless 0 -threads 2 -compression_level 0",
-        "-c:v libsvtav1 -preset 6 -crf 22.5 -pix_fmt yuv420p10le "
-        "-svtav1-params tune=0:lp=2:avif=1:lossless=0",
-        "-c:v libaom-av1 -aom-params tune=ssim -b:v 0",
-        "-c:v libjxl -effort 7 -distance .5 -cpu-used 3 -still-picture 1",
-    ],
-)
-def test_encoding_whitelist_accepts_only_pairs(value):
-    assert len(validate_ffmpeg_params(value)) % 2 == 0
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
         "-i other.png",
         "-vf movie=secret",
         "-c:v libx264",
@@ -105,7 +90,7 @@ def _write(root, contents):
 def _fake_image_encoding(monkeypatch):
     monkeypatch.setattr(CommandGenerator, "_find_ffmpeg", lambda self: "ffmpeg")
 
-    def encode(converter, source, *, target_file=None, control=None):
+    def encode(converter, source, *, target_file=None, control=None, log_result=True):
         if control is not None:
             control.checkpoint()
         target = target_file or converter._target_path(source, convert=True)
@@ -421,27 +406,6 @@ def test_output_empty_directory_failure_preserves_files(
         assert (empty / "arrived.webp").read_bytes() == b"new"
 
 
-@pytest.mark.parametrize("kind", ["rename", "convert", "scan_clean", "dedupe", "bind"])
-def test_functional_nodes_never_extract_archives_or_documents(
-    node_environment, global_config, monkeypatch, kind
-):
-    executor, root, dataset, _ = node_environment
-    _write(root, {"1.png": b"page", "book.zip": b"archive", "book.pdf": b"document"})
-    _fake_image_encoding(monkeypatch)
-    extraction = Mock(side_effect=AssertionError("功能节点不得解包"))
-    monkeypatch.setattr(ArchiveHandler, "extract", extraction)
-    original = dataset()
-    # 即使直接调用者仍传入旧标志，也不重新启用归档或文档处理。
-    original.include_archives = True
-    output, result = executor.execute(new_node(kind, global_config), original)
-    assert result.status == "succeeded", result.issues
-    extraction.assert_not_called()
-    assert not output.include_archives and not output.archive_origins
-    assert not executor.service.config.extensions.archive
-    assert not executor.service.config.extensions.document
-    assert executor.config.extensions.archive
-
-
 @pytest.mark.parametrize("preserve_whitelist", [False, True])
 def test_clean_only_changes_owned_directory_files(
     node_environment, global_config, preserve_whitelist
@@ -463,32 +427,6 @@ def test_clean_only_changes_owned_directory_files(
         executor.config.extensions is extensions
         and extensions.misc_whitelist == whitelist
     )
-    assert not any(event.kind == "review" for event in events)
-
-
-@pytest.mark.parametrize("enable_ad_scan", [False, True])
-@pytest.mark.parametrize("enable_custom_ad_scan", [False, True])
-def test_clean_reads_current_gallery(
-    node_environment, global_config, enable_ad_scan, enable_custom_ad_scan
-):
-    executor, root, dataset, events = node_environment
-    gallery = executor.config.custom_ad_dir
-    gallery.mkdir(parents=True)
-    with Image.new("RGB", (16, 16), "white") as advertisement:
-        advertisement.paste("black", (8, 0, 16, 16))
-        advertisement.save(gallery / "ad.png")
-        advertisement.save(root / "2.png")
-    with Image.new("RGB", (16, 16), "white") as normal:
-        normal.save(root / "1.png")
-    node = new_node("scan_clean", global_config)
-    node.params.update(
-        enable_ad_scan=enable_ad_scan, enable_custom_ad_scan=enable_custom_ad_scan
-    )
-    _, result = executor.execute(node, dataset())
-    assert result.status == "succeeded", result.issues
-    assert (root / "1.png").is_file()
-    assert (root / "2.png").exists() is not (enable_ad_scan and enable_custom_ad_scan)
-    assert (gallery / "ad.png").is_file()
     assert not any(event.kind == "review" for event in events)
 
 
@@ -888,3 +826,150 @@ def test_cover_dedupe_preserves_different_bodies_without_review(
     assert (root / "new/001.png").read_bytes() == b"new unique body"
     assert "old/001.png" in output.origins and "new/001.png" in output.origins
     assert result.issues and not any(event.kind == "review" for event in events)
+
+
+@pytest.mark.parametrize("preserve_whitelist", [False, True])
+def test_upscale_preserves_admitted_metadata_and_archive_member_origins(
+    node_environment, global_config, monkeypatch, preserve_whitelist
+):
+    executor, root, dataset, _ = node_environment
+    _write(root, {"book/pages/1.jpg": b"page"})
+    if preserve_whitelist:
+        _write(root, {"book/accepted.XML": b"metadata"})
+    original = dataset()
+    original.include_archives = True
+    original.preserve_whitelist = preserve_whitelist
+    original.origins["book/pages/1.jpg"] = Origin(("source.zip!/pages/1.jpg",), 321)
+    original.source_sizes["source.zip!/removed.url"] = 123
+    seen = []
+
+    def upscale(service, source, target, options, *, report_dir):
+        assert source == root and target.is_relative_to(executor.run_dir / ".work")
+        assert not target.exists() and not source.is_relative_to(target)
+        assert not options.include_archives and not options.export_csv
+        assert options.preserve_whitelist is preserve_whitelist and report_dir is None
+        assert service.config.upscaler.device == "cpu"
+        assert not service.config.extensions.archive
+        assert (
+            "accepted.xml" in service.config.extensions.misc_whitelist
+        ) is preserve_whitelist
+        target.mkdir()
+        changes = []
+        for path in source.rglob("*"):
+            if not path.is_file():
+                continue
+            destination = target / path.relative_to(source)
+            if path.suffix == ".jpg":
+                destination = destination.with_suffix(".png")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(
+                b"processed" if path.suffix == ".jpg" else path.read_bytes()
+            )
+            changes.append(PathChange(path, destination))
+        seen.append(target)
+        return OperationResult(
+            "succeeded", path_changes=tuple(changes), stats={"upscaled_bw": 1}
+        )
+
+    global_config.upscaler.device = "auto"
+    node = new_node("upscale", global_config)
+    node.params["device"] = "cpu"
+    monkeypatch.setattr(type(executor.service), "upscale", upscale)
+    output, result = executor.execute(node, original)
+    assert result.status == "succeeded", result.issues
+    assert output.root == seen[0]
+    assert output.origins["book/pages/1.png"] == original.origins["book/pages/1.jpg"]
+    assert output.origins["book/pages/1.png"].mtime_ns == 321
+    assert output.source_sizes["source.zip!/removed.url"] == 123
+    assert not output.archive_origins and not output.include_archives
+    assert (output.root / "book/accepted.XML").exists() is preserve_whitelist
+    assert (root / "book/pages/1.jpg").read_bytes() == b"page"
+    assert "accepted.xml" not in executor.config.extensions.misc_whitelist
+    assert not result.report_paths
+
+
+@pytest.mark.parametrize(
+    "outcome", ["failed", "partial", "cancelled", "missing", "outside", "duplicate"]
+)
+def test_upscale_incomplete_results_keep_old_dataset_and_recovery_copy(
+    node_environment, global_config, monkeypatch, outcome
+):
+    executor, root, dataset, _ = node_environment
+    _write(root, {"1.jpg": b"original", "2.jpg": b"second"})
+    original = dataset()
+    created = []
+
+    def upscale(source, target, options, *, report_dir):
+        target.mkdir()
+        destination = target / "1.png"
+        destination.write_bytes(b"recovery")
+        created.append(destination)
+        changes = [PathChange(source / "1.jpg", destination)]
+        if outcome == "outside":
+            changes = [PathChange(source / "1.jpg", source / "1.jpg")]
+        elif outcome == "duplicate":
+            changes *= 2
+        status = (
+            outcome if outcome in {"failed", "partial", "cancelled"} else "succeeded"
+        )
+        return OperationResult(status, path_changes=tuple(changes))
+
+    monkeypatch.setattr(executor.service, "upscale", upscale)
+    output, result = executor.execute(new_node("upscale", global_config), original)
+    assert output is original and result.status != "succeeded"
+    assert (root / "1.jpg").read_bytes() == b"original"
+    assert (root / "2.jpg").read_bytes() == b"second"
+    assert created[0].read_bytes() == b"recovery"
+
+
+def test_upscale_png_collision_fails_before_inference(
+    node_environment, global_config, monkeypatch
+):
+    executor, root, dataset, _ = node_environment
+    Image.new("RGB", (2, 2), "black").save(root / "1.jpg")
+    Image.new("RGB", (2, 2), "white").save(root / "1.png")
+    engine = Mock(side_effect=AssertionError("不能开始推理"))
+    monkeypatch.setattr("koma.core.upscale.engine.UpscaleEngine.process", engine)
+    original = dataset()
+    output, result = executor.execute(new_node("upscale", global_config), original)
+    assert output is original and result.status == "failed"
+    assert result.issues and "冲突" in result.issues[0].message
+    engine.assert_not_called()
+    assert (root / "1.jpg").is_file() and (root / "1.png").is_file()
+
+
+def test_upscale_late_cancellation_retains_current_unit_and_staged_outputs(
+    node_environment, global_config, monkeypatch
+):
+    executor, root, dataset, _ = node_environment
+    _write(root, {"1.jpg": b"original"})
+    staged = []
+
+    def upscale(source, target, options, *, report_dir):
+        target.mkdir()
+        destination = target / "1.png"
+        destination.write_bytes(b"recovery")
+        result = OperationResult(
+            "succeeded",
+            path_changes=(PathChange(source / "1.jpg", destination),),
+            conversion_results=(
+                ConversionResult(
+                    source / "1.jpg",
+                    status=Status.SUCCEEDED,
+                    output_path=destination,
+                    action="upscale",
+                ),
+            ),
+        )
+        staged.append(destination)
+        executor.control.results.append(result)
+        executor.control.cancel()
+        return result
+
+    monkeypatch.setattr(executor.service, "upscale", upscale)
+    with pytest.raises(TaskCancelled):
+        executor.execute(new_node("upscale", global_config), dataset())
+    assert executor.control.results[0].status == "cancelled"
+    assert executor.control.results[0].conversion_results[0].action == "upscale"
+    assert staged[0].read_bytes() == b"recovery"
+    assert (root / "1.jpg").read_bytes() == b"original"

@@ -28,7 +28,7 @@ from koma.core.workflow.model import WorkflowDefinition, WorkflowNode
 from koma.ui.icons import icon as feature_icon
 
 _NODE_MIME = "application/x-koma-node"
-_INTERNAL_KINDS = {"scan_clean", "rename", "convert", "dedupe", "bind"}
+_INTERNAL_KINDS = {"scan_clean", "rename", "convert", "upscale", "dedupe", "bind"}
 _NODE_TITLES = {
     "input": "输入文件夹",
     "scan_clean": "扫描清理",
@@ -37,6 +37,7 @@ _NODE_TITLES = {
     "dedupe": "归档查重",
     "bind": "合集装订",
     "output": "输出文件夹",
+    "upscale": "高清放大",
 }
 _STATE_TITLES = {
     "pending": "待执行",
@@ -84,11 +85,10 @@ def _node_summary(node: WorkflowNode) -> tuple[str, ...]:
         return (
             f"前缀：{params.get('prefix') or '（无）'}",
             f"起始编号：{params.get('start_index', 0)}",
-            "导出 CSV" if params.get("export_csv") else "不导出 CSV",
         )
     if node.kind == "convert":
         quality = (
-            "无损" if params.get("lossless") else f"质量 {params.get('quality', '')}"
+            "无损" if params.get("lossless") else f"质量：{params.get('quality', '')}"
         )
         return (f"图片格式：{params.get('format', '').upper()}", quality)
     if node.kind == "dedupe":
@@ -102,7 +102,27 @@ def _node_summary(node: WorkflowNode) -> tuple[str, ...]:
         return tuple(summary)
     if node.kind == "bind":
         return (
-            f"前缀：{params.get('prefix') or '（无）'}；起始编号：{params.get('start_index', 0)}",
+            f"前缀：{params.get('prefix') or '（无）'}\n",
+            f"起始编号：{params.get('start_index', 0)}",
+        )
+    if node.kind == "upscale":
+        model_labels = {
+            "mangajanai": "MangaJaNai",
+            "illustrationjanai-denoise": "IllustrationJaNai V3 denoise",
+            "illustrationjanai-detail": "IllustrationJaNai V3 detail",
+            "realcugan": "Real-CUGAN",
+            "waifu2x": "waifu2x",
+            "none": "不处理",
+        }
+        return (
+            f"黑白页：{model_labels.get(params['bw_model'], params['bw_model'])}",
+            f"彩色页：{model_labels.get(params['color_model'], params['color_model'])}"
+            + (
+                f" / {params.get('color_network', '')}"
+                if params.get("color_network")
+                else ""
+            ),
+            f"放大倍率：{params['scale']}×",
         )
     return ()
 
@@ -679,7 +699,7 @@ class WorkflowScene(QGraphicsScene):
 
 
 class WorkflowView(QGraphicsView):
-    """原生画布交互：Ctrl 滚轮缩放、中键平移。"""
+    """原生画布交互：滚轮缩放、中键平移。"""
 
     def __init__(
         self, scene: WorkflowScene | None = None, parent: QWidget | None = None
@@ -699,7 +719,7 @@ class WorkflowView(QGraphicsView):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._pan_position = None
-        self.setToolTip("Ctrl + 滚轮：缩放 25%–200%；中键：平移")
+        self.setToolTip("滚轮：缩放 25%–200%；中键：平移")
 
     def fit_all(self) -> None:
         scene = self.scene()
@@ -722,15 +742,12 @@ class WorkflowView(QGraphicsView):
         self.scale(target / current, target / current)
 
     def wheelEvent(self, event) -> None:
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            steps = event.angleDelta().y() / 120.0
-            if steps == 0:
-                steps = event.pixelDelta().y() / 120.0
-            steps = max(-20.0, min(20.0, steps))
-            self._set_zoom(self.transform().m11() * 1.15**steps)
-            event.accept()
-            return
-        super().wheelEvent(event)
+        steps = event.angleDelta().y() / 120.0
+        if steps == 0:
+            steps = event.pixelDelta().y() / 120.0
+        steps = max(-20.0, min(20.0, steps))
+        self._set_zoom(self.transform().m11() * 1.15**steps)
+        event.accept()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.MiddleButton:

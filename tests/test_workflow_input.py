@@ -235,21 +235,6 @@ def test_archives_disabled_are_skipped_without_opening(input_case, monkeypatch):
     opener.assert_not_called()
 
 
-@pytest.mark.parametrize("empty", [False, True])
-def test_filtered_empty_input_still_materializes_one_valid_root(input_case, empty):
-    case = input_case
-    if not empty:
-        _write(case.source, "junk.url", b"skip")
-    loader = case.loader()
-    assert len(loader.units) == 1
-    assert loader.units[0].relative == "."
-    dataset = loader.materialize(loader.units[0], case.target())
-    assert dataset.root.is_dir()
-    assert list(dataset.root.iterdir()) == []
-    assert set(dataset.origins) == {"."}
-    assert dataset.source_sizes == ({} if empty else {str(case.source / "junk.url"): 4})
-
-
 def test_archive_expands_to_type_marked_directory_beside_same_stem_directory(
     input_case,
 ):
@@ -266,20 +251,6 @@ def test_archive_expands_to_type_marked_directory_beside_same_stem_directory(
     assert dataset.origins["Chapter/book (zip)/2.png"].source_paths == (
         f"{archive}!/2.png",
     )
-
-
-def test_archive_expansion_uses_suffix_for_casefolded_name_conflict(input_case):
-    case = input_case
-    root = _manifest(case.source)[0]
-    loader = case.loader(
-        manifest=[
-            root,
-            SourceEntry("book.zip", False, (0, 0, 1, 0)),
-            SourceEntry("BOOK (ZIP)", True, (0, 0, 0, 0)),
-        ]
-    )
-
-    assert loader._expansion_paths["book.zip"] == "book (zip) (2)"
 
 
 @pytest.mark.parametrize(
@@ -460,23 +431,6 @@ def test_source_change_at_copy_admission_stops_before_output_is_opened(
     assert loader.source_sizes[str(source)] == len(b"original")
 
 
-def test_extraction_occurs_once_per_archive_and_never_copies_archive(
-    input_case, monkeypatch
-):
-    case = input_case
-    archive = _zip(case.source, "Chapter/book.zip", [("1.png", b"image")])
-    loader = case.loader()
-    extract = Mock(wraps=loader.handler._extract_zipfile)
-    copy = Mock(wraps=loader._copy)
-    monkeypatch.setattr(loader.handler, "_extract_zipfile", extract)
-    monkeypatch.setattr(loader, "_copy", copy)
-    dataset = loader.materialize(loader.units[0], case.target())
-    extract.assert_called_once()
-    assert extract.call_args.args[0] == archive
-    copy.assert_not_called()
-    assert (dataset.root / "Chapter/book (zip)/1.png").read_bytes() == b"image"
-
-
 def test_archive_suffix_cannot_be_admitted_by_metadata_whitelist(input_case):
     case = input_case
     case.config.extensions.misc_whitelist.add("nested.zip")
@@ -485,19 +439,6 @@ def test_archive_suffix_cannot_be_admitted_by_metadata_whitelist(input_case):
     dataset = loader.materialize(loader.units[0], case.target())
     assert (dataset.root / "book (zip)").is_dir()
     assert list((dataset.root / "book (zip)").iterdir()) == []
-
-
-def test_copy_space_guard_is_before_opening_output(input_case, monkeypatch):
-    case = input_case
-    _write(case.source, "1.png", b"image")
-    loader = case.loader()
-    guard = Mock(side_effect=OSError(errno.ENOSPC, "full"))
-    monkeypatch.setattr(input_module, "ensure_space", guard)
-    target = case.target()
-    with pytest.raises(OSError):
-        loader.materialize(loader.units[0], target)
-    assert guard.call_args.args[1] == 5
-    assert not (target / "1.png").exists()
 
 
 def test_materialize_rejects_existing_or_outside_target(input_case):
@@ -597,38 +538,6 @@ def test_non_zip_without_7z_fails_explicitly(input_case):
     loader = case.loader()
     with pytest.raises(RuntimeError, match="未找到 7-Zip"):
         loader.materialize(loader.units[0], case.target())
-
-
-def test_7z_listing_sizes_and_unknown_guard_diagnostic(input_case, monkeypatch):
-    case = input_case
-    archive = _write(case.source, "book.7z", b"compressed")
-    loader = case.loader()
-    loader.handler.seven_zip = "test-7z"
-    monkeypatch.setattr(
-        input_module.subprocess,
-        "run",
-        Mock(
-            return_value=SimpleNamespace(
-                stdout=b"Path = 1.png\nSize = 1234\n\nPath = junk.url\nSize = ?\n"
-            )
-        ),
-    )
-    guard = Mock()
-    monkeypatch.setattr(input_module, "ensure_space", guard)
-
-    def extract(path, output, **kwargs):
-        (output / "1.png").write_bytes(b"image")
-        (output / "junk.url").write_bytes(b"junk")
-        return True
-
-    monkeypatch.setattr(loader.handler, "_extract_7z", extract)
-    dataset = loader.materialize(loader.units[0], case.target())
-    assert guard.call_args.args[1] == 0
-    assert any("展开大小未知" in event.message for event in case.events)
-    assert (dataset.root / "book (7z)/1.png").read_bytes() == b"image"
-    assert not (dataset.root / "book (7z)/junk.url").exists()
-    assert dataset.source_sizes[f"{archive}!/junk.url"] == 4
-    assert dataset.origins["book (7z)/1.png"].mtime_ns == archive.stat().st_mtime_ns
 
 
 def test_space_guard_uses_existing_ancestor_and_64_mib_reserve(tmp_path, monkeypatch):

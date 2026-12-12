@@ -41,6 +41,7 @@ TITLES = {
     "convert": "格式转换",
     "dedupe": "归档查重",
     "bind": "合集装订",
+    "upscale": "高清放大",
 }
 
 
@@ -200,13 +201,11 @@ class WorkflowEditor(QWidget):
             ):
                 if source.strip():
                     source_path = Path(source).expanduser().absolute()
-                    self._suggested_output_dir = str(
-                        output_directory(
-                            f"工作流-{self.draft.name.strip()}",
-                            source_path,
-                            unique=False,
-                        )
-                    )
+                    self._suggested_output_dir = output_directory(
+                        f"工作流-{self.draft.name.strip()}",
+                        source_path,
+                        unique=False,
+                    ).as_posix()
                 else:
                     self._suggested_output_dir = ""
                 output.params["output_dir"] = self._suggested_output_dir
@@ -332,14 +331,6 @@ class WorkflowEditor(QWidget):
                 note.setWordWrap(True)
                 layout.addWidget(note)
                 options = _OutputParams(**node.params)
-            elif node.kind == "bind":
-                note = QLabel(
-                    "递归读取输入，按自然顺序将图片连续编号后扁平输出；"
-                    "同名白名单文件只保留装订顺序最后一份。"
-                )
-                note.setWordWrap(True)
-                layout.addWidget(note)
-                options = NODE_OPTIONS[node.kind](**node.params)
             else:
                 options = NODE_OPTIONS[node.kind](**node.params)
             inline_after = {}
@@ -408,8 +399,8 @@ class WorkflowEditor(QWidget):
                 path = Path(params[name]).expanduser()
                 control = self.form.controls[name]
                 base = Path(str(control.property("komaPathBase") or self.path_base))
-                params[name] = str(
-                    (path if path.is_absolute() else base / path).absolute()
+                params[name] = (
+                    (path if path.is_absolute() else base / path).absolute().as_posix()
                 )
             candidate = copy.deepcopy(node)
             candidate.params = params

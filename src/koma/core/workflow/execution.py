@@ -106,6 +106,13 @@ class WorkflowExecution:
             following, result = executor.execute(node, dataset)
         except TaskCancelled:
             parts = self.control.results[result_start:]
+            if node.kind in {"convert", "upscale"}:
+                parts = [self._map_page_results(dataset, part) for part in parts]
+            if node.kind == "upscale":
+                parts = [
+                    self._map_path_changes(dataset, part, all_sources=True)
+                    for part in parts
+                ]
             self._record(
                 node,
                 OperationResult(
@@ -131,31 +138,12 @@ class WorkflowExecution:
                     origin = dataset.origins.get(relative)
                     if origin is not None:
                         self.converted_sources.update(origin.source_paths)
-        if node.kind == "convert" and result.conversion_results:
-            mapped_results = []
-            for converted in result.conversion_results:
-                relative = Path(converted.file).relative_to(dataset.root).as_posix()
-                origin = dataset.origins[relative]
-                mapped_results.extend(
-                    replace(converted, file=source) for source in origin.source_paths
-                )
-            result = replace(result, conversion_results=tuple(mapped_results))
-        if node.kind == "output":
-            mapped_changes = []
-            for change in result.path_changes:
-                relative = change.old_path.relative_to(dataset.root).as_posix()
-                origin = dataset.origins[relative]
-                source = origin.source_paths[0]
-                if "!/" in source:
-                    archive, member = source.split("!/", 1)
-                    mapped_changes.append(
-                        PathChange(Path(archive), change.new_path, member)
-                    )
-                else:
-                    mapped_changes.append(
-                        PathChange(Path(source), change.new_path, change.source_member)
-                    )
-            result = replace(result, path_changes=tuple(mapped_changes))
+        if node.kind in {"convert", "upscale"}:
+            result = self._map_page_results(dataset, result)
+        if node.kind in {"output", "upscale"}:
+            result = self._map_path_changes(
+                dataset, result, all_sources=node.kind == "upscale"
+            )
         self._record(node, result)
         if result.status != "succeeded":
             self._state(node, "failed", f"节点停止: {result.status}")
@@ -165,6 +153,35 @@ class WorkflowExecution:
         self.assert_owned()
         executor.reclaim_completed(node, dataset, following)
         return following
+
+    @staticmethod
+    def _map_page_results(dataset: Dataset, result: OperationResult) -> OperationResult:
+        mapped = []
+        for page in result.conversion_results:
+            relative = Path(page.file).relative_to(dataset.root).as_posix()
+            origin = dataset.origins[relative]
+            mapped.extend(replace(page, file=source) for source in origin.source_paths)
+        return replace(result, conversion_results=tuple(mapped))
+
+    @staticmethod
+    def _map_path_changes(
+        dataset: Dataset, result: OperationResult, *, all_sources: bool
+    ) -> OperationResult:
+        """正常与取消终态共用原始身份，不能把临时副本当成报告来源。"""
+        mapped = []
+        for change in result.path_changes:
+            relative = change.old_path.relative_to(dataset.root).as_posix()
+            origin = dataset.origins[relative]
+            sources = origin.source_paths if all_sources else origin.source_paths[:1]
+            for source in sources:
+                if "!/" in source:
+                    archive, member = source.split("!/", 1)
+                    mapped.append(PathChange(Path(archive), change.new_path, member))
+                else:
+                    mapped.append(
+                        PathChange(Path(source), change.new_path, change.source_member)
+                    )
+        return replace(result, path_changes=tuple(mapped))
 
     def _aggregate(self, template: Dataset) -> Dataset:
         parent = self.work / "stages" / uuid.uuid4().hex

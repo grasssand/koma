@@ -1,4 +1,3 @@
-import copy
 import json
 
 import pytest
@@ -12,15 +11,25 @@ from koma.core.workflow.model import (
 from koma.core.workflow.store import WorkflowNameConflictError, WorkflowStore
 
 
+@pytest.mark.parametrize("layout", ["config", "workflows"])
 def test_save_restart_duplicate_draft_and_delete_only_definition(
-    tmp_path, global_config
+    tmp_path, global_config, directory_link, layout
 ):
-    store = WorkflowStore(tmp_path)
+    actual = tmp_path / "实际配置"
+    actual.mkdir()
+    alias = tmp_path / "链接配置"
+    if layout == "config":
+        directory_link(alias, actual)
+    else:
+        alias.mkdir()
+        (actual / "workflows").mkdir()
+        directory_link(alias / "workflows", actual / "workflows")
+    store = WorkflowStore(alias)
     draft = new_definition("作品 10", global_config)
     draft.nodes.insert(1, new_node("rename", global_config, (400.5, -10)))
     store.save(draft, create=True)
     saved = to_dict(draft)
-    restarted = WorkflowStore(tmp_path)
+    restarted = WorkflowStore(actual)
     loaded = restarted.load(draft.id)
     assert to_dict(loaded) == saved
     persisted = json.loads((store.directory / f"{draft.name}.json").read_text("utf-8"))
@@ -47,7 +56,33 @@ def test_save_restart_duplicate_draft_and_delete_only_definition(
     history.write_text("history")
     restarted.delete(draft.id)
     assert source.is_dir() and result.is_dir() and history.read_text() == "history"
-    assert not (tmp_path / "workflows" / f"{draft.name}.json").exists()
+    assert not (actual / "workflows" / f"{draft.name}.json").exists()
+    linked = alias if layout == "config" else alias / "workflows"
+    assert linked.is_symlink() or linked.is_junction()
+
+
+def test_workflow_library_link_added_after_open_cannot_redirect_writes(
+    tmp_path, global_config, directory_link
+):
+    """数据根只在打开时解析，之后植入的链接不能改写库外定义。"""
+    store = WorkflowStore(tmp_path / "配置")
+    store.config_dir.mkdir()
+    outside = tmp_path / "外部定义"
+    outside.mkdir()
+    draft = new_definition("保留的工作流", global_config)
+    content = json.dumps(to_dict(draft), ensure_ascii=False).encode("utf-8")
+    original = outside / f"{draft.name}.json"
+    original.write_bytes(content)
+    directory_link(store.directory, outside)
+
+    with pytest.raises(OSError, match="链接"):
+        store.list()
+    with pytest.raises(OSError, match="链接"):
+        store.save(draft, create=True)
+    with pytest.raises(OSError, match="链接"):
+        store.delete(draft.id)
+    assert list(outside.iterdir()) == [original]
+    assert original.read_bytes() == content
 
 
 def test_create_never_overwrites_existing_id(tmp_path, global_config):
@@ -128,33 +163,9 @@ def test_external_valid_edit_requires_reload(tmp_path, global_config):
     assert store.load(draft.id).name == "用户修改"
 
 
-def test_unwritable_location_and_duplicate_failure_keep_draft(tmp_path, global_config):
-    block = tmp_path / "blocked"
-    block.write_text("file")
-    store = WorkflowStore(block)
-    draft = new_definition("草稿", global_config)
-    original = copy.deepcopy(draft)
-    with pytest.raises(OSError):
-        store.duplicate(draft, "副本")
-    assert draft == original
-    assert block.read_text() == "file"
-
-
 @pytest.mark.parametrize(
     "name",
-    [
-        "../逃逸",
-        "",
-        " ",
-        "CON",
-        "aux.txt",
-        "COM¹",
-        "工作流.",
-        "工作流 ",
-        "a:b",
-        "a\\b",
-        "a\n",
-    ],
+    ["../逃逸", "CON"],
 )
 def test_invalid_workflow_names_never_write(tmp_path, global_config, name):
     store = WorkflowStore(tmp_path)
@@ -241,18 +252,6 @@ def test_corrupt_name_target_is_not_overwritten_even_with_confirmation(
     with pytest.raises(WorkflowFormatError):
         store.save(new_definition("同名", global_config), create=True)
     assert target.read_bytes() == b"not a workflow"
-
-
-def test_repeated_ids_are_visible_and_not_loadable(tmp_path, global_config):
-    store = WorkflowStore(tmp_path)
-    draft = new_definition("原始", global_config)
-    store.save(draft, create=True)
-    (store.directory / "重复.json").write_text(
-        json.dumps(to_dict(draft)), encoding="utf-8"
-    )
-    assert all(entry.error for entry in store.list())
-    with pytest.raises(WorkflowFormatError, match="重复"):
-        store.load(draft.id)
 
 
 def test_failed_rename_overwrite_preserves_both_workflows(

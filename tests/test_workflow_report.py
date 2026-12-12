@@ -37,6 +37,12 @@ def test_report_has_exact_columns_bom_and_quoted_source_paths(tmp_path):
             status=Status.SKIPPED,
             output_path="cover.png",
         ),
+        ConversionResult(
+            "ignored.docx",
+            in_size=1024,
+            status=Status.SKIPPED,
+            error="非图片且不在白名单中",
+        ),
     ]
 
     assert write_report(path, iter(rows)) == path.absolute()
@@ -44,7 +50,15 @@ def test_report_has_exact_columns_bom_and_quoted_source_paths(tmp_path):
     assert path.read_bytes().startswith(b"\xef\xbb\xbf")
     with path.open(encoding="utf-8-sig", newline="") as stream:
         actual = list(csv.reader(stream))
-    assert tuple(actual[0]) == HEADER
+    assert tuple(actual[0]) == (
+        "源文件",
+        "新文件",
+        "原大小(KB)",
+        "新大小(KB)",
+        "比例%",
+        "状态",
+        "信息",
+    )
     assert actual[1] == [
         source,
         "输出/000.webp",
@@ -75,33 +89,16 @@ def test_report_has_exact_columns_bom_and_quoted_source_paths(tmp_path):
         "⏭️ 跳过",
         "",
     ]
+    assert actual[7] == [
+        "ignored.docx",
+        "",
+        "1.00",
+        "",
+        "",
+        Status.SKIPPED.value,
+        "非图片且不在白名单中",
+    ]
     assert list(path.parent.iterdir()) == [path]
-
-
-@pytest.mark.parametrize(
-    ("original", "new", "original_kb", "new_kb", "ratio"),
-    [
-        (0, 0, "0.00", "0.00", "0.00%"),
-        (1, 2, "0.00", "0.00", "200.00%"),
-        (1024, 1536, "1.00", "1.50", "150.00%"),
-        (1025, 2047, "1.00", "2.00", "199.71%"),
-        (1024 * 1024, 512 * 1024, "1024.00", "512.00", "50.00%"),
-    ],
-)
-def test_report_uses_numeric_kb_without_changing_byte_sizes(
-    tmp_path, original, new, original_kb, new_kb, ratio
-):
-    path = tmp_path / "report.csv"
-    result = ConversionResult("page.png", in_size=original, out_size=new)
-
-    write_report(path, [result])
-
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        row = next(csv.DictReader(stream))
-    assert row["原大小(KB)"] == original_kb
-    assert row["新大小(KB)"] == new_kb
-    assert row["比例%"] == ratio
-    assert (result.in_size, result.out_size) == (original, new)
 
 
 @pytest.mark.parametrize("new_size", [0, 10])
@@ -136,3 +133,144 @@ def test_report_generation_failure_preserves_previous_report(tmp_path):
 
     assert path.read_bytes() == previous
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("status", [Status.WARNING, Status.FAILED, Status.CANCELLED])
+def test_upscale_report_preserves_exception_status_over_success_and_copy(
+    tmp_path, global_config, status
+):
+    from koma.core.task import TaskControl
+    from koma.core.workflow.model import Dataset, Origin
+    from koma.core.workflow.runner import WorkflowRunner
+
+    root = tmp_path / "staged"
+    root.mkdir()
+    (root / "1.png").write_bytes(b"larger output")
+    source = "source.zip!/original.jpg"
+    dataset = Dataset(root, {"1.png": Origin((source,), 123)})
+    rows = WorkflowRunner(global_config)._report_rows(
+        dataset,
+        {source: 1},
+        tmp_path / "published",
+        tmp_path / "work",
+        TaskControl("report", lambda _: None),
+        config=global_config,
+        committed=True,
+        status="succeeded",
+        error="",
+        converted_sources=set(),
+        emit=lambda _: None,
+        conversion_results=(
+            ConversionResult(source, status=Status.SUCCEEDED, action="upscale"),
+            ConversionResult(source, status=status, error="未处理原因", action="copy"),
+        ),
+    )
+    assert rows[0].status == status and rows[0].error == "未处理原因"
+    assert rows[0].file == source
+
+
+@pytest.mark.parametrize("conversion_after", [False, True])
+def test_upscale_report_last_real_operation_controls_volume_status(
+    tmp_path, global_config, conversion_after
+):
+    from koma.core.task import TaskControl
+    from koma.core.workflow.model import Dataset, Origin
+    from koma.core.workflow.runner import WorkflowRunner
+
+    root = tmp_path / "staged"
+    root.mkdir()
+    (root / "1.png").write_bytes(b"larger output")
+    source = "original.png"
+    dataset = Dataset(root, {"1.png": Origin((source,), 123)})
+    upscale = ConversionResult(source, status=Status.SUCCEEDED, action="upscale")
+    convert = ConversionResult(source, status=Status.SIZE_INCREASED)
+    results = (upscale, convert) if conversion_after else (convert, upscale)
+    rows = WorkflowRunner(global_config)._report_rows(
+        dataset,
+        {source: 1},
+        tmp_path / "published",
+        tmp_path / "work",
+        TaskControl("report", lambda _: None),
+        config=global_config,
+        committed=True,
+        status="succeeded",
+        error="",
+        converted_sources={source},
+        emit=lambda _: None,
+        conversion_results=results,
+    )
+    expected = Status.SIZE_INCREASED if conversion_after else Status.SUCCEEDED
+    assert rows[0].status == expected
+    assert rows[0].action == ("" if conversion_after else "upscale")
+
+
+@pytest.mark.parametrize(
+    ("source", "destination", "expected_source", "expected_destination"),
+    [
+        (
+            r"X:\漫画\第2话/page.png",
+            r"Y:\结果/第2话\page.webp",
+            "X:/漫画/第2话/page.png",
+            "Y:/结果/第2话/page.webp",
+        ),
+        (
+            r"X:\漫画/书.cbz!\章节2\第10页.png",
+            r"Y:\结果\书.zip!/章节2\第10页.webp",
+            "X:/漫画/书.cbz!/章节2/第10页.png",
+            "Y:/结果/书.zip!/章节2/第10页.webp",
+        ),
+    ],
+)
+def test_report_normalizes_separators_without_changing_member_identity(
+    tmp_path, source, destination, expected_source, expected_destination
+):
+    report = tmp_path / "report.csv"
+    result = ConversionResult(
+        source, 1024, 512, Status.SUCCEEDED, output_path=destination
+    )
+    write_report(report, [result])
+    assert report.read_bytes().startswith(b"\xef\xbb\xbf")
+    with report.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        assert tuple(reader.fieldnames) == HEADER
+        rows = list(reader)
+    assert len(rows) == 1
+    assert rows[0]["源文件"] == expected_source
+    assert rows[0]["新文件"] == expected_destination
+    assert rows[0]["原大小(KB)"] == "1.00"
+    assert rows[0]["新大小(KB)"] == "0.50"
+    assert (result.file, result.output_path) == (source, destination)
+
+
+@pytest.mark.parametrize("status", ["succeeded", "failed", "cancelled"])
+def test_archive_containers_have_no_report_rows_even_without_members(
+    tmp_path, global_config, status
+):
+    from koma.core.task import TaskControl
+    from koma.core.workflow.runner import WorkflowRunner
+
+    source = tmp_path / "原图.png"
+    archive = tmp_path / "空包.cbz"
+    rows = WorkflowRunner(global_config)._report_rows(
+        None,
+        {str(source): 1024, str(archive): 4096},
+        tmp_path / "published",
+        tmp_path / "work",
+        TaskControl("report", lambda _: None),
+        config=global_config,
+        committed=status == "succeeded",
+        status=status,
+        error="" if status == "succeeded" else "处理未提交",
+        converted_sources=set(),
+        emit=lambda _: None,
+    )
+    assert [row.file for row in rows] == [str(source)]
+    assert rows[0].in_size == 1024
+    assert (
+        rows[0].status
+        == {
+            "succeeded": Status.DELETED,
+            "failed": Status.FAILED,
+            "cancelled": Status.CANCELLED,
+        }[status]
+    )

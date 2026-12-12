@@ -7,8 +7,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from koma.config import ARCHIVE_OUTPUT_FORMATS, GlobalConfig
-from koma.core.file_safety import output_name
+from koma.config import ARCHIVE_OUTPUT_FORMATS, GlobalConfig, is_upscale_device
 
 
 @dataclass
@@ -35,6 +34,15 @@ class WorkflowConvertOptions:
 
 
 @dataclass
+class WorkflowUpscaleOptions:
+    bw_model: str = "mangajanai"
+    color_model: str = "illustrationjanai-denoise"
+    color_network: str = "fdat_m"
+    scale: int = 2
+    device: str = "auto"
+
+
+@dataclass
 class WorkflowDedupeOptions:
     mode: str = "filename"
     threshold: int = 85
@@ -50,6 +58,7 @@ NODE_OPTIONS = {
     "scan_clean": WorkflowCleanOptions,
     "rename": WorkflowRenameOptions,
     "convert": WorkflowConvertOptions,
+    "upscale": WorkflowUpscaleOptions,
     "dedupe": WorkflowDedupeOptions,
     "bind": WorkflowBindOptions,
 }
@@ -156,6 +165,16 @@ def validate_node_structure(node: WorkflowNode) -> None:
         "pack_format": ARCHIVE_OUTPUT_FORMATS,
         "mode": {"filename", "cover"},
         "format": {"avif (svt)", "avif (aom)", "webp", "jxl"},
+        "bw_model": {"mangajanai", "realcugan", "waifu2x", "none"},
+        "color_model": {
+            "illustrationjanai-denoise",
+            "illustrationjanai-detail",
+            "realcugan",
+            "waifu2x",
+            "none",
+        },
+        "color_network": {"", "fdat_m", "span_s", "fdat_xl"},
+        "scale": {2, 4},
         "webp_preset": {
             "default",
             "drawing",
@@ -168,6 +187,8 @@ def validate_node_structure(node: WorkflowNode) -> None:
     for name, values in enums.items():
         if name in node.params and node.params[name] not in values:
             raise WorkflowFormatError(f"{node.kind}.{name}: 无效枚举值")
+    if node.kind == "upscale" and not is_upscale_device(node.params["device"]):
+        raise WorkflowFormatError("upscale.device: 无效的运行设备")
     if node.kind == "convert" and not (0 <= node.params["webp_compression_level"] <= 6):
         raise WorkflowFormatError("convert.webp_compression_level: 参数必须在 0–6")
     path_name = (
@@ -234,7 +255,7 @@ def from_dict(data: dict) -> WorkflowDefinition:
         raise WorkflowFormatError("workflow 必须是对象")
     _keys(data, ("schema_version", "id", "name", "nodes"), "workflow")
     version = data["schema_version"]
-    if type(version) is not int or version not in {1, SCHEMA_VERSION}:
+    if type(version) is not int or version != SCHEMA_VERSION:
         raise WorkflowFormatError(f"不支持工作流 schema: {version}")
     if type(data["nodes"]) is not list:
         raise WorkflowFormatError("nodes 必须是数组")
@@ -249,32 +270,9 @@ def from_dict(data: dict) -> WorkflowDefinition:
         params = copy.deepcopy(raw["params"])
         if type(params) is not dict:
             raise WorkflowFormatError("node.params 必须是对象")
-        if kind == "convert":
-            params.setdefault(
-                "webp_compression_level",
-                WorkflowConvertOptions().webp_compression_level,
-            )
-            params.setdefault("webp_preset", WorkflowConvertOptions().webp_preset)
-        if version == 1 and kind == "output":
-            if "output_dir" in params:
-                raise WorkflowFormatError("v1 输出节点不接受 output_dir")
-            parent = params.pop("parent_dir", None)
-            if type(parent) is not str:
-                raise WorkflowFormatError("output.parent_dir: 类型错误")
-            params["output_dir"] = parent
         nodes.append(WorkflowNode(raw["id"], kind, params, (280.0 * index, 0.0)))
-    definition = WorkflowDefinition(SCHEMA_VERSION, data["id"], data["name"], nodes)
+    definition = WorkflowDefinition(version, data["id"], data["name"], nodes)
     validate_structure(definition)
-    if version == 1:
-        output = definition.nodes[-1]
-        if parent := output.params["output_dir"]:
-            output.params["output_dir"] = str(
-                Path(parent)
-                / output_name(
-                    f"工作流-{definition.name.strip()}",
-                    Path(definition.nodes[0].params["path"]).name,
-                )
-            )
     return definition
 
 
@@ -296,6 +294,9 @@ def new_node(
             name: source.get(name, default)
             for name, default in asdict(WorkflowConvertOptions()).items()
         }
+    elif kind == "upscale":
+        source = asdict(config.upscaler)
+        params = {name: source[name] for name in asdict(WorkflowUpscaleOptions())}
     elif kind in NODE_OPTIONS:
         params = asdict(NODE_OPTIONS[kind]())
     else:

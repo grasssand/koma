@@ -27,6 +27,7 @@ from koma.core.operation_models import (
     ConvertOptions,
     DedupeOptions,
     RenameOptions,
+    UpscaleOptions,
     validate_options,
 )
 from koma.core.operations import OperationService
@@ -223,6 +224,7 @@ class NodeExecutor:
                 "scan_clean": self._clean,
                 "rename": self._rename,
                 "convert": self._convert,
+                "upscale": self._upscale,
                 "dedupe": self._dedupe,
                 "bind": self._bind,
                 "output": self._output,
@@ -733,6 +735,87 @@ class NodeExecutor:
                 archive_origins={},
             ),
             origins,
+        ), result
+
+    def _upscale(self, node, dataset):
+        options = UpscaleOptions(
+            bw_model=node.params["bw_model"],
+            color_model=node.params["color_model"],
+            color_network=node.params["color_network"],
+            scale=node.params["scale"],
+            include_archives=False,
+            preserve_whitelist=dataset.preserve_whitelist,
+            export_csv=False,
+        )
+        validate_options(options)
+        paths = _inventory(dataset.root)
+        files = {path for path in paths if path.is_file()}
+        target = self._target(node, dataset)
+        ensure_space(
+            target,
+            tree_size(dataset.root, self.control),
+            self.control,
+            self.emit,
+            node.id,
+        )
+        # 白名单准入只属于输入节点；不能用中间节点重新过滤已接纳元数据。
+        service = copy.copy(self.service)
+        service.config = replace(
+            service.config,
+            upscaler=replace(service.config.upscaler, device=node.params["device"]),
+            extensions=replace(
+                service.config.extensions,
+                archive=set(),
+                misc_whitelist={
+                    path.name.lower()
+                    for path in files
+                    if path.suffix.lower()
+                    not in self.config.extensions.all_supported_img
+                },
+            ),
+        )
+        result = self._node_result(
+            service.upscale(dataset.root, target, options, report_dir=None)
+        )
+        if result.status != "succeeded":
+            return dataset, result
+        actual = {}
+        destinations = set()
+        for change in result.path_changes:
+            self.control.checkpoint()
+            if change.source_member is not None or change.old_path not in files:
+                raise RuntimeError("高清化返回了不属于当前普通副本的来源映射")
+            source = change.old_path
+            destination = change.new_path
+            relative = source.relative_to(dataset.root)
+            if destination not in {
+                target / relative,
+                target / relative.with_suffix(".png"),
+            }:
+                raise RuntimeError("高清化正式路径映射与来源层级不一致")
+            key = destination.relative_to(target).as_posix().casefold()
+            if source in actual or key in destinations:
+                raise RuntimeError("高清化正式路径映射重复")
+            actual[source] = destination
+            destinations.add(key)
+        if set(actual) != files:
+            raise RuntimeError("高清化正式路径映射未完整保留输入数据")
+        inventory = _inventory(target)
+        if {path for path in inventory if path.is_file()} != set(actual.values()):
+            raise RuntimeError("高清化产物与正式路径映射不一致")
+        origins = {".": _origin(dataset, dataset.root)}
+        for source, destination in actual.items():
+            origins[destination.relative_to(target).as_posix()] = _origin(
+                dataset, source
+            )
+        directories = [path for path in inventory if path.is_dir()]
+        for destination in directories:
+            relative = destination.relative_to(target)
+            origins[relative.as_posix()] = _origin(dataset, dataset.root / relative)
+        for destination in reversed(directories):
+            shutil.copystat(dataset.root / destination.relative_to(target), destination)
+        return self._retained(
+            replace(dataset, root=target, origins=origins, archive_origins={}), origins
         ), result
 
     def _dedupe(self, node, dataset):

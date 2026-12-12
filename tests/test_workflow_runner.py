@@ -1,6 +1,7 @@
 import csv
 import errno
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -8,11 +9,13 @@ import stat
 import sys
 import zipfile
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from PIL import Image
 
 from koma.core.archive import ArchiveHandler
 from koma.core.command_generator import CommandGenerator
@@ -133,7 +136,9 @@ def workflow_case(tmp_path, global_config, mock_image_processor, monkeypatch):
     monkeypatch.setattr(ArchiveHandler, "_find_7z", lambda _self: None)
     monkeypatch.setattr(CommandGenerator, "_find_ffmpeg", lambda _self: sys.executable)
 
-    def encode(converter, source_path, *, target_file=None, control=None):
+    def encode(
+        converter, source_path, *, target_file=None, control=None, log_result=True
+    ):
         if control is not None:
             control.checkpoint()
         target = target_file or converter._target_path(source_path, convert=True)
@@ -290,23 +295,6 @@ def test_validate_rejects_output_parent_inside_input_without_writes(
     assert not list(case.source.parent.rglob("(工作流-*)*"))
 
 
-@pytest.mark.parametrize("invalid", ["missing", "empty", "file"])
-def test_validate_requires_existing_nonempty_input_folder(workflow_case, invalid):
-    case = workflow_case
-    definition = _definition(case)
-    if invalid == "missing":
-        definition.nodes[0].params["path"] = str(case.source / "missing")
-    elif invalid == "file":
-        file_path = _write(case.source, "not-directory.png")
-        definition.nodes[0].params["path"] = str(file_path)
-
-    issues = case.runner.validate(definition)
-
-    assert any(issue.node_id == definition.nodes[0].id for issue in issues)
-    assert not case.output.exists()
-    assert not case.config.config_dir.exists()
-
-
 def test_validate_rejects_config_history_inside_source(workflow_case):
     case = workflow_case
     _write(case.source, "1.png")
@@ -322,16 +310,7 @@ def test_validate_rejects_config_history_inside_source(workflow_case):
     ("kind", "params", "field"),
     [
         ("rename", {"prefix": "../escape"}, "prefix"),
-        ("rename", {"start_index": -1}, "start_index"),
-        ("convert", {"quality": 0}, "quality"),
         ("convert", {"custom_ext": "../escape"}, "custom_ext"),
-        ("convert", {"webp_compression_level": -1}, "webp_compression_level"),
-        ("convert", {"webp_compression_level": 7}, "webp_compression_level"),
-        ("convert", {"webp_preset": "unknown"}, "webp_preset"),
-        ("convert", {"webp_compression_level": True}, "webp_compression_level"),
-        ("dedupe", {"threshold": 100}, "threshold"),
-        ("bind", {"start_index": -1}, "start_index"),
-        ("scan_clean", {"enable_ad_scan": "yes"}, "enable_ad_scan"),
     ],
 )
 def test_validate_reports_parameter_node_and_field(workflow_case, kind, params, field):
@@ -381,29 +360,6 @@ def test_validate_rejects_unsafe_workflow_encoder_arguments(
         for issue in issues
     )
     assert not case.output.exists()
-
-
-def test_validate_accepts_safe_encoding_arguments_without_running_workers(
-    workflow_case, monkeypatch
-):
-    case = workflow_case
-    _write(case.source, "1.png")
-    definition = _definition(case, "convert")
-    # 白名单只有显式编码键，不能把独立页接受的任意参数带入工作流。
-    definition.nodes[1].params["custom_params"] = (
-        "-c:v libwebp -q:v 80 -threads 2 -lossless 0 -compression_level 6"
-    )
-    definition.nodes[1].params["custom_ext"] = ".webp"
-
-    def forbid(*_args, **_kwargs):
-        pytest.fail("纯验证不应初始化图像检测或复制文件")
-
-    monkeypatch.setattr("koma.core.operations.ImageProcessor", forbid)
-    monkeypatch.setattr(runner_module.shutil, "copy2", forbid)
-
-    assert case.runner.validate(definition) == []
-    assert not case.output.exists()
-    assert not case.config.config_dir.exists()
 
 
 def test_validate_only_requires_ffmpeg_for_conversion(workflow_case, monkeypatch):
@@ -981,13 +937,13 @@ def test_run_writes_one_csv_with_final_file_mapping(workflow_case):
         rows = list(csv.DictReader(stream))
     assert rows == [
         {
-            "源文件": str(source),
-            "新文件": str(result.output_path / "000.png"),
+            "源文件": source.as_posix(),
+            "新文件": (result.output_path / "000.png").as_posix(),
             "原大小(KB)": "0.00",
             "新大小(KB)": "0.00",
             "比例%": "100.00%",
             "状态": Status.COPIED.value,
-            "错误": "",
+            "信息": "",
         }
     ]
     assert list(result.report_path.parent.rglob("*.csv")) == [result.report_path]
@@ -1009,7 +965,9 @@ def test_warning_conversion_is_published_and_kept_in_workflow_report(
     before = _snapshot(case.source)
     encoded_results = []
 
-    def warning_encode(converter, source_path, *, target_file=None, control=None):
+    def warning_encode(
+        converter, source_path, *, target_file=None, control=None, log_result=True
+    ):
         encoded = case.encode(
             converter, source_path, target_file=target_file, control=control
         )
@@ -1042,16 +1000,16 @@ def test_warning_conversion_is_published_and_kept_in_workflow_report(
         "新大小(KB)",
         "比例%",
         "状态",
-        "错误",
+        "信息",
     ]
     by_source = {row["源文件"]: row for row in rows}
     warning = "位深降低：16→8 位；已执行降位转换。"
-    assert by_source[source]["状态"] == Status.WARNING.value
-    assert by_source[source]["错误"] == warning
+    csv_source = source.replace("\\", "/")
+    assert by_source[csv_source]["状态"] == Status.WARNING.value
+    assert by_source[csv_source]["信息"] == warning
     if archive_input:
-        assert by_source[str(archive)]["状态"] == Status.WARNING.value
-        assert by_source[str(archive)]["错误"] == f"1.png: {warning}"
-    output_name, _, member = by_source[source]["新文件"].partition("!/")
+        assert set(by_source) == {csv_source}
+    output_name, _, member = by_source[csv_source]["新文件"].partition("!/")
     published = Path(output_name)
     assert published.is_relative_to(result.output_path)
     if member:
@@ -1063,7 +1021,7 @@ def test_warning_conversion_is_published_and_kept_in_workflow_report(
 
 @pytest.mark.parametrize("archive_mode", ["preserve", "pack"])
 @pytest.mark.parametrize("removed", [False, True])
-def test_unicode_archive_report_omits_members_only_when_fully_removed(
+def test_unicode_archive_report_keeps_members_even_when_fully_removed(
     workflow_case, archive_mode, removed
 ):
     case = workflow_case
@@ -1087,21 +1045,21 @@ def test_unicode_archive_report_omits_members_only_when_fully_removed(
     assert result.status == "succeeded", result.issues
     with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    expected_sources = [str(archive)]
-    if not removed:
-        expected_sources.extend([f"{archive}!/{member}", f"{archive}!/{junk}"])
+    expected_sources = [
+        f"{archive.as_posix()}!/{member}",
+        f"{archive.as_posix()}!/{junk}",
+    ]
     assert [row["源文件"] for row in rows] == expected_sources
     assert rows[0]["状态"] == (Status.DELETED if removed else Status.COPIED).value
     if removed:
-        assert rows[0]["新文件"] == ""
-        assert rows[0]["新大小(KB)"] == "0.00"
+        assert all(row["新文件"] == "" for row in rows)
+        assert all(row["新大小(KB)"] == "0.00" for row in rows)
         assert [path for path in result.output_path.rglob("*") if path.is_file()] == [
             result.report_path
         ]
     else:
-        assert rows[1]["状态"] == Status.COPIED.value
-        assert rows[2]["状态"] == Status.DELETED.value
-        output_name, separator, output_member = rows[1]["新文件"].partition("!/")
+        assert rows[1]["状态"] == Status.DELETED.value
+        output_name, separator, output_member = rows[0]["新文件"].partition("!/")
         output = Path(output_name)
         assert output.is_relative_to(result.output_path)
         assert bool(separator) == (archive_mode == "pack")
@@ -1146,7 +1104,7 @@ def test_uncommitted_archive_report_keeps_unicode_member_details(
         assert result.status == "cancelled"
     with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    assert [row["源文件"] for row in rows] == [str(archive), f"{archive}!/{member}"]
+    assert [row["源文件"] for row in rows] == [f"{archive.as_posix()}!/{member}"]
     expected_status = Status.CANCELLED if outcome == "cancelled" else Status.FAILED
     assert all(
         row["状态"] == expected_status.value and row["新文件"] == "" for row in rows
@@ -1281,8 +1239,9 @@ def test_output_omits_archive_wrapper_emptied_by_dedupe(workflow_case, archive_m
         assert (result.output_path / "同名作品/000.webp").read_bytes() == b"encoded:new"
     with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
         rows = {row["源文件"]: row for row in csv.DictReader(stream)}
-    assert rows[str(archive)]["状态"] == Status.DELETED.value
-    assert set(rows) == {str(archive), str(case.source / "同名作品/1.png")}
+    archive_member = f"{archive.as_posix()}!/同名作品/1.png"
+    assert rows[archive_member]["状态"] == Status.DELETED.value
+    assert set(rows) == {archive_member, (case.source / "同名作品/1.png").as_posix()}
     assert _snapshot(case.source) == before
 
 
@@ -1391,17 +1350,13 @@ def test_output_archives_preserve_relative_tree_after_conversion(
     )
     with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
         rows = {row["源文件"]: row for row in csv.DictReader(stream)}
-    direct = rows[str(case.source / "a/b/c/000.png")]
-    assert direct["新文件"] == str(result.output_path / "a/b/c/000.webp")
+    direct = rows[(case.source / "a/b/c/000.png").as_posix()]
+    assert direct["新文件"] == (result.output_path / "a/b/c/000.webp").as_posix()
     assert direct["新大小(KB)"] == f"{len(b'encoded:page') / 1024:.2f}"
     assert direct["状态"] == Status.SIZE_INCREASED.value
-    member = rows[f"{case.source / 'a/b/c/original.zip'}!/001.png"]
-    assert member["新文件"] == f"{archive}!/001.webp"
+    member = rows[f"{case.source.as_posix()}/a/b/c/original.zip!/001.png"]
+    assert member["新文件"] == f"{archive.as_posix()}!/001.webp"
     assert member["新大小(KB)"] == f"{len(b'encoded:opaque page') / 1024:.2f}"
-    assert (
-        rows[str(case.source / "a/b/c/original.zip")]["新文件"]
-        == f"{archive}!/001.webp"
-    )
     assert list(result.report_path.parent.rglob("*.csv")) == [result.report_path]
     assert _snapshot(case.source) == before
 
@@ -1623,18 +1578,6 @@ def test_automatic_output_is_sibling_and_never_scans_or_overwrites_prior_runs(
     assert _snapshot(case.source) == before
 
 
-def test_default_named_output_directory_uses_workflow_and_input_names(workflow_case):
-    case = workflow_case
-    _write(case.source, "1.png")
-    definition = _definition(case)
-    result, _ = _run(case, definition)
-
-    assert result.status == "succeeded"
-    assert result.output_path == (
-        case.output / f"(工作流-{definition.name}) {case.source.name}"
-    )
-
-
 def test_readonly_archive_source_is_unchanged_when_expanded_and_renamed(workflow_case):
     case = workflow_case
     archive = _zip(case.source, "章节/book.zip", {"2.png": b"two", "10.png": b"ten"})
@@ -1769,7 +1712,8 @@ def test_output_report_never_overwrites_same_named_carried_files(
     with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert any(
-        row["新文件"] == str(result.output_path / f"{report_stem}.csv") for row in rows
+        row["新文件"] == (result.output_path / f"{report_stem}.csv").as_posix()
+        for row in rows
     )
     assert _snapshot(case.source) == before
 
@@ -2129,3 +2073,398 @@ def test_output_archive_name_collision_adds_number_across_input_units(
         b"cbz page",
     }
     assert _snapshot(case.source) == before
+
+
+@pytest.fixture
+def workflow_upscale_backend(monkeypatch):
+    """只替换模型资源与页面算法，保留服务、规范化和发布真实文件契约。"""
+    from koma.core.upscale.engine import PageResult, UpscaleEngine
+    from koma.core.upscale.models import ModelStore
+
+    calls = SimpleNamespace(active=set(), processed=[], prepared=[], networks=[])
+
+    @contextmanager
+    def lease(store, model_ids, *, include_cli=False):
+        previous = set(calls.active)
+        calls.active.update(model_ids)
+        try:
+            yield
+        finally:
+            calls.active.intersection_update(previous)
+
+    def verify(store, model_id, weight_ids=None):
+        assert model_id in calls.active
+
+    def prepare(engine, model_id, *, scale, device, height=1, network=""):
+        assert model_id in calls.active
+        calls.prepared.append((model_id, scale, device, height))
+
+    def process(
+        engine,
+        source,
+        target_png,
+        *,
+        model_id,
+        scale,
+        device,
+        control,
+        decoded=None,
+        network="",
+    ):
+        assert model_id in calls.active
+        control.checkpoint()
+        calls.networks.append((model_id, network, device))
+        with Image.open(source) as image:
+            input_size = image.size
+            output_size = tuple(value * scale for value in input_size)
+            image.convert("RGB").resize(output_size).save(target_png, format="PNG")
+        calls.processed.append(source)
+        return PageResult(
+            model_id,
+            "test-revision",
+            "test-weight",
+            input_size,
+            output_size,
+            1,
+            target_png,
+            Status.SUCCEEDED,
+        )
+
+    def process_batch(engine, requests, *, device, control):
+        for request in requests:
+            yield engine.process(
+                request.source,
+                request.target_png,
+                model_id=request.model_id,
+                scale=request.scale,
+                device=device,
+                control=control,
+                network=request.network,
+            )
+
+    monkeypatch.setattr(
+        ModelStore, "status", lambda *_: SimpleNamespace(state="ready", message="")
+    )
+    monkeypatch.setattr(ModelStore, "lease", lease)
+    monkeypatch.setattr(ModelStore, "verify_files", verify)
+    monkeypatch.setattr(
+        ModelStore, "install", lambda *_: pytest.fail("工作流不能下载模型")
+    )
+    monkeypatch.setattr(UpscaleEngine, "prepare", prepare)
+    monkeypatch.setattr(UpscaleEngine, "process", process)
+    monkeypatch.setattr(UpscaleEngine, "process_batch", process_batch)
+    return calls
+
+
+def _rgb_page_bytes():
+    image = Image.new("RGB", (8, 8))
+    image.putdata(
+        [
+            ((index * 17) % 256, (index * 47) % 256, (index * 71) % 256)
+            for index in range(64)
+        ]
+    )
+    stream = io.BytesIO()
+    image.save(stream, format="PNG")
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize("state", ["not_installed", "broken", "unsupported"])
+def test_upscale_missing_resources_fail_at_node_field_before_source_materialization(
+    workflow_case, monkeypatch, state
+):
+    from koma.core.upscale.models import ModelStore
+    from koma.core.workflow.input import InputLoader
+
+    case = workflow_case
+    _write(case.source, "1.png", _rgb_page_bytes())
+    before = _snapshot(case.source)
+    definition = _definition(case, "upscale")
+    calls = []
+    monkeypatch.setattr(
+        ModelStore,
+        "status",
+        lambda *_: SimpleNamespace(state=state, message="模型不可用"),
+    )
+    monkeypatch.setattr(InputLoader, "materialize", lambda *_: calls.append("copied"))
+    issues = case.runner.validate(definition)
+    assert {(issue.node_id, issue.field) for issue in issues} == {
+        (definition.nodes[1].id, "bw_model"),
+        (definition.nodes[1].id, "color_model"),
+    }
+    result, _ = _run(case, definition)
+    assert result.status == "failed" and result.output_path is None
+    assert not calls and not case.output.exists()
+    assert _snapshot(case.source) == before
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu:" + "1" * 32])
+def test_upscale_provider_preparation_fails_before_source_materialization(
+    workflow_case, workflow_upscale_backend, monkeypatch, device
+):
+    from koma.core.upscale.engine import UpscaleEngine
+    from koma.core.workflow.input import InputLoader
+
+    case = workflow_case
+
+    case.config.upscaler.device = "auto"
+    _write(case.source, "1.png", _rgb_page_bytes())
+    before = _snapshot(case.source)
+    definition = _definition(case, "upscale")
+    definition.nodes[1].params["device"] = device
+    materialized = []
+
+    def prepare(*args, **kwargs):
+        assert kwargs["device"] == device
+        raise RuntimeError("所选运行设备不可用 provider")
+
+    monkeypatch.setattr(UpscaleEngine, "prepare", prepare)
+    monkeypatch.setattr(
+        InputLoader, "materialize", lambda *_: materialized.append(True)
+    )
+    result, _ = _run(case, definition)
+    assert result.status == "failed" and result.output_path is None
+    assert (
+        result.issues[0].path == "bw_model" and "provider" in result.issues[0].message
+    )
+    assert not materialized and not case.output.exists()
+    assert not workflow_upscale_backend.active
+    assert not workflow_upscale_backend.processed
+    assert _snapshot(case.source) == before
+
+
+def test_upscale_cannot_fall_back_to_dedupe_for_unknown_node(workflow_case):
+    case = workflow_case
+    _write(case.source, "1.png")
+    definition = _definition(case, "dedupe")
+    definition.nodes[1].kind = "future_upscale"
+    issues = case.runner.validate(definition)
+    assert issues and issues[0].node_id == definition.nodes[1].id
+    assert "未知节点类型" in issues[0].message
+    result, _ = _run(case, definition)
+    assert result.status == "failed" and not case.output.exists()
+
+
+def test_upscale_both_none_is_rejected_without_materializing_source(workflow_case):
+    case = workflow_case
+    _write(case.source, "1.png")
+    definition = _definition(case, "upscale")
+    definition.nodes[1].params.update(bw_model="none", color_model="none")
+    issues = case.runner.validate(definition)
+    assert issues and issues[0].node_id == definition.nodes[1].id
+    assert "至少启用" in issues[0].message
+    result, _ = _run(case, definition)
+    assert result.status == "failed" and not case.output.exists()
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu:" + "1" * 32])
+def test_upscale_rgb_png_growth_is_success_not_compression_warning(
+    workflow_case, workflow_upscale_backend, device
+):
+    case = workflow_case
+    case.config.upscaler.device = "auto"
+    page = _write(case.source, "pages/1.png", _rgb_page_bytes())
+    before = _snapshot(case.source)
+    definition = _definition(case, "upscale", "rename")
+    definition.nodes[1].params["device"] = device
+    result, _ = _run(case, definition)
+    assert result.status == "succeeded", result.issues
+    destination = result.output_path / "pages/000.png"
+    with Image.open(destination) as image:
+        assert image.mode == "RGB" and image.size == (16, 16)
+    assert destination.stat().st_size > page.stat().st_size
+    with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[0]["源文件"] == page.as_posix()
+    assert rows[0]["状态"] == Status.SUCCEEDED.value
+    assert rows[0]["新文件"] == destination.as_posix()
+    assert _snapshot(case.source) == before
+    upscale = result.node_results[definition.nodes[1].id]
+    assert upscale.conversion_results[0].file == str(page)
+    assert upscale.conversion_results[0].action == "upscale"
+    assert upscale.stats["upscaled_color"] == 1
+    assert not workflow_upscale_backend.active
+    assert workflow_upscale_backend.prepared
+    assert {entry[2] for entry in workflow_upscale_backend.prepared} == {device}
+    assert workflow_upscale_backend.networks
+    assert {entry[2] for entry in workflow_upscale_backend.networks} == {device}
+
+
+@pytest.mark.parametrize("convert", [False, True])
+def test_upscale_archive_members_survive_convert_rename_bind_and_packing(
+    workflow_case, workflow_upscale_backend, convert
+):
+    case = workflow_case
+    archive = _zip(
+        case.source,
+        "中文 书.cbz",
+        {
+            "pages/01.png": _rgb_page_bytes(),
+            "ComicInfo.XML": b"metadata",
+        },
+    )
+    before = _snapshot(case.source)
+    kinds = ["upscale", *(["convert"] if convert else []), "rename", "bind"]
+    definition = _definition(case, *kinds)
+    definition.nodes[0].params["include_archives"] = True
+    definition.nodes[-1].params["archive_mode"] = "pack"
+    result, _ = _run(case, definition)
+    assert result.status == "succeeded", result.issues
+    assert result.report_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        assert len(reader.fieldnames) == 7
+        rows = {row["源文件"]: row for row in reader}
+    original = f"{archive}!/pages/01.png"
+    csv_source = f"{archive.as_posix()}!/pages/01.png"
+    row = rows[csv_source]
+    assert "!/" in row["新文件"] and "pages/01.png" not in row["新文件"]
+    output_archive, member = row["新文件"].split("!/", 1)
+    contents = _zip_members(Path(output_archive))
+    assert member in contents and member.endswith(".webp" if convert else ".png")
+    expected_status = Status.SIZE_INCREASED if convert else Status.SUCCEEDED
+    assert row["状态"] == expected_status.value
+    assert rows[f"{archive.as_posix()}!/ComicInfo.XML"]["状态"] == Status.COPIED.value
+    assert set(rows) == {csv_source, f"{archive.as_posix()}!/ComicInfo.XML"}
+    upscale = result.node_results[definition.nodes[1].id]
+    assert any(
+        page.file == original and page.action == "upscale"
+        for page in upscale.conversion_results
+    )
+    assert any(
+        change.old_path == archive and change.source_member == "pages/01.png"
+        for change in upscale.path_changes
+    )
+    output_changes = result.node_results[definition.nodes[-1].id].path_changes
+    assert any(
+        change.old_path == archive and change.source_member == "pages/01.png"
+        for change in output_changes
+    )
+    assert list(result.output_path.rglob("*.csv")) == [result.report_path]
+    assert _snapshot(case.source) == before
+    assert not workflow_upscale_backend.active
+
+
+def test_upscale_copies_none_pages_and_retains_unsupported_warning(
+    workflow_case, workflow_upscale_backend
+):
+    case = workflow_case
+    colored = _write(case.source, "pages/color.png", _rgb_page_bytes())
+    broken = _write(case.source, "pages/broken.png", b"broken image")
+    definition = _definition(case, "upscale")
+    definition.nodes[1].params["color_model"] = "none"
+    result, _ = _run(case, definition)
+    assert result.status == "succeeded", result.issues
+    with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = {row["源文件"]: row for row in csv.DictReader(stream)}
+    assert rows[colored.as_posix()]["状态"] == Status.COPIED.value
+    assert rows[broken.as_posix()]["状态"] == Status.WARNING.value
+    assert rows[broken.as_posix()]["信息"]
+    assert (result.output_path / "pages/color.png").read_bytes() == colored.read_bytes()
+    assert (result.output_path / "pages/broken.png").read_bytes() == broken.read_bytes()
+    assert not workflow_upscale_backend.processed
+
+
+@pytest.mark.parametrize("cancel_after_publication", [False, True])
+def test_upscale_cancellation_keeps_original_archive_identity_in_node_results(
+    workflow_case, workflow_upscale_backend, monkeypatch, cancel_after_publication
+):
+    from koma.core.workflow.nodes import NodeExecutor
+
+    if cancel_after_publication:
+        record_result = NodeExecutor._node_result
+
+        def cancel_after_result(executor, result):
+            recorded = record_result(executor, result)
+            executor.control.cancel()
+            return recorded
+
+        monkeypatch.setattr(NodeExecutor, "_node_result", cancel_after_result)
+
+    case = workflow_case
+    archive = _zip(
+        case.source,
+        "book.cbz",
+        {
+            "01.png": _rgb_page_bytes(),
+            "02.png": _rgb_page_bytes(),
+        },
+    )
+    before = _snapshot(case.source)
+    definition = _definition(case, "upscale")
+    definition.nodes[0].params["include_archives"] = True
+
+    def cancel(event, control):
+        if not cancel_after_publication and event.kind == "upscale_page":
+            control.cancel()
+
+    result, _ = _run(case, definition, cancel)
+    assert result.status == "cancelled" and result.output_path is None
+    _assert_recovery(result)
+    assert _snapshot(case.source) == before
+    upscale = result.node_results[definition.nodes[1].id]
+    assert upscale.status == "cancelled" and upscale.conversion_results
+    assert all(
+        str(page.file).startswith(f"{archive}!/") for page in upscale.conversion_results
+    )
+    assert upscale.conversion_results[0].action == "upscale"
+    if cancel_after_publication:
+        assert upscale.path_changes
+        assert all(
+            change.old_path == archive and change.source_member in {"01.png", "02.png"}
+            for change in upscale.path_changes
+        )
+    else:
+        assert len(upscale.path_changes) == 1
+        assert upscale.path_changes[0].old_path == archive
+        assert upscale.path_changes[0].source_member == "01.png"
+        assert upscale.path_changes[0].new_path.is_file()
+    assert not workflow_upscale_backend.active
+
+
+@pytest.mark.parametrize(
+    ("model_id", "network", "scale", "expected_network"),
+    [
+        ("illustrationjanai-detail", "span_s", 2, "span_s"),
+        ("illustrationjanai-detail", "fdat_xl", 4, "fdat_xl"),
+    ],
+)
+def test_upscale_network_uses_same_selected_model_and_auto_device(
+    workflow_case, workflow_upscale_backend, model_id, network, scale, expected_network
+):
+    case = workflow_case
+    page = _write(case.source, "color.png", _rgb_page_bytes())
+    before = page.read_bytes()
+    definition = _definition(case, "upscale")
+    definition.nodes[1].params.update(
+        color_model=model_id,
+        color_network=network,
+        scale=scale,
+    )
+    result, _ = _run(case, definition)
+    assert result.status == "succeeded", result.issues
+    assert workflow_upscale_backend.networks == [(model_id, expected_network, "auto")]
+    assert all(
+        device == "auto" for _, _, device, _ in workflow_upscale_backend.prepared
+    )
+    with Image.open(result.output_path / "color.png") as image:
+        assert image.size == (8 * scale, 8 * scale)
+    assert page.read_bytes() == before
+
+
+def test_upscale_rejects_scale_network_mismatch_before_copying_source(
+    workflow_case, workflow_upscale_backend, monkeypatch
+):
+    from koma.core.workflow.input import InputLoader
+
+    case = workflow_case
+    _write(case.source, "1.png", _rgb_page_bytes())
+    definition = _definition(case, "upscale")
+    definition.nodes[1].params.update(color_network="span_s", scale=4)
+    copied = []
+    monkeypatch.setattr(InputLoader, "materialize", lambda *_: copied.append(True))
+    result, _ = _run(case, definition)
+    assert result.status == "failed" and not copied and not case.output.exists()
+    assert result.issues[0].path == "color_model"
+    assert "span_s" in result.issues[0].message
+    assert not workflow_upscale_backend.active

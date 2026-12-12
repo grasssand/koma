@@ -10,12 +10,13 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
 from natsort import natsorted
 
-from koma.config import GlobalConfig
+from koma.config import GlobalConfig, is_upscale_device
 from koma.core.archive import ArchiveHandler
 from koma.core.cleanup import delete_owned_path
 from koma.core.command_generator import CommandGenerator
@@ -34,6 +35,7 @@ from koma.core.operation_models import (
     ConvertOptions,
     DedupeOptions,
     RenameOptions,
+    UpscaleOptions,
     validate_options,
 )
 from koma.core.report import write_report
@@ -125,7 +127,11 @@ class WorkflowRunner:
                 try:
                     validate_node_structure(node)
                 except (ValueError, TypeError) as node_error:
-                    field = str(node_error).split(":", 1)[0].split(".")[-1]
+                    field = (
+                        "kind"
+                        if str(node_error).startswith("未知节点类型")
+                        else str(node_error).split(":", 1)[0].split(".")[-1]
+                    )
                     return [ValidationIssue(node.id, field, str(node_error))]
             return [ValidationIssue(None, "definition", str(error))]
         source = None
@@ -209,6 +215,16 @@ class WorkflowRunner:
                             "preserve_whitelist": input_params["preserve_whitelist"],
                         }
                     )
+                elif node.kind == "upscale":
+                    options = UpscaleOptions(
+                        bw_model=params["bw_model"],
+                        color_model=params["color_model"],
+                        color_network=params["color_network"],
+                        scale=params["scale"],
+                        include_archives=input_params["include_archives"],
+                        preserve_whitelist=input_params["preserve_whitelist"],
+                        export_csv=False,
+                    )
                 elif node.kind == "bind":
                     options = BindOptions(
                         **{
@@ -216,8 +232,11 @@ class WorkflowRunner:
                             "preserve_whitelist": input_params["preserve_whitelist"],
                         }
                     )
-                else:
+                elif node.kind == "dedupe":
                     options = DedupeOptions(**params, policy="keep_newest")
+                else:
+                    issues.append(ValidationIssue(node.id, "kind", "未知节点类型"))
+                    continue
                 for field_name in ("prefix", "custom_ext"):
                     value = params.get(field_name, "")
                     if value:
@@ -226,6 +245,23 @@ class WorkflowRunner:
                         except ValueError as error:
                             raise ValueError(f"{field_name}: {error}") from error
                 validate_options(options)
+                if node.kind == "upscale":
+                    from koma.core.upscale.models import ModelStore
+
+                    store = ModelStore(config.config_dir)
+                    for field in ("bw_model", "color_model"):
+                        model_id = params[field]
+                        if model_id == "none":
+                            continue
+                        model_status = store.status(model_id)
+                        if model_status.state not in {"ready", "in_use"}:
+                            issues.append(
+                                ValidationIssue(
+                                    node.id,
+                                    field,
+                                    model_status.message or "所选高清化模型未就绪",
+                                )
+                            )
                 if node.kind == "convert":
                     validate_ffmpeg_params(options.custom_params)
                     if options.custom_params and not options.custom_ext:
@@ -296,6 +332,82 @@ class WorkflowRunner:
             issues.append(ValidationIssue(None, "dependencies", str(error)))
         return issues
 
+    def _prepare_upscale(
+        self,
+        definition: WorkflowDefinition,
+        config: GlobalConfig,
+        resources: ExitStack,
+        control: TaskControl,
+    ) -> list[ValidationIssue]:
+        """复制来源前占用、验权重并准备实际后端；全程不下载资源。"""
+        nodes = [node for node in definition.nodes if node.kind == "upscale"]
+        if not nodes:
+            return []
+        from koma.core.upscale.cli import CliBackend
+        from koma.core.upscale.engine import UpscaleEngine
+        from koma.core.upscale.models import ModelStore
+
+        store = ModelStore(config.config_dir)
+        engine = UpscaleEngine(store.root, cli_backend=CliBackend(config.config_dir))
+        leased = set()
+        prepared = set()
+        try:
+            for node in nodes:
+                device = node.params["device"]
+                if not is_upscale_device(device):
+                    return [ValidationIssue(node.id, "device", "运行设备参数无效")]
+                for field in ("bw_model", "color_model"):
+                    model_id = node.params[field]
+                    if model_id == "none":
+                        continue
+                    control.checkpoint()
+                    try:
+                        lease_key = (model_id, device != "cpu")
+                        if lease_key not in leased:
+                            resources.enter_context(
+                                store.lease((model_id,), include_cli=device != "cpu")
+                            )
+                            leased.add(lease_key)
+                        model = store.catalog()[model_id]
+                        network = (
+                            node.params["color_network"]
+                            or model.default_network(node.params["scale"])
+                            if field == "color_model" and model.networks
+                            else ""
+                        )
+                        key = model_id, node.params["scale"], network, device
+                        if key in prepared:
+                            continue
+                        model.weight(node.params["scale"], 1, network=network)
+                        weights = tuple(
+                            weight
+                            for weight in model.weights
+                            if weight.scale == node.params["scale"]
+                            and weight.network == network
+                        )
+                        store.verify_files(
+                            model_id, tuple(weight.id for weight in weights)
+                        )
+                        height = 1
+                        for weight in weights:
+                            engine.prepare(
+                                model_id,
+                                scale=node.params["scale"],
+                                device=device,
+                                height=height,
+                                network=network,
+                            )
+                            height = (
+                                (weight.height_max + 1) if weight.height_max else height
+                            )
+                        prepared.add(key)
+                    except (OSError, ValueError, RuntimeError, ImportError) as error:
+                        return [ValidationIssue(node.id, field, str(error))]
+            return []
+        finally:
+            # 预检会话不带入节点；lease 则一直持有到工作流终态。
+            engine.release()
+
     def _assert_owned(self, run_dir: Path) -> None:
         _no_links(run_dir)
         value = run_dir.stat()
@@ -324,13 +436,6 @@ class WorkflowRunner:
             outputs = mapped.setdefault(source, [])
             if all(existing != path for existing, _ in outputs):
                 outputs.append((path, size))
-            if "!/" in source:
-                archive_source = source.split("!/", 1)[0]
-                if archive_source in source_sizes:
-                    archive_path = path
-                    archive_outputs = mapped.setdefault(archive_source, [])
-                    if all(existing != archive_path for existing, _ in archive_outputs):
-                        archive_outputs.append((archive_path, size))
 
         if committed and dataset is not None:
             handler = ArchiveHandler(config.extensions)
@@ -371,30 +476,43 @@ class WorkflowRunner:
                 for source in origin.source_paths:
                     add_output(source, str(output_root / relative), path.stat().st_size)
 
-        warning_by_source: dict[str, list[str]] = {}
-        for converted in conversion_results:
-            source = str(converted.file)
-            if converted.status != Status.WARNING or source not in mapped:
-                continue
-            warning_by_source.setdefault(source, []).append(converted.error)
-            if "!/" in source:
-                archive_source, member = source.split("!/", 1)
-                if archive_source in mapped:
-                    warning_by_source.setdefault(archive_source, []).append(
-                        f"{member}: {converted.error}"
-                    )
-        warning_text = {
+        messages_by_source: dict[str, list[str]] = {}
+        exceptional_status = {}
+        upscaled_sources = set()
+        copied_sources = set()
+        priority = {Status.WARNING: 1, Status.CANCELLED: 2, Status.FAILED: 3}
+        for page in conversion_results:
+            source = str(page.file)
+            if page.action == "upscale" and page.status == Status.SUCCEEDED:
+                upscaled_sources.add(source)
+            elif (
+                not page.action
+                and source in converted_sources
+                and page.status != Status.COPIED
+            ):
+                upscaled_sources.discard(source)
+            elif page.action == "copy":
+                copied_sources.add(source)
+            if page.status in priority and source in mapped:
+                previous = exceptional_status.get(source)
+                if previous is None or priority[page.status] > priority[previous]:
+                    exceptional_status[source] = page.status
+                messages_by_source.setdefault(source, []).append(page.error)
+        error_text = {
             source: "\n".join(dict.fromkeys(messages))
-            for source, messages in warning_by_source.items()
+            for source, messages in messages_by_source.items()
         }
+        volume_sources = converted_sources - upscaled_sources
 
+        archive_suffixes = {suffix.casefold() for suffix in config.extensions.archive}
         rows = []
         for source in natsorted(source_sizes):
-            # 整包无保留产物时只记录归档本身，不重复列出全部删除成员。
-            if committed and "!/" in source:
-                archive_source = source.split("!/", 1)[0]
-                if archive_source in source_sizes and archive_source not in mapped:
-                    continue
+            # 容器仅作为输入载体；CSV 与任务统计始终按包内成员列行。
+            if (
+                "!/" not in source
+                and Path(source).suffix.casefold() in archive_suffixes
+            ):
+                continue
             original_size = source_sizes[source]
             outputs = mapped.get(source, ())
             if not committed:
@@ -407,15 +525,16 @@ class WorkflowRunner:
             elif outputs:
                 new_path = "; ".join(path for path, _ in outputs)
                 new_size = sum(size for _, size in outputs)
-                warning = warning_text.get(source, "")
                 row_status = (
-                    Status.WARNING
-                    if source in warning_text
+                    exceptional_status[source]
+                    if source in exceptional_status
                     else conversion_status(original_size, new_size)
-                    if source in converted_sources
+                    if source in volume_sources
+                    else Status.SUCCEEDED
+                    if source in upscaled_sources
                     else Status.COPIED
                 )
-                row_error = warning
+                row_error = error_text.get(source, "")
             else:
                 new_path = ""
                 new_size = 0
@@ -429,6 +548,17 @@ class WorkflowRunner:
                     out_size=new_size,
                     status=row_status,
                     error=row_error,
+                    action=(
+                        "upscale"
+                        if committed
+                        and source in upscaled_sources
+                        and source not in volume_sources
+                        else "copy"
+                        if committed
+                        and source in copied_sources
+                        and source not in volume_sources
+                        else ""
+                    ),
                 )
             )
         return rows
@@ -464,6 +594,28 @@ class WorkflowRunner:
                 None,
                 report_path,
                 issues=tuple(Issue(issue.field, issue.message) for issue in validation),
+            )
+        resources = ExitStack()
+        try:
+            resource_issues = self._prepare_upscale(
+                definition, config, resources, control
+            )
+        except TaskCancelled:
+            resources.close()
+            return RunResult("cancelled", run_id, None, report_path)
+        except Exception:
+            resources.close()
+            raise
+        if resource_issues:
+            resources.close()
+            return RunResult(
+                "failed",
+                run_id,
+                None,
+                report_path,
+                issues=tuple(
+                    Issue(issue.field, issue.message) for issue in resource_issues
+                ),
             )
 
         manifest: list[SourceEntry] = []
@@ -681,6 +833,8 @@ class WorkflowRunner:
         except Exception as error:
             problems.append(Issue(None, str(error)))
             status = "partial" if committed else "failed"
+        finally:
+            resources.close()
 
         all_source_sizes = dict(initial_sizes)
         if dataset is not None:

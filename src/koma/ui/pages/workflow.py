@@ -1,6 +1,7 @@
 """工作流定义、运行控制与本次输出和 CSV 报告。"""
 
 import os
+from contextlib import ExitStack
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
 from koma.config import GlobalConfig
 from koma.core.file_safety import output_directory
 from koma.core.task import OperationResult, RunResult, TaskEvent
+from koma.core.upscale.models import ModelStore
 from koma.core.workflow.model import (
     ValidationIssue,
     WorkflowDefinition,
@@ -80,9 +82,9 @@ def _run_summary(definition: WorkflowDefinition) -> str:
     output_dir = nodes[-1].params["output_dir"]
     if not output_dir:
         source = Path(nodes[0].params["path"]).expanduser().absolute()
-        output_dir = str(
-            output_directory(f"工作流-{definition.name.strip()}", source, unique=False)
-        )
+        output_dir = output_directory(
+            f"工作流-{definition.name.strip()}", source, unique=False
+        ).as_posix()
     summary = [
         f"输入：{nodes[0].params['path']}",
         f"输出目录：{output_dir}",
@@ -100,7 +102,10 @@ def _run_summary(definition: WorkflowDefinition) -> str:
 
 class WorkflowPage(QWidget):
     def __init__(
-        self, config: GlobalConfig, tasks: TaskManager, parent: QWidget | None = None
+        self,
+        config: GlobalConfig,
+        tasks: TaskManager,
+        parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.config = config
@@ -109,6 +114,7 @@ class WorkflowPage(QWidget):
         self.runner = WorkflowRunner(config)
         self.editor = WorkflowEditor(config, self)
         self.task_id: str | None = None
+        self._upscale_lease: ExitStack | None = None
         self._persisted_id: str | None = None
         self._output_path: Path | None = None
         self._report_path: Path | None = None
@@ -516,9 +522,35 @@ class WorkflowPage(QWidget):
         def work(control, emit):
             return runner.run(definition, control=control, emit=emit)
 
+        resources = ExitStack()
         try:
-            self.task_id = self.tasks.submit(work, title="工作流")
-        except RuntimeError as error:
+            model_ids = tuple(
+                dict.fromkeys(
+                    node.params[field]
+                    for node in definition.nodes
+                    if node.kind == "upscale"
+                    for field in ("bw_model", "color_model")
+                    if node.params[field] != "none"
+                )
+            )
+            if model_ids:
+                store = ModelStore(self.config.config_dir)
+                models = store.catalog()
+                include_cli = any(
+                    node.kind == "upscale"
+                    and node.params["device"] != "cpu"
+                    and any(
+                        node.params[field] != "none"
+                        and models[node.params[field]].runtime == "onnx"
+                        for field in ("bw_model", "color_model")
+                    )
+                    for node in definition.nodes
+                )
+                resources.enter_context(store.lease(model_ids, include_cli=include_cli))
+            self.task_id = self.tasks.submit(work, title="工作流", show_in_tasks=True)
+            self._upscale_lease = resources
+        except (OSError, ValueError, RuntimeError) as error:
+            resources.close()
             _message(self, "提交工作流失败", str(error))
             return
         self._output_path = self._report_path = None
@@ -573,6 +605,9 @@ class WorkflowPage(QWidget):
         if task_id != self.task_id:
             return
         self.task_id = None
+        if self._upscale_lease is not None:
+            self._upscale_lease.close()
+            self._upscale_lease = None
         self.editor.set_locked(False)
         for node_id, state in self._node_states.items():
             if state == "pending":
