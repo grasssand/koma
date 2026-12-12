@@ -1,3 +1,5 @@
+import os
+import subprocess
 from unittest.mock import MagicMock
 
 import pytest
@@ -44,3 +46,25 @@ def mock_image_processor():
     # 设置 has_ad_qrcode 的默认返回值
     processor.has_ad_qrcode.return_value = False
     return processor
+
+
+@pytest.fixture
+def directory_link():
+    """创建真实目录链接；Windows 无符号链接权限时使用 junction。"""
+
+    def create(link, target, *, junction=False):
+        if not junction:
+            try:
+                link.symlink_to(target, target_is_directory=True)
+                return
+            except OSError:
+                if os.name != "nt":
+                    pytest.skip("当前环境不允许创建目录符号链接")
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    return create

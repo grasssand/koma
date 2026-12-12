@@ -135,7 +135,7 @@ def probe_directory_publication(parent: Path) -> None:
         before = target.stat()
         try:
             publish_directory_no_replace(source, target)
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
             after = target.stat()
             if (
                 not marker.is_file()

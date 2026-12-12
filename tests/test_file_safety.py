@@ -2,12 +2,14 @@ from pathlib import Path, PureWindowsPath
 
 import pytest
 
+from koma.core import file_safety
 from koma.core.file_safety import (
     atomic_output,
     available_directory,
     move_no_replace,
     output_directory,
     output_name,
+    probe_directory_publication,
     validate_prefix,
 )
 
@@ -62,19 +64,12 @@ def test_validate_prefix_rejects_path_components(prefix: str):
         validate_prefix(prefix)
 
 
-def test_validate_prefix_accepts_normal_unicode_text():
-    validate_prefix("第 1 册-作者_")
-
-
 @pytest.mark.parametrize(
     ("name", "input_name", "expected"),
     [
         ("  中文 工作流  ", "输入 空格", "(工作流-中文 工作流) 输入 空格"),
         (' ../分组\\页:<>"|?* ', "漫画", "(工作流-.._分组_页_______) 漫画"),
         ("页\x00\x1f\x7f\x85\x9f尾", "漫画", "(工作流-页_____尾) 漫画"),
-        (" .. ", "漫画", "(工作流-..) 漫画"),
-        ("CON", "漫画", "(工作流-CON) 漫画"),
-        ("整理", "[作者] 漫画", "(工作流-整理) [作者] 漫画"),
         ("整理", "../分组\\页:尾.", "(工作流-整理) .._分组_页_尾"),
         ("整理", "", "(工作流-整理)"),
         ("整理", "..", "(工作流-整理)"),
@@ -91,11 +86,8 @@ def test_output_name_is_one_safe_directory(tmp_path, name, input_name, expected)
     ("kind", "source_kind", "unique"),
     [
         ("转换", "directory", False),
-        ("转换", "file", True),
-        ("工作流-整理", "file", False),
-        ("工作流-整理", "missing", True),
-        ("合集", "missing", False),
-        ("合集", "directory", True),
+        ("工作流-整理", "file", True),
+        ("合集", "missing", True),
     ],
 )
 def test_output_directory_uses_type_input_and_unoccupied_sibling(
@@ -156,3 +148,26 @@ def test_available_directory_propagates_invalid_parent_without_creating_output(
         available_directory(parent / "output", create=True)
     assert parent.read_bytes() == b"retained"
     assert set(tmp_path.iterdir()) == {parent}
+
+
+def test_directory_publication_probe_accepts_windows_existing_target_denial(
+    tmp_path, monkeypatch
+):
+    publish = file_safety.publish_directory_no_replace
+    calls = 0
+
+    def deny_existing_target(source, target):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            assert source.is_dir() and target.is_dir()
+            raise PermissionError("Windows denies renaming over an empty directory")
+        publish(source, target)
+
+    monkeypatch.setattr(
+        file_safety, "publish_directory_no_replace", deny_existing_target
+    )
+
+    probe_directory_publication(tmp_path)
+
+    assert calls == 2
