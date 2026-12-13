@@ -38,9 +38,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from koma.core.operation_models import DENOISE_MODELS
 from koma.core.results import Status
-from koma.core.upscale.catalog import catalog, relative_path
+from koma.core.upscale.catalog import relative_path
 from koma.core.upscale.runtime import CliUpdate
+from koma.ui.forms import upscale_model_label
 from koma.ui.preview import _PREVIEW_POOL, decode_image, decode_result_image
 from koma.utils import logger
 
@@ -769,7 +771,6 @@ class _CompareCanvas(QWidget):
         self.zoom = 1.0  # 每个原图像素对应的逻辑显示像素数。
         self.mode = 0
         self.divider = 0.5
-        self.missing_text = "原样保留"
         self.fitted = True
         self._drag: QPointF | None = None
         self.setMinimumSize(180, 150)
@@ -821,18 +822,16 @@ class _CompareCanvas(QWidget):
     def _draw_image(
         self, painter: QPainter, image: QImage, panel: QRectF, scale: int
     ) -> None:
+        if image.isNull():
+            return
         painter.save()
         painter.setClipRect(panel, Qt.ClipOperation.IntersectClip)
-        if image.isNull():
-            painter.setPen(self.palette().text().color())
-            painter.drawText(panel, Qt.AlignmentFlag.AlignCenter, self.missing_text)
-        else:
-            painter.translate(panel.center())
-            painter.scale(self.zoom, self.zoom)
-            painter.translate(-self.source_center)
-            painter.drawImage(
-                QRectF(0, 0, image.width() / scale, image.height() / scale), image
-            )
+        painter.translate(panel.center())
+        painter.scale(self.zoom, self.zoom)
+        painter.translate(-self.source_center)
+        painter.drawImage(
+            QRectF(0, 0, image.width() / scale, image.height() / scale), image
+        )
         painter.restore()
 
     def paintEvent(self, event) -> None:
@@ -971,7 +970,6 @@ class CompareSurface(QWidget):
         self.canvas.original = QImage(original)
         self.canvas.result = QImage(result) if result is not None else QImage()
         self.canvas.result_scale = scale if not self.canvas.result.isNull() else 1
-        self.canvas.missing_text = "原样保留"
         self.original_label.setText(
             f"原图：{original.width()} × {original.height()} 像素"
             if not original.isNull()
@@ -997,9 +995,7 @@ class CompareSurface(QWidget):
     def set_result_message(self, message: str) -> None:
         """失败 / 尚未生成与真正原样保留不同，供调用方补充实际页状态。"""
         if self.canvas.result.isNull():
-            self.canvas.missing_text = message
             self.result_label.setText(message)
-            self.canvas.update()
 
     @Slot()
     def fit_image(self) -> None:
@@ -1097,7 +1093,9 @@ def _file_size_mb(path: Path | None) -> str:
     return f"{size / 1_000_000:.2f} MB"
 
 
-def _page_details(page: PreviewPage | None, problem: str) -> str:
+def _page_details(
+    page: PreviewPage | None, denoise_level: int | None, problem: str
+) -> str:
     if page is None or page.status is Status.PENDING:
         model, size, duration = "等待生成", "—", "—"
     else:
@@ -1105,11 +1103,11 @@ def _page_details(page: PreviewPage | None, problem: str) -> str:
         if page.status in {Status.COPIED, Status.WARNING} and page.model_id != "none":
             model = "原样保留（未高清化）"
         elif page.model_id != "none":
-            model += (
-                f" · 网络：{page.network or '无'}"
-                f" · 版本：{page.revision or '无'}"
-                f" · 权重：{page.weight_id or '无'}"
-            )
+            if denoise_level is not None:
+                model += f" · 降噪：{'关' if denoise_level == -1 else denoise_level}"
+            elif page.network:
+                model += f" · 网络：{page.network}"
+            model += f" · 权重：{page.weight_id or '无'}"
         size = (
             f"{page.input_size[0]} × {page.input_size[1]} → "
             f"{page.output_size[0]} × {page.output_size[1]}"
@@ -1149,7 +1147,7 @@ class PreviewComparisonWindow(QDialog):
         self._generation = 0
         self._closed = False
         self._decode_task: _SnapshotDecodeTask | None = None
-        self._status_message = "等待生成预览，可随时关闭此窗口。"
+        self._status_message = "等待生成预览…"
         self._problem_message = ""
         self._decode_message = ""
         try:
@@ -1165,9 +1163,14 @@ class PreviewComparisonWindow(QDialog):
         return self._closed
 
     def set_status(self, message: str) -> None:
-        if not self._closed:
-            self._status_message = message
-            self._update_details()
+        if self._closed:
+            return
+        self._status_message = message
+        index = self.selector.currentIndex()
+        if self.snapshot is None or (
+            index >= 0 and self.snapshot.pages[index].status is Status.PENDING
+        ):
+            self.surface.set_result_message(message)
 
     def set_problem(self, message: str) -> None:
         if not self._closed:
@@ -1176,19 +1179,22 @@ class PreviewComparisonWindow(QDialog):
 
     def _update_details(self) -> None:
         index = self.selector.currentIndex()
-        page = (
-            self.snapshot.pages[index]
-            if self.snapshot is not None and index >= 0
-            else None
-        )
+        page = None
+        denoise_level = None
+        if self.snapshot is not None and index >= 0:
+            page = self.snapshot.pages[index]
+            if page.model_id in DENOISE_MODELS:
+                parameters = self.snapshot.parameters
+                denoise_level = (
+                    parameters.bw_denoise_level
+                    if page.effective_type == "bw"
+                    else parameters.color_denoise_level
+                )
         messages: list[str] = []
         for text in (
             page.error if page is not None else "",
             self._decode_message,
             self._problem_message,
-            self._status_message
-            if self.snapshot is None or not self.snapshot.complete
-            else "",
         ):
             for line in text.splitlines():
                 message = line.strip()
@@ -1196,7 +1202,7 @@ class PreviewComparisonWindow(QDialog):
                     continue
                 messages = [old for old in messages if old not in message]
                 messages.append(message)
-        self.details.setText(_page_details(page, "；".join(messages)))
+        self.details.setText(_page_details(page, denoise_level, "；".join(messages)))
 
     def _update_navigation(self) -> None:
         index = self.selector.currentIndex()
@@ -1222,16 +1228,14 @@ class PreviewComparisonWindow(QDialog):
         if previous is not None:
             previous.close()
         parameters = retained.parameters
-        model = catalog().get(parameters.color_model)
-        network = (
-            f"（{parameters.color_network}）"
-            if model
-            and parameters.color_network in model.networks_for_scale(parameters.scale)
-            else ""
+        bw = upscale_model_label(parameters.bw_model, parameters.bw_denoise_level)
+        color = upscale_model_label(
+            parameters.color_model,
+            parameters.color_denoise_level,
+            parameters.color_network,
         )
         self.setWindowTitle(
-            f"预览对比 — 黑白：{parameters.bw_model} / "
-            f"彩色：{parameters.color_model}{network} · {parameters.scale}×"
+            f"预览对比 — 黑白：{bw} / 彩色：{color} · {parameters.scale}×"
         )
         with QSignalBlocker(self.selector):
             self.selector.clear()
@@ -1269,7 +1273,7 @@ class PreviewComparisonWindow(QDialog):
         self.selector = QComboBox(self)
         self.selector.setEnabled(False)
         self.surface = CompareSurface(self)
-        self.surface.set_result_message("等待生成预览…")
+        self.surface.set_result_message(self._status_message)
         self.details = _label(parent=self)
         self.save_current_button = QPushButton("保存当前页", self)
         self.save_current_button.setEnabled(False)
@@ -1339,7 +1343,7 @@ class PreviewComparisonWindow(QDialog):
         if page.exportable and result.isNull():
             self.surface.set_result_message("模型结果读取失败（不是原样保留）")
         elif page.status is Status.PENDING:
-            self.surface.set_result_message("等待生成模型结果…")
+            self.surface.set_result_message(self._status_message)
         elif page.status not in {Status.SUCCEEDED, Status.COPIED, Status.WARNING}:
             self.surface.set_result_message("未生成模型结果")
         self._decode_message = message

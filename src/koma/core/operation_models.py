@@ -6,6 +6,24 @@ from pathlib import Path
 from koma.config import ARCHIVE_OUTPUT_FORMATS, IMG_OUTPUT_FORMATS
 from koma.core.file_safety import validate_prefix
 
+DENOISE_LEVELS = (-1, 1, 2, 3)
+DENOISE_MODELS = frozenset({"realcugan", "waifu2x"})
+
+
+def denoise_levels(model_id: str, scale: int) -> tuple[int, ...]:
+    return (-1, 3) if model_id == "realcugan" and scale == 4 else DENOISE_LEVELS
+
+
+def validate_denoise(
+    level: int, scale: int, model_id: str, field_name: str = "denoise_level"
+) -> None:
+    if type(level) is not int or level not in DENOISE_LEVELS:
+        raise ValueError(f"{field_name}: 降噪等级必须为 -1（关）、1、2 或 3")
+    if level not in denoise_levels(model_id, scale):
+        raise ValueError(
+            f"{field_name}: Real-CUGAN 4× 不支持降噪等级 1、2，请选择关或 3。"
+        )
+
 
 @dataclass
 class CleanOptions:
@@ -50,6 +68,8 @@ class UpscaleOptions:
     pack_format: str = "zip"
     preserve_whitelist: bool = True
     export_csv: bool = True
+    bw_denoise_level: int = -1
+    color_denoise_level: int = -1
 
 
 @dataclass
@@ -127,6 +147,18 @@ def validate_options(options: object, *, check_paths: bool = True) -> None:
             raise ValueError("color_network: 不支持的网络")
         if options.scale not in {2, 4}:
             raise ValueError("scale: 倍率必须是 2 或 4")
+        validate_denoise(
+            options.bw_denoise_level,
+            options.scale,
+            options.bw_model,
+            "bw_denoise_level",
+        )
+        validate_denoise(
+            options.color_denoise_level,
+            options.scale,
+            options.color_model,
+            "color_denoise_level",
+        )
         if options.pack_format not in ARCHIVE_OUTPUT_FORMATS:
             raise ValueError("pack_format: 不支持的归档格式")
         if options.bw_model == options.color_model == "none":

@@ -69,7 +69,6 @@ def test_save_load_roundtrip(tmp_path):
         "realcugan",
         "illustrationjanai-detail",
         4,
-        "fdat_xl",
         "gpu:0123456789abcdef0123456789abcdef",
     )
     before = deepcopy(cfg)
@@ -86,7 +85,11 @@ def test_save_load_roundtrip(tmp_path):
 
 @pytest.mark.parametrize(
     ("setting", "value"),
-    [("color_model", '"unknown"'), ("scale", "true"), ("device", '"gpu:0"')],
+    [
+        ("color_model", '"unknown"'),
+        ("scale", "true"),
+        ("device", '"gpu:0"'),
+    ],
 )
 def test_invalid_upscaler_field_defaults_only_itself(tmp_path, caplog, setting, value):
     """非法高清化字段单独回退并警告，合法的同节与其它节均保留。"""
@@ -96,7 +99,6 @@ def test_invalid_upscaler_field_defaults_only_itself(tmp_path, caplog, setting, 
         "bw_model": '"realcugan"',
         "color_model": '"waifu2x"',
         "scale": "4",
-        "color_network": '"fdat_m"',
         "device": '"cpu"',
     }
     valid[setting] = value
@@ -105,7 +107,7 @@ def test_invalid_upscaler_field_defaults_only_itself(tmp_path, caplog, setting, 
         + "\n".join(f"{name} = {item}" for name, item in valid.items()),
         encoding="utf-8",
     )
-    expected = UpscaleConfig("realcugan", "waifu2x", 4, "fdat_m", device="cpu")
+    expected = UpscaleConfig("realcugan", "waifu2x", 4, device="cpu")
     setattr(expected, setting, getattr(UpscaleConfig(), setting))
 
     with caplog.at_level(logging.WARNING):
@@ -148,8 +150,8 @@ def test_unknown_upscaler_fields_are_warned_and_ignored(tmp_path, caplog):
 @pytest.mark.parametrize(
     "preferences",
     [
-        ("realcugan", "waifu2x", 4, "", "cpu"),
-        ("none", "none", 2, "", "auto"),
+        ("realcugan", "waifu2x", 4, "cpu"),
+        ("none", "none", 2, "auto"),
     ],
 )
 def test_upscaler_roundtrip_preserves_draft_and_live_config(tmp_path, preferences):

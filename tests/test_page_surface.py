@@ -947,6 +947,53 @@ def test_upscale_run_and_preview_do_not_persist_preferences(
     assert surface.config.upscaler.device == "auto"
 
 
+def test_upscale_denoise_is_independent_when_models_or_scale_change(upscale_surface):
+    form = upscale_surface.page.options
+    controls = form.controls
+    bw = controls["bw_denoise_level"]
+    color = controls["color_denoise_level"]
+    assert not bw.isVisibleTo(form) and not color.isVisibleTo(form)
+    for field in ("bw_model", "color_model"):
+        controls[field].setCurrentIndex(controls[field].findData("waifu2x"))
+    bw.setCurrentIndex(bw.findData(1))
+    color.setCurrentIndex(color.findData(2))
+    controls["color_model"].setCurrentIndex(
+        controls["color_model"].findData("realcugan")
+    )
+    scale = controls["scale"]
+    scale.setCurrentIndex(scale.findData(4))
+    assert [color.itemData(i) for i in range(color.count())] == [-1, 3]
+    options = form.value()
+    assert (options.bw_denoise_level, options.color_denoise_level) == (1, -1)
+    color.setCurrentIndex(color.findData(3))
+    scale.setCurrentIndex(scale.findData(2))
+    assert [color.itemData(i) for i in range(color.count())] == [-1, 1, 2, 3]
+    scale.setCurrentIndex(scale.findData(4))
+    options = form.value()
+    assert (options.bw_denoise_level, options.color_denoise_level) == (1, 3)
+    controls["bw_model"].setCurrentIndex(controls["bw_model"].findData("realcugan"))
+    options = form.value()
+    assert (options.bw_denoise_level, options.color_denoise_level) == (-1, 3)
+
+
+def test_upscale_network_falls_back_to_fdat_m_when_scale_changes(upscale_surface):
+    form = upscale_surface.page.options
+    color = form.controls["color_model"]
+    scale = form.controls["scale"]
+    network = form.controls["color_network"]
+    for model in ("illustrationjanai-denoise", "illustrationjanai-detail"):
+        color.setCurrentIndex(color.findData(model))
+        for factor, alternate in ((2, "span_s"), (4, "fdat_xl"), (2, "span_s")):
+            scale.setCurrentIndex(scale.findData(factor))
+            assert [network.itemData(i) for i in range(network.count())] == [
+                "fdat_m",
+                alternate,
+            ]
+            assert form.value().color_network == "fdat_m"
+            network.setCurrentIndex(network.findData(alternate))
+            assert form.value().color_network == alternate
+
+
 def test_ncnn_preview_click_queues_new_model_without_cancelling_current(
     upscale_surface,
 ):
@@ -978,11 +1025,18 @@ def test_ncnn_preview_click_queues_new_model_without_cancelling_current(
     second_task_id = surface.tasks.submissions[-1][0]
     assert second_task_id != first_task_id
     assert page._active_job == first_task_id
-    assert page._jobs[second_task_id].request.parameters.bw_model == "waifu2x"
+    second_window = page.preview_windows[1]
+    surface.pool.drain()
+    assert second_window.snapshot.parameters.bw_model == "waifu2x"
+    assert second_window.surface.canvas.original.pixelColor(0, 0).red() == 42
+    assert second_window.surface.canvas.result.isNull()
+    assert not second_window.snapshot.successful
     assert surface.tasks.finish().status == "succeeded"
     surface.pool.drain()
     assert first_window.snapshot.complete
     assert first_window.snapshot.pages[0].model_id == "realcugan"
+    assert first_window.surface.canvas.result.pixelColor(0, 0).red() == 213
+    assert second_window.surface.canvas.result.isNull()
     assert first_window._status_message != "正在生成模型结果"
     assert page._active_job == second_task_id
 
@@ -992,7 +1046,8 @@ def test_ncnn_preview_click_queues_new_model_without_cancelling_current(
         ("realcugan", 2, "auto"),
         ("waifu2x", 2, "auto"),
     ]
-    assert page.preview_windows[1].snapshot.pages[0].model_id == "waifu2x"
+    assert second_window.snapshot.pages[0].model_id == "waifu2x"
+    assert second_window.surface.canvas.result.pixelColor(0, 0).red() == 42
     assert not page._preview_requested
 
 

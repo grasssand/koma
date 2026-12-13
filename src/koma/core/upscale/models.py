@@ -549,6 +549,17 @@ class ModelStore:
         except FileExistsError:
             _ensure_plain_path(marker)
 
+    @staticmethod
+    def _weight_paths(model: Model, ids: set[str]) -> set[str]:
+        paths = {weight.path for weight in model.weights if weight.id in ids}
+        if model.runtime == "ncnn":
+            paths |= {
+                path.removesuffix(".bin") + ".param"
+                for path in paths
+                if path.endswith(".bin")
+            }
+        return paths
+
     def _inspect(self, model: Model) -> tuple[str, int, int, str, bool]:
         directory = self.model_path(model.id)
         legacy = None
@@ -564,6 +575,11 @@ class ModelStore:
                 return "not_installed", 0, 0, "尚未安装", False
         weight_size = runtime_size = 0
         missing = []
+        # 旧版仅提取默认权重。降噪文件按所选等级在推理前成对校验。
+        denoise_paths = self._weight_paths(
+            model, {weight.id for weight in model.weights if weight.denoise_level != -1}
+        )
+        missing_denoise = False
         for member, path, _ in self._expected_files(model):
             if member.role not in {"weight", "runtime"}:
                 continue
@@ -573,7 +589,10 @@ class ModelStore:
             _ensure_plain_path(path)
             size = path.stat().st_size if path.is_file() else 0
             if not size:
-                missing.append(str(relative))
+                if model.install_path(member.path) in denoise_paths:
+                    missing_denoise = True
+                else:
+                    missing.append(str(relative))
             elif member.role == "runtime":
                 runtime_size += size
             else:
@@ -591,6 +610,9 @@ class ModelStore:
                 "缺少非空模型文件：" + "、".join(missing) + note,
                 True,
             )
+        if missing_denoise:
+            message = "默认权重齐备，部分降噪文件缺失；如需降噪请重新安装模型" + note
+            return "ready", weight_size, runtime_size, message, True
         message = "模型文件齐备（按文件名使用本地权重）" + note
         return "ready", weight_size, runtime_size, message, True
 
@@ -1275,15 +1297,14 @@ class ModelStore:
         known_weight_ids = {weight.id for weight in model.weights}
         if selected is not None and not selected <= known_weight_ids:
             raise ValueError("模型校验请求包含未知权重")
+        selected_paths = (
+            self._weight_paths(model, selected) if selected is not None else None
+        )
         for member, path, _ in self._expected_files(model):
             if (
                 member.role == "weight"
-                and selected is not None
-                and not any(
-                    weight.id in selected
-                    and weight.path == model.install_path(member.path)
-                    for weight in model.weights
-                )
+                and selected_paths is not None
+                and model.install_path(member.path) not in selected_paths
             ):
                 continue
             if member.role not in {"weight", "runtime"}:

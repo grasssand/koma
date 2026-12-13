@@ -9,6 +9,8 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from koma.core.operation_models import validate_denoise
+
 
 @dataclass(frozen=True)
 class ResourceFile:
@@ -37,6 +39,7 @@ class Weight:
     min_input: int = 1
     height_max: int | None = None
     network: str = ""
+    denoise_level: int = -1
 
 
 @dataclass(frozen=True)
@@ -122,9 +125,16 @@ class Model:
     def supports_platform(self) -> bool:
         return f"{sys.platform}-{platform.machine().lower()}" in self.platforms
 
-    def weight(self, scale: int, height: int, network: str = "") -> Weight:
+    def denoise_for(self, level: int) -> int:
+        return level if self.runtime == "ncnn" else -1
+
+    def weight(
+        self, scale: int, height: int, network: str = "", denoise_level: int = -1
+    ) -> Weight:
         if type(scale) is not int or scale not in self.scales:
             raise ValueError(f"{self.display_name} 不支持 {scale} 倍高清化")
+        level = self.denoise_for(denoise_level)
+        validate_denoise(level, scale, self.id)
         selected_network = network or self.default_network(scale)
         if selected_network not in self.networks:
             if network:
@@ -134,6 +144,7 @@ class Model:
             if (
                 weight.scale == scale
                 and weight.network == selected_network
+                and weight.denoise_level == level
                 and (weight.height_max is None or height <= weight.height_max)
             ):
                 return weight
@@ -320,6 +331,14 @@ def catalog() -> dict[str, Model]:
                 raise ValueError("权重倍率不在模型能力内")
             if entry.get("height_max") is not None:
                 _size(entry["height_max"])
+            level = entry.get("denoise_level", -1)
+            validate_denoise(level, entry["scale"], model_id)
+            if (
+                entry["dtype"] == "ncnn"
+                and archive_path.endswith(".bin")
+                and archive_path.removesuffix(".bin").casefold() + ".param" not in paths
+            ):
+                raise ValueError("NCNN 权重缺少配对的网络参数")
             weights.append(
                 Weight(
                     entry["id"],
@@ -330,6 +349,7 @@ def catalog() -> dict[str, Model]:
                     minimum,
                     entry.get("height_max"),
                     entry.get("network", ""),
+                    level,
                 )
             )
         if any(

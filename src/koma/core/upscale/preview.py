@@ -89,6 +89,8 @@ class PreviewParameters:
     revisions: tuple[tuple[str, str], ...] = ()
     preprocessing: str = "rgb8-exif-v1"
     color_network: str = "fdat_m"
+    bw_denoise_level: int = -1
+    color_denoise_level: int = -1
 
     @property
     def fingerprint(self) -> str:
@@ -195,7 +197,7 @@ class PreviewSession:
         self.inventory: SourceInventory | None = None
         self._inventory_files: _Files | None = None
         self._sample_files: _Files | None = None
-        self._originals: dict[str, Path] = {}
+        self._originals: tuple[PreviewPage, ...] = ()
         self._original_stamps: dict[str, SourceStamp] = {}
         self.publication_roots: tuple[Path, ...] = ()
         self._closed = False
@@ -243,6 +245,7 @@ class PreviewSession:
             )
             if self.groups:
                 self.select_group(self._random.choice(self.groups).id)
+                self._capture(control)
             emit(
                 TaskEvent(
                     control.task_id,
@@ -296,12 +299,15 @@ class PreviewSession:
 
     def _new_samples(self) -> None:
         self._invalidate()
+        self._release_originals()
+        self.sample_set_id = uuid.uuid4().hex
+
+    def _release_originals(self) -> None:
         if self._sample_files:
             self._sample_files.close()
             self._sample_files = None
-        self._originals.clear()
+        self._originals = ()
         self._original_stamps.clear()
-        self.sample_set_id = uuid.uuid4().hex
 
     def request(self, options: UpscaleOptions, *, device: str) -> PreviewRequest:
         validate_options(options)
@@ -328,34 +334,85 @@ class PreviewSession:
                     if model_id != "none"
                 ),
                 color_network=options.color_network,
+                bw_denoise_level=options.bw_denoise_level,
+                color_denoise_level=options.color_denoise_level,
             ),
         )
 
-    def _capture(self, request: PreviewRequest, control: TaskControl) -> None:
+    def _capture(self, control: TaskControl) -> None:
+        """在后台固定整组原图，排队窗口和各轮推理只读同一份样本。"""
         if self.inventory is None:
             raise RuntimeError("尚未枚举来源")
-        self.inventory.verify()
-        if self._sample_files is None:
-            path = self.root / f"samples-{request.sample_set_id}"
-            path.mkdir()
-            self._sample_files = _Files(path, self.store)
-        for page in request.pages:
+        rows = []
+        for page in self.samples:
             control.checkpoint()
-            if page.page_id in self._originals:
-                continue
+            page_id = page.page_id
             if page.member is not None:
-                self._originals[page.page_id] = page.path
-                self._original_stamps[page.page_id] = page.snapshot
-                continue
-            before = stamp(page.source)
-            if before != page.snapshot:
-                raise RuntimeError(f"来源已改变：{page.source}")
-            destination = self._sample_files.path / f"{page.page_id}{page.path.suffix}"
-            _copy(page.path, destination, control)
-            if stamp(page.source) != before:
-                raise RuntimeError(f"建立预览快照时来源已改变：{page.source}")
-            self._originals[page.page_id] = destination
-            self._original_stamps[page.page_id] = stamp(destination)
+                original = page.path
+                self._original_stamps[page_id] = self.inventory.extracted_stamp(
+                    original
+                )
+            else:
+                if self._sample_files is None:
+                    path = self.root / f"samples-{self.sample_set_id}"
+                    path.mkdir()
+                    self._sample_files = _Files(path, self.store)
+                before = stamp(page.source)
+                if before != page.snapshot:
+                    raise RuntimeError(f"来源已改变：{page.source}")
+                original = self._sample_files.path / f"{page_id}{page.path.suffix}"
+                _copy(page.path, original, control)
+                if stamp(page.source) != before:
+                    raise RuntimeError(f"建立预览快照时来源已改变：{page.source}")
+                self._original_stamps[page_id] = stamp(original)
+            rows.append(
+                PreviewPage(
+                    page_id,
+                    page.key,
+                    page.relative.as_posix(),
+                    original,
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    (0, 0),
+                    (0, 0),
+                    0,
+                    None,
+                    Status.PENDING,
+                )
+            )
+        self._originals = tuple(rows)
+
+    def _pending_snapshot(
+        self, request: PreviewRequest, generation_files: _Files | None = None
+    ) -> PreviewSnapshot:
+        if (
+            self.inventory is None
+            or request.sample_set_id != self.sample_set_id
+            or not self._originals
+        ):
+            raise ValueError("当前预览样本尚未就绪")
+        files = (self._inventory_files, self._sample_files, generation_files)
+        return PreviewSnapshot(
+            uuid.uuid4().hex,
+            request.sample_set_id,
+            self._originals,
+            request.parameters,
+            (
+                self.inventory.source,
+                self.store.root,
+                self.store.cache_root,
+                *self.publication_roots,
+            ),
+            tuple(owner for owner in files if owner is not None),
+            complete=False,
+        )
+
+    def pin_originals(self, request: PreviewRequest) -> PreviewSnapshot:
+        """只持有原图和本次请求的参数，调用方负责释放。"""
+        return self._pending_snapshot(request).retain()
 
     def generate(
         self, request: PreviewRequest, *, control: TaskControl, emit: Callable
@@ -372,54 +429,22 @@ class PreviewSession:
         if inventory is None:
             return OperationResult("failed", (Issue(None, "尚未枚举来源"),))
         try:
-            self._capture(request, control)
+            inventory.verify()
+            if not self._originals:
+                # 重新抽样后首次生成才固定原图，取消时清理未完成的副本。
+                with ExitStack() as rollback:
+                    rollback.callback(self._release_originals)
+                    self._capture(control)
+                    rollback.pop_all()
             folder = self.root / f"generation-{request.generation}-{uuid.uuid4().hex}"
             folder.mkdir()
             generation_files = _Files(folder, self.store)
             params = request.parameters
-            rows = [
-                PreviewPage(
-                    page.page_id,
-                    page.key,
-                    page.relative.as_posix(),
-                    self._originals[page.page_id],
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    (0, 0),
-                    (0, 0),
-                    0,
-                    None,
-                    Status.PENDING,
-                )
-                for page in request.pages
-            ]
-            snapshot = PreviewSnapshot(
-                uuid.uuid4().hex,
-                request.sample_set_id,
-                (),
-                params,
-                (
-                    inventory.source,
-                    self.store.root,
-                    self.store.cache_root,
-                    *self.publication_roots,
-                ),
-                tuple(
-                    owner
-                    for owner in (
-                        self._inventory_files,
-                        self._sample_files,
-                        generation_files,
-                    )
-                    if owner is not None
-                ),
-            )
+            snapshot = self._pending_snapshot(request, generation_files)
+            rows = list(snapshot.pages)
 
             def notify_page(message: str, kind: str, completed: int, **payload) -> None:
-                update = replace(snapshot, pages=tuple(rows), complete=False).retain()
+                update = replace(snapshot, pages=tuple(rows)).retain()
                 event = TaskEvent(
                     control.task_id,
                     None,
@@ -480,7 +505,12 @@ class PreviewSession:
                         )
                         continue
                     height = info.input_size[1]
-                    weight = model.weight(params.scale, height, network)
+                    level = (
+                        params.bw_denoise_level
+                        if effective == "bw"
+                        else params.color_denoise_level
+                    )
+                    weight = model.weight(params.scale, height, network, level)
                     if model_id not in leased:
                         leases.enter_context(
                             self.store.lease(
@@ -496,11 +526,12 @@ class PreviewSession:
                             device=params.device,
                             height=height,
                             network=network,
+                            denoise_level=weight.denoise_level,
                         )
                         prepared.add((model_id, weight.id))
-                    requests[index] = (model_id, network, info)
+                    requests[index] = (model_id, network, info, weight.denoise_level)
                 indexed_requests = {}
-                for index, (model_id, network, info) in requests.items():
+                for index, (model_id, network, info, level) in requests.items():
                     temporary = folder / f".koma-upscale-page-{index}"
                     temporary.mkdir()
                     indexed_requests[index] = PageRequest(
@@ -511,6 +542,7 @@ class PreviewSession:
                         network,
                         info,
                         source_stamp=self._original_stamps[rows[index].page_id],
+                        denoise_level=level,
                     )
                 indices_by_target = {
                     page_request.target_png: index
@@ -600,7 +632,7 @@ class PreviewSession:
             control.checkpoint()
             if request.sample_set_id != self.sample_set_id or self._closed:
                 return OperationResult("cancelled")
-            snapshot = replace(snapshot, pages=tuple(rows)).retain()
+            snapshot = replace(snapshot, pages=tuple(rows), complete=True).retain()
             generation_files.close()
             generation_files = None
             if self.current:
@@ -644,9 +676,7 @@ class PreviewSession:
             return
         self._closed = True
         self._invalidate()
-        if self._sample_files:
-            self._sample_files.close()
-            self._sample_files = None
+        self._release_originals()
         if self._inventory_files:
             self._inventory_files.close()
             self._inventory_files = None

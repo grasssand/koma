@@ -25,10 +25,11 @@ from PySide6.QtWidgets import (
 )
 
 from koma.core.workflow.model import WorkflowDefinition, WorkflowNode
+from koma.ui.forms import upscale_model_label
 from koma.ui.icons import icon as feature_icon
 
 _NODE_MIME = "application/x-koma-node"
-_INTERNAL_KINDS = {"scan_clean", "rename", "convert", "upscale", "dedupe", "bind"}
+_INTERNAL_KINDS = {"scan_clean", "rename", "upscale", "convert", "dedupe", "bind"}
 _NODE_TITLES = {
     "input": "输入文件夹",
     "scan_clean": "扫描清理",
@@ -106,24 +107,13 @@ def _node_summary(node: WorkflowNode) -> tuple[str, ...]:
             f"起始编号：{params.get('start_index', 0)}",
         )
     if node.kind == "upscale":
-        model_labels = {
-            "mangajanai": "MangaJaNai",
-            "illustrationjanai-denoise": "IllustrationJaNai V3 denoise",
-            "illustrationjanai-detail": "IllustrationJaNai V3 detail",
-            "realcugan": "Real-CUGAN",
-            "waifu2x": "waifu2x",
-            "none": "不处理",
-        }
-        return (
-            f"黑白页：{model_labels.get(params['bw_model'], params['bw_model'])}",
-            f"彩色页：{model_labels.get(params['color_model'], params['color_model'])}"
-            + (
-                f" / {params.get('color_network', '')}"
-                if params.get("color_network")
-                else ""
-            ),
-            f"放大倍率：{params['scale']}×",
+        bw = upscale_model_label(params["bw_model"], params["bw_denoise_level"])
+        color = upscale_model_label(
+            params["color_model"],
+            params["color_denoise_level"],
+            params["color_network"],
         )
+        return (f"黑白页：{bw}", f"彩色页：{color}", f"放大倍率：{params['scale']}×")
     return ()
 
 

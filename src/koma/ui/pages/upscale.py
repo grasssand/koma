@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -112,26 +112,16 @@ class UpscalePage(QWidget):
         self.output.setPlaceholderText("拖入或选择输出文件夹，不得位于输入文件夹内")
         form_layout.addWidget(self.output)
         self.input.changed.connect(self._input_changed)
-        network = QComboBox()
-        network.setMinimumContentsLength(9)
-        self.network_row = QWidget()
-        network_layout = QHBoxLayout(self.network_row)
-        network_layout.setContentsMargins(0, 0, 0, 0)
-        network_layout.addWidget(network)
         self.options = OptionsForm(
             UpscaleOptions(
                 bw_model=config.upscaler.bw_model,
                 color_model=config.upscaler.color_model,
-                color_network=config.upscaler.color_network,
                 scale=config.upscaler.scale,
                 include_archives=True,
                 pack_format="zip",
                 preserve_whitelist=True,
                 export_csv=True,
-            ),
-            inline_after={"color_model": self.network_row},
-            controls_override={"color_network": network},
-            embedded_fields={"color_network"},
+            )
         )
         self.pack_format = self.options.controls["pack_format"]
         form_layout.addWidget(self.options)
@@ -149,20 +139,6 @@ class UpscalePage(QWidget):
             )
         )
         options_layout.insertRow(scale_row + 1, "运行设备", self.device)
-        for field in ("bw_model", "color_model"):
-            combo = self.options.controls[field]
-            combo.setSizeAdjustPolicy(
-                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-            )
-            combo.setMinimumContentsLength(14)
-        self.network = network
-        self.options.controls["scale"].currentIndexChanged.connect(
-            self._update_network_visibility
-        )
-        self.options.controls["color_model"].currentIndexChanged.connect(
-            self._update_network_visibility
-        )
-        self._update_network_visibility()
         self.manage_models = QPushButton("管理模型")
         self.manage_models.clicked.connect(self._open_manager)
         form_layout.addWidget(self.manage_models)
@@ -256,7 +232,6 @@ class UpscalePage(QWidget):
             config.upscaler,
             bw_model=options.bw_model,
             color_model=options.color_model,
-            color_network=options.color_network,
             scale=options.scale,
             device=self.device.currentData(),
         )
@@ -300,7 +275,8 @@ class UpscalePage(QWidget):
             if job.snapshot is not None:
                 job.snapshot.close()
             if job.window is not None and not job.window.is_closed:
-                job.window.set_status(f"无法提交任务：{error}")
+                job.window.set_status("无法提交任务")
+                job.window.set_problem(str(error))
             QMessageBox.warning(self, "无法提交任务", str(error))
         finally:
             self._submitting = False
@@ -371,8 +347,11 @@ class UpscalePage(QWidget):
             return
         try:
             request = session.request(options, device=device)
+            with closing(session.pin_originals(request)) as originals:
+                window.set_snapshot(originals)
         except (ValueError, KeyError) as error:
-            window.set_status(f"无法生成预览：{error}")
+            window.set_status("无法生成预览")
+            window.set_problem(str(error))
             logger.error("高清化预览：无法生成预览：%s", error)
             return
 
@@ -403,13 +382,6 @@ class UpscalePage(QWidget):
         if not self.preview_windows:
             self._discard_current_session()
         self._update_controls()
-
-    def _update_network_visibility(self, *_args) -> None:
-        model_id = self.options.controls["color_model"].currentData()
-        model = self.model_store.catalog().get(model_id)
-        scale = self.options.controls["scale"].currentData()
-        networks = model.networks_for_scale(scale) if model is not None else ()
-        self.network_row.setVisible(bool(networks))
 
     def _run(self) -> None:
         if self._active_job is not None:
@@ -479,6 +451,8 @@ class UpscalePage(QWidget):
                 self.status.setText(event.message)
             if job.kind != "run":
                 logger.info("%s：正在安全取消", job.title)
+            if job.window is not None:
+                job.window.set_status("正在安全取消…")
         if event.task_id in self._cancelling:
             return
         window = job.window
@@ -501,10 +475,17 @@ class UpscalePage(QWidget):
             snapshot = payload.get("snapshot")
             if isinstance(snapshot, PreviewSnapshot) and window is not None:
                 window.set_snapshot(snapshot)
+                window.set_status(
+                    f"已处理 {event.current}/{event.total} 页"
+                    if event.current and event.total
+                    else "正在生成模型结果…"
+                )
         if job.kind != "run":
             if event.kind == "state":
                 if event.payload == "running":
                     logger.info("%s：开始运行", job.title)
+                    if window is not None:
+                        window.set_status(event.message)
                 elif event.payload == "queued":
                     if window is not None and not window.is_closed:
                         window.set_status("已排队；等待前面的任务结束。")
@@ -524,8 +505,6 @@ class UpscalePage(QWidget):
                 logger.info("%s：%s", job.title, event.message)
         if event.kind != "result" and event.task_id == self._active_job:
             self.status.setText(event.message)
-        if window is not None and not window.is_closed:
-            window.set_status(event.message)
 
     def _finished(self, task_id: str, result: OperationResult) -> None:
         if self._submitting:
@@ -574,8 +553,11 @@ class UpscalePage(QWidget):
             )
             window = job.window
             if window is not None and not window.is_closed:
-                problem = "\n".join(issue.message for issue in result.issues[:8])
-                if not problem and result.status == "failed":
+                # 逐页问题由快照随选页显示，窗口只补充整次任务的错误。
+                problem = "\n".join(
+                    issue.message for issue in result.issues if issue.path is None
+                )
+                if not result.issues and result.status == "failed":
                     problem = message
                 if job.kind in {"load", "preview"} and result.status == "cancelled":
                     window.set_status(
@@ -583,6 +565,8 @@ class UpscalePage(QWidget):
                         if self._preview_requested
                         else "本次预览已安全取消。"
                     )
+                elif result.status == "failed":
+                    window.set_status("预览失败")
                 else:
                     window.set_status("")
                 window.set_problem(problem)
@@ -632,7 +616,6 @@ class UpscalePage(QWidget):
                 QTimer.singleShot(0, self._generate)
 
     def _mark_stale(self, *_args) -> None:
-        self._update_network_visibility()
         job = self._jobs.get(self._active_job)
         if job is not None and job.kind == "load":
             self._cancel()

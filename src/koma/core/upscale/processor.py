@@ -66,6 +66,7 @@ class _PlannedPage:
     network: str
     relative: Path
     supported: bool
+    denoise_level: int
 
 
 @dataclass(frozen=True)
@@ -426,7 +427,7 @@ class UpscaleProcessor:
                     for directory in directories:
                         archive_namespaces[archive].add(directory, directory=True)
                 resources: dict[str, set[str]] = {}
-                prepares: dict[tuple[str, str, str], int] = {}
+                prepares: dict[tuple[str, str, str, int], int] = {}
                 models = catalog()
                 required_bytes = archive_bytes = snapshot_bytes = 0
                 # 第一遍固定所有页面元信息和路由，不保留整本像素。
@@ -464,6 +465,13 @@ class UpscaleProcessor:
                         archive_namespaces[page.source].add(
                             relative.relative_to(archives[page.source][1])
                         )
+                    level = -1
+                    if process:
+                        level = models[model_id].denoise_for(
+                            options.bw_denoise_level
+                            if effective_type == "bw"
+                            else options.color_denoise_level
+                        )
                     planned.append(
                         _PlannedPage(
                             page,
@@ -473,15 +481,16 @@ class UpscaleProcessor:
                             network,
                             relative,
                             supported,
+                            level,
                         )
                     )
                     if process:
                         weight = models[model_id].weight(
-                            options.scale, info.input_size[1], network=network
+                            options.scale, info.input_size[1], network, level
                         )
                         resources.setdefault(model_id, set()).add(weight.id)
                         prepares.setdefault(
-                            (model_id, weight.id, network), info.input_size[1]
+                            (model_id, weight.id, network, level), info.input_size[1]
                         )
                         snapshot_bytes += current_size
                         size = (
@@ -535,7 +544,7 @@ class UpscaleProcessor:
                     for model_id, weights in resources.items():
                         control.checkpoint()
                         self.model_store.verify_files(model_id, tuple(sorted(weights)))
-                    for (model_id, _weight_id, network), height in sorted(
+                    for (model_id, _weight_id, network, level), height in sorted(
                         prepares.items()
                     ):
                         control.checkpoint()
@@ -545,6 +554,7 @@ class UpscaleProcessor:
                             device=device,
                             height=height,
                             network=network,
+                            denoise_level=level,
                         )
                     phase = "输入快照"
                     requests: list[PageRequest] = []
@@ -579,6 +589,7 @@ class UpscaleProcessor:
                                 entry.network,
                                 entry.info,
                                 source_stamp=snapshots[snapshot],
+                                denoise_level=entry.denoise_level,
                             )
                         )
                         entries[output] = entry
@@ -1018,6 +1029,7 @@ class UpscaleProcessor:
                                         "model_id": entry.model_id,
                                         "network": entry.network,
                                         "scale": options.scale,
+                                        "denoise_level": entry.denoise_level,
                                     },
                                     manifest,
                                     ensure_ascii=False,

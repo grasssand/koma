@@ -99,9 +99,8 @@ qr_whitelist = {scanner_qr}
 [upscaler]
 # 黑白页模型
 bw_model = {upscaler_bw_model}
-# 彩色页模型与网络
+# 彩色页模型
 color_model = {upscaler_color_model}
-color_network = {upscaler_color_network}
 # 放大倍率，仅支持 2 或 4
 scale = {upscaler.scale}
 # 运行设备：auto、cpu 或已选择 GPU 的稳定标识
@@ -327,7 +326,6 @@ _UPSCALE_CHOICES = {
         "waifu2x",
         "none",
     ),
-    "color_network": ("", "fdat_m", "span_s", "fdat_xl"),
     "scale": (2, 4),
 }
 
@@ -351,7 +349,6 @@ class UpscaleConfig:
     bw_model: str = "mangajanai"
     color_model: str = "illustrationjanai-denoise"
     scale: int = 2
-    color_network: str = "fdat_m"
     device: str = "auto"
 
     def __post_init__(self):
@@ -606,7 +603,6 @@ class ConfigManager:
             upscaler=cfg.upscaler,
             upscaler_bw_model=_toml_string(cfg.upscaler.bw_model),
             upscaler_color_model=_toml_string(cfg.upscaler.color_model),
-            upscaler_color_network=_toml_string(cfg.upscaler.color_network),
             upscaler_device=_toml_string(cfg.upscaler.device),
         )
         # 确保配置结构有效后再原位写入。

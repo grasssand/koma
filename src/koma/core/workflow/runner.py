@@ -220,6 +220,8 @@ class WorkflowRunner:
                         bw_model=params["bw_model"],
                         color_model=params["color_model"],
                         color_network=params["color_network"],
+                        bw_denoise_level=params["bw_denoise_level"],
+                        color_denoise_level=params["color_denoise_level"],
                         scale=params["scale"],
                         include_archives=input_params["include_archives"],
                         preserve_whitelist=input_params["preserve_whitelist"],
@@ -356,7 +358,8 @@ class WorkflowRunner:
                 device = node.params["device"]
                 if not is_upscale_device(device):
                     return [ValidationIssue(node.id, "device", "运行设备参数无效")]
-                for field in ("bw_model", "color_model"):
+                for route in ("bw", "color"):
+                    field = f"{route}_model"
                     model_id = node.params[field]
                     if model_id == "none":
                         continue
@@ -372,19 +375,23 @@ class WorkflowRunner:
                         network = (
                             node.params["color_network"]
                             or model.default_network(node.params["scale"])
-                            if field == "color_model" and model.networks
+                            if route == "color" and model.networks
                             else ""
                         )
-                        key = model_id, node.params["scale"], network, device
+                        level = model.denoise_for(node.params[f"{route}_denoise_level"])
+                        key = model_id, node.params["scale"], network, device, level
                         if key in prepared:
                             continue
-                        model.weight(node.params["scale"], 1, network=network)
-                        weights = tuple(
-                            weight
-                            for weight in model.weights
-                            if weight.scale == node.params["scale"]
-                            and weight.network == network
-                        )
+                        first = model.weight(node.params["scale"], 1, network, level)
+                        # 仅按页高分档的模型需预检多个权重，NCNN 参数文件由模型库配对。
+                        weights = (first,)
+                        if first.height_max is not None:
+                            weights = tuple(
+                                weight
+                                for weight in model.weights
+                                if weight.scale == first.scale
+                                and weight.network == first.network
+                            )
                         store.verify_files(
                             model_id, tuple(weight.id for weight in weights)
                         )
@@ -396,6 +403,7 @@ class WorkflowRunner:
                                 device=device,
                                 height=height,
                                 network=network,
+                                denoise_level=level,
                             )
                             height = (
                                 (weight.height_max + 1) if weight.height_max else height

@@ -42,6 +42,26 @@ def test_json_persists_only_ordered_execution_parameters(global_config, tmp_path
     assert definition.nodes[0].params["path"] == str(tmp_path / "输入 空格")
 
 
+def test_upscale_denoise_roundtrips_and_validates_each_route(global_config):
+    definition = new_definition("分开降噪", global_config)
+    node = new_node("upscale", global_config)
+    definition.nodes.insert(1, node)
+    node.params.update(
+        bw_model="waifu2x",
+        color_model="realcugan",
+        scale=4,
+        bw_denoise_level=2,
+        color_denoise_level=3,
+    )
+    raw = to_dict(definition)
+    assert from_dict(raw).nodes[1].params == node.params
+    params = raw["nodes"][1]["params"]
+    for value in (True, 0, 1, 2, 4, "3", 3.0):
+        params["color_denoise_level"] = value
+        with pytest.raises(WorkflowFormatError, match="color_denoise_level"):
+            from_dict(raw)
+
+
 def test_dataset_metadata_is_independent_and_survives_root_changes(tmp_path):
     first = Dataset(tmp_path / "first", {})
     second = Dataset(tmp_path / "second", {})

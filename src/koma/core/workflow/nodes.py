@@ -742,6 +742,8 @@ class NodeExecutor:
             bw_model=node.params["bw_model"],
             color_model=node.params["color_model"],
             color_network=node.params["color_network"],
+            bw_denoise_level=node.params["bw_denoise_level"],
+            color_denoise_level=node.params["color_denoise_level"],
             scale=node.params["scale"],
             include_archives=False,
             preserve_whitelist=dataset.preserve_whitelist,

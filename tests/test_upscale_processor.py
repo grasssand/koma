@@ -49,7 +49,9 @@ class PixelEngine:
         self.failure = None
         self.released = False
 
-    def prepare(self, model_id, *, scale, device, height=1, network=""):
+    def prepare(
+        self, model_id, *, scale, device, height=1, network="", denoise_level=-1
+    ):
         self.prepared.append((model_id, scale, height))
         self.prepared_networks.append((model_id, network, device))
 
@@ -219,6 +221,9 @@ def test_none_and_whitelist_are_byte_preserving(setup, preserve):
     [
         UpscaleOptions(bw_model="none", color_model="none"),
         UpscaleOptions(scale=True),
+        UpscaleOptions(bw_denoise_level=True),
+        UpscaleOptions(color_denoise_level=0),
+        UpscaleOptions(bw_model="realcugan", scale=4, bw_denoise_level=1),
     ],
 )
 def test_invalid_options_never_start_inference(setup, options):
@@ -1340,7 +1345,7 @@ def test_color_network_is_not_passed_to_models_without_network_choices(setup):
 
 @pytest.mark.parametrize(
     ("scale", "network", "expected_network"),
-    [(2, "span_s", "span_s"), (4, "", "fdat_m")],
+    [(2, "span_s", "span_s"), (2, "", "fdat_m"), (4, "", "fdat_m")],
 )
 def test_selected_color_network_reaches_weight_preparation_and_inference(
     setup, scale, network, expected_network

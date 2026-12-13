@@ -43,6 +43,7 @@ class PreviewEngine(UpscaleEngine):
         self.fail = set()
         self.prepared = []
         self.networks = []
+        self.levels = []
 
     def prepare(self, model_id, **kwargs):
         self.prepared.append((model_id, kwargs["network"], kwargs["device"]))
@@ -52,6 +53,7 @@ class PreviewEngine(UpscaleEngine):
 
     def process_batch(self, requests, *, device, control):
         self.batches.append(tuple(request.model_id for request in requests))
+        self.levels.extend(request.denoise_level for request in requests)
         for request in requests:
             yield self.process(
                 request.source,
@@ -151,7 +153,12 @@ def test_preview_groups_mixed_bw_color_pages_and_restores_sample_order(tmp_path)
     engine = PreviewEngine()
     item = PreviewSession(config, store, engine, seed=13)
     try:
-        options = UpscaleOptions(bw_model="realcugan", color_model="waifu2x")
+        options = UpscaleOptions(
+            bw_model="realcugan",
+            color_model="waifu2x",
+            bw_denoise_level=1,
+            color_denoise_level=2,
+        )
         item.load(source, options, control=control(), emit=lambda _event: None)
         sample_labels = [page.relative.name for page in item.samples]
         current = generate(item, options)
@@ -168,6 +175,13 @@ def test_preview_groups_mixed_bw_color_pages_and_restores_sample_order(tmp_path)
         ]
         assert all(page.exportable for page in current.pages)
         assert [page.label for page in current.pages] == sample_labels
+        assert engine.levels == [2, 1, 1, 1]
+        original = current.parameters
+        options.color_denoise_level = 3
+        changed = generate(item, options)
+        assert changed.parameters.fingerprint != original.fingerprint
+        assert original.color_denoise_level == 2
+        assert engine.levels[-4:] == [3, 1, 1, 1]
     finally:
         item.close()
 
@@ -296,6 +310,19 @@ def test_preview_and_processor_share_automatic_routing(
         item.close()
 
 
+def _cpu_engine(store, monkeypatch):
+    """保留引擎的输入快照校验，仅替换模型准备和推理。"""
+    engine = UpscaleEngine(store.root)
+    monkeypatch.setattr(engine, "prepare", lambda *_args, **_kwargs: None)
+
+    def backend(pixels, model, weight, *, scale, **kwargs):
+        result = 255 - pixels.repeat(scale, axis=0).repeat(scale, axis=1)
+        return BackendOutput(result, model.id, model.revision, weight.id, "测试后端")
+
+    monkeypatch.setattr(engine.onnx, "upscale", backend)
+    return engine
+
+
 @pytest.mark.parametrize(
     ("scale", "model_id"), [(4, "illustrationjanai-denoise"), (2, "none")]
 )
@@ -313,14 +340,7 @@ def test_transparent_preview_and_processor_preserve_alpha_and_source(
     original = path.read_bytes()
     options = UpscaleOptions(color_model=model_id, scale=scale, export_csv=False)
     store = PreviewStore(config.config_dir)
-    engine = UpscaleEngine(store.root)
-    monkeypatch.setattr(engine, "prepare", lambda *_args, **_kwargs: None)
-
-    def backend(pixels, model, weight, **kwargs):
-        result = 255 - pixels.repeat(scale, axis=0).repeat(scale, axis=1)
-        return BackendOutput(result, model.id, model.revision, weight.id, "测试后端")
-
-    monkeypatch.setattr(engine.onnx, "upscale", backend)
+    engine = _cpu_engine(store, monkeypatch)
     item = PreviewSession(config, store, engine, seed=13)
     try:
         item.load(source, options, control=control(), emit=lambda _event: None)
@@ -580,18 +600,22 @@ def test_network_changes_keep_samples_but_freeze_identity_pixels_and_export(tmp_
             pinned.close()
 
 
-@pytest.mark.parametrize("count", [1, 3])
-def test_random_initial_group_includes_archives_and_pins_short_groups(tmp_path, count):
+@pytest.mark.parametrize(
+    ("count", "suffix", "image_format"), [(1, "jpg", "JPEG"), (3, "png", "PNG")]
+)
+def test_random_initial_group_includes_archives_and_pins_short_groups(
+    tmp_path, monkeypatch, count, suffix, image_format
+):
     config = GlobalConfig(config_dir=tmp_path / "settings")
     source = tmp_path / "source"
     (source / "a").mkdir(parents=True)
     Image.new("RGB", (6, 8), "black").save(source / "a/001.png")
     archive = source / "z.cbz"
     data = io.BytesIO()
-    Image.new("RGB", (6, 8), "white").save(data, format="PNG")
+    Image.new("RGB", (6, 8), "white").save(data, format=image_format)
     with zipfile.ZipFile(archive, "w") as stream:
         for index in range(count):
-            stream.writestr(f"chapter/{index:03}.png", data.getvalue())
+            stream.writestr(f"chapter/ac_{index:03}.{suffix}", data.getvalue())
     original = digest(archive)
     group_ids = natsorted(["a", str(archive)])
     seed = next(
@@ -599,16 +623,18 @@ def test_random_initial_group_includes_archives_and_pins_short_groups(tmp_path, 
         for seed in range(10)
         if random.Random(seed).choice(group_ids) == str(archive)
     )
-    item = PreviewSession(
-        config, PreviewStore(config.config_dir), PreviewEngine(), seed=seed
-    )
+    store = PreviewStore(config.config_dir)
+    item = PreviewSession(config, store, _cpu_engine(store, monkeypatch), seed=seed)
     first = second = None
     try:
         item.load(source, UpscaleOptions(), control=control(), emit=lambda _: None)
         assert item.group_id == str(archive)
-        assert item.samples[0].member == "chapter/000.png"
+        assert item.samples[0].member == f"chapter/ac_000.{suffix}"
         assert len({page.page_id for page in item.samples}) == count
-        generate(item)
+        preview = generate(item)
+        assert len(preview.successful) == count
+        with Image.open(preview.pages[0].result_path) as result:
+            assert result.size == (12, 16) and result.getpixel((0, 0)) == 0
         first, second = item.pin(), item.pin()
         hashes = [
             (digest(page.original_path), digest(page.result_path))

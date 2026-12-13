@@ -21,12 +21,14 @@ from PySide6.QtWidgets import (
 
 from koma.config import ARCHIVE_OUTPUT_FORMATS, UpscaleConfig
 from koma.core.operation_models import (
+    DENOISE_MODELS,
     BindOptions,
     CleanOptions,
     ConvertOptions,
     DedupeOptions,
     RenameOptions,
     UpscaleOptions,
+    denoise_levels,
     validate_options,
 )
 from koma.ui.widgets import PathInput
@@ -56,10 +58,16 @@ LABELS = {
     "items": "数据集相对输入（每行一项，空=递归自动枚举）",
     "bw_model": "黑白页模型",
     "color_model": "彩色页模型",
-    "color_network": "网络",
     "scale": "放大倍率",
     "device": "运行设备",
 }
+
+_MODEL_FIELDS = {
+    "bw_denoise_level": "bw_model",
+    "color_denoise_level": "color_model",
+    "color_network": "color_model",
+}
+_NETWORK_LABELS = {"fdat_m": "FDAT M", "span_s": "SPAN S", "fdat_xl": "FDAT XL"}
 
 CHOICES = {
     "archive_mode": [("保留原包", "preserve"), ("展开为目录", "extract")],
@@ -92,13 +100,21 @@ CHOICES = {
         ("waifu2x (CUNet)", "waifu2x"),
         ("不处理", "none"),
     ],
-    "color_network": [
-        ("FDAT M", "fdat_m"),
-        ("SPAN S", "span_s"),
-        ("FDAT XL", "fdat_xl"),
-    ],
     "scale": [("2×", 2), ("4×", 4)],
 }
+_MODEL_LABELS = {
+    model: label for key in ("bw_model", "color_model") for label, model in CHOICES[key]
+}
+
+
+def upscale_model_label(model: str, level: int, network: str = "") -> str:
+    """预览标题和工作流卡片只显示该页类型实际使用的选项。"""
+    label = _MODEL_LABELS.get(model, model)
+    if model in DENOISE_MODELS:
+        return f"{label} · 降噪 {'关' if level == -1 else level}"
+    if model.startswith("illustrationjanai-") and network:
+        return f"{label} · {_NETWORK_LABELS[network]}"
+    return label
 
 
 class IntegerSlider(QWidget):
@@ -172,7 +188,6 @@ class OptionsForm(QWidget):
         *,
         inline_after: dict[str, QWidget] | None = None,
         controls_override: dict[str, QWidget] | None = None,
-        embedded_fields: set[str] | None = None,
     ):
         super().__init__(parent)
         self._type = type(options)
@@ -204,7 +219,6 @@ class OptionsForm(QWidget):
             advanced_body.setVisible(expanded)
         inline_after = inline_after or {}
         controls_override = controls_override or {}
-        embedded_fields = embedded_fields or set()
         option_fields = list(fields(options))
         option_fields.sort(key=lambda item: item.name == "export_csv")
         for item in option_fields:
@@ -213,7 +227,6 @@ class OptionsForm(QWidget):
                 widget = controls_override[item.name]
                 if isinstance(widget, QComboBox):
                     widget.setCurrentIndex(widget.findData(value))
-                if isinstance(widget, QComboBox):
                     widget.currentIndexChanged.connect(self.changed)
                 elif isinstance(widget, QCheckBox):
                     widget.toggled.connect(self.changed)
@@ -244,6 +257,11 @@ class OptionsForm(QWidget):
 
                 widget = UpscaleDeviceCombo(device_choices(), value)
                 widget.currentIndexChanged.connect(self.changed)
+            elif item.name in _MODEL_FIELDS:
+                if item.name == "color_network":
+                    self._network_source: tuple[str, int] | None = None
+                widget = QComboBox()
+                widget.currentIndexChanged.connect(self.changed)
             elif item.name in CHOICES:
                 widget = QComboBox()
                 for label, data in CHOICES[item.name]:
@@ -262,7 +280,12 @@ class OptionsForm(QWidget):
                 widget = QLineEdit(str(value))
                 widget.textChanged.connect(self.changed)
             self.controls[item.name] = widget
-            if item.name in embedded_fields:
+            if item.name in _MODEL_FIELDS:
+                model_field = _MODEL_FIELDS[item.name]
+                option = "网络" if item.name == "color_network" else "降噪"
+                widget.setAccessibleName(LABELS[model_field] + option)
+                widget.setMinimumContentsLength(9)
+                self._rows[model_field][1].layout().addWidget(widget)
                 continue
             target_layout = (
                 advanced_form
@@ -279,7 +302,12 @@ class OptionsForm(QWidget):
                 row_layout.addWidget(inline_widget)
                 if isinstance(widget, QCheckBox):
                     row_layout.addStretch(1)
-            if item.name == "preserve_whitelist":
+            if item.name in {"bw_model", "color_model"}:
+                widget.setSizeAdjustPolicy(
+                    QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+                )
+                widget.setMinimumContentsLength(14)
+            elif item.name == "preserve_whitelist":
                 hint = QLabel("请在设置中配置“杂项文件白名单”")
                 hint.setObjectName("optionHint")
                 hint.setWordWrap(True)
@@ -295,9 +323,8 @@ class OptionsForm(QWidget):
                     "图像预设固定使用压缩等级 4；自定义压缩等级请选择通用预设（default）。"
                     "无损模式（包括质量 100）不使用图像预设，避免其覆盖无损设置。"
                 )
-            if item.name not in embedded_fields:
-                target_layout.addRow(LABELS.get(item.name, item.name), row_widget)
-                self._rows[item.name] = (target_layout, row_widget)
+            target_layout.addRow(LABELS.get(item.name, item.name), row_widget)
+            self._rows[item.name] = (target_layout, row_widget)
             if isinstance(options, ConvertOptions) and item.name == "include_archives":
                 widget.setToolTip(
                     "在临时目录转换归档内图片，保留其他成员并输出新归档；源归档不改动。"
@@ -320,7 +347,6 @@ class OptionsForm(QWidget):
                     if item.name == "output_dir"
                     else "自定义广告图片目录"
                 )
-        self._defaults = copy.deepcopy(options)
         self._update_dependencies()
         self.changed.connect(self._update_dependencies)
         if advanced_group is not None:
@@ -343,44 +369,8 @@ class OptionsForm(QWidget):
         archive = controls.get("include_archives")
         if archive is not None and "pack_format" in controls:
             controls["pack_format"].setEnabled(archive.isChecked())
-        if {"color_model", "color_network", "scale"} <= controls.keys():
-            from koma.core.upscale.catalog import catalog
-
-            model = catalog().get(controls["color_model"].currentData())
-            networks = (
-                model.networks_for_scale(controls["scale"].currentData())
-                if model is not None
-                else ()
-            )
-            combo = controls["color_network"]
-            previous = combo.currentData()
-            selected = (
-                previous
-                if previous in networks
-                else (
-                    getattr(self._defaults, "color_network", "")
-                    if getattr(self._defaults, "color_network", "") in networks
-                    else networks[0]
-                    if networks
-                    else ""
-                )
-            )
-            with QSignalBlocker(combo):
-                combo.clear()
-                labels = {
-                    "fdat_m": "FDAT M",
-                    "span_s": "SPAN S",
-                    "fdat_xl": "FDAT XL",
-                }
-                if not networks:
-                    combo.addItem("默认", "")
-                else:
-                    for network in networks:
-                        combo.addItem(labels.get(network, network), network)
-                combo.setCurrentIndex(combo.findData(selected))
-            combo.setVisible(bool(networks))
-            if "color_network" in self._rows:
-                self.set_field_visible("color_network", bool(networks))
+        if "color_network" in controls:
+            self._update_model_options()
         format_control = controls.get("format")
         if format_control is not None:
             is_webp = format_control.currentData() == "webp"
@@ -397,6 +387,49 @@ class OptionsForm(QWidget):
             self.set_field_visible("webp_compression_level", is_webp)
             self.set_field_visible("webp_preset", is_webp and not lossless)
 
+    def _update_model_options(self) -> None:
+        from koma.core.upscale.catalog import catalog
+
+        controls = self.controls
+        scale = controls["scale"].currentData()
+        for route in ("bw", "color"):
+            model_id = controls[f"{route}_model"].currentData()
+            field = f"{route}_denoise_level"
+            combo = controls[field]
+            combo.setVisible(model_id in DENOISE_MODELS)
+            levels = denoise_levels(model_id, scale)
+            if combo.count() == len(levels):
+                continue
+            selected = (
+                combo.currentData() if combo.count() else getattr(self._defaults, field)
+            )
+            with QSignalBlocker(combo):
+                combo.clear()
+                for level in levels:
+                    combo.addItem(f"降噪 - {'关' if level == -1 else level}", level)
+                # 保留可用的档位，原选择不再支持时使用首项“关”。
+                if selected in levels:
+                    combo.setCurrentIndex(levels.index(selected))
+
+        source = (controls["color_model"].currentData(), scale)
+        if source == self._network_source:
+            return
+        model = catalog().get(source[0])
+        networks = model.networks_for_scale(scale) if model is not None else ()
+        combo = controls["color_network"]
+        # 仅初始化时恢复工作流保存的选择，切换模型或倍率时选清单首项。
+        initial = self._network_source is None
+        self._network_source = source
+        with QSignalBlocker(combo):
+            combo.clear()
+            for network in networks:
+                combo.addItem(_NETWORK_LABELS[network], network)
+            if not networks:
+                combo.addItem("默认", "")
+            elif initial and self._defaults.color_network in networks:
+                combo.setCurrentIndex(combo.findData(self._defaults.color_network))
+        combo.setVisible(bool(networks))
+
     def set_field_visible(self, name: str, visible: bool) -> None:
         layout, row = self._rows[name]
         layout.setRowVisible(row, visible)
@@ -408,9 +441,8 @@ class OptionsForm(QWidget):
             label.setText(text)
 
     def load_upscale_preferences(self, preferences: UpscaleConfig) -> None:
-        self._defaults.color_network = preferences.color_network
         with QSignalBlocker(self):
-            for name in ("bw_model", "color_model", "scale", "color_network"):
+            for name in ("bw_model", "color_model", "scale"):
                 combo = self.controls[name]
                 combo.setCurrentIndex(combo.findData(getattr(preferences, name)))
             self._update_dependencies()

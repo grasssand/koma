@@ -93,10 +93,10 @@ class SettingsPage(QWidget):
         layout.addWidget(self.tabs, 1)
         self._build_app()
         self._build_scanner()
-        self._build_converter()
         self._build_upscaler(
             device_choices() if upscale_devices is None else upscale_devices
         )
+        self._build_converter()
         self._build_deduplicator()
         self._build_extensions()
         self._build_about()
@@ -285,13 +285,8 @@ class SettingsPage(QWidget):
         group = QGroupBox("默认参数")
         form = QVBoxLayout(group)
         self.upscale_device = UpscaleDeviceCombo(devices, self.config.upscaler.device)
-        network = QComboBox()
-        network.setMinimumContentsLength(9)
         self.upscale_preferences = OptionsForm(
-            self.config.upscaler,
-            inline_after={"color_model": network},
-            controls_override={"color_network": network, "device": self.upscale_device},
-            embedded_fields={"color_network"},
+            self.config.upscaler, controls_override={"device": self.upscale_device}
         )
         self.upscale_preferences.layout().setContentsMargins(0, 0, 0, 0)
         form.addWidget(self.upscale_preferences)

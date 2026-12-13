@@ -263,8 +263,8 @@
         }
       ],
       "weights": [
-        {"id": "2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16.onnx", "path": "2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16.onnx", "scale": 2, "dtype": "float16", "input_multiple": 1, "minimum_input": 1, "network": "span_s"},
         {"id": "2x_IllustrationJaNai_V3denoise_FDAT_M_unshuffle_30k_fp16.onnx", "path": "2x_IllustrationJaNai_V3denoise_FDAT_M_unshuffle_30k_fp16.onnx", "scale": 2, "dtype": "float16", "input_multiple": 16, "minimum_input": 16, "network": "fdat_m"},
+        {"id": "2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16.onnx", "path": "2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16.onnx", "scale": 2, "dtype": "float16", "input_multiple": 1, "minimum_input": 1, "network": "span_s"},
         {"id": "4x_IllustrationJaNai_V3denoise_FDAT_M_47k_fp16.onnx", "path": "4x_IllustrationJaNai_V3denoise_FDAT_M_47k_fp16.onnx", "scale": 4, "dtype": "float16", "input_multiple": 8, "minimum_input": 8, "network": "fdat_m"},
         {"id": "4x_IllustrationJaNai_V3denoise_FDAT_XL_32k_fp16.onnx", "path": "4x_IllustrationJaNai_V3denoise_FDAT_XL_32k_fp16.onnx", "scale": 4, "dtype": "float16", "input_multiple": 8, "minimum_input": 8, "network": "fdat_xl"}
       ],
@@ -296,8 +296,8 @@
         }
       ],
       "weights": [
-        {"id": "2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.onnx", "path": "2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.onnx", "scale": 2, "dtype": "float16", "input_multiple": 1, "minimum_input": 1, "network": "span_s"},
         {"id": "2x_IllustrationJaNai_V3detail_FDAT_M_unshuffle_40k_fp16.onnx", "path": "2x_IllustrationJaNai_V3detail_FDAT_M_unshuffle_40k_fp16.onnx", "scale": 2, "dtype": "float16", "input_multiple": 16, "minimum_input": 16, "network": "fdat_m"},
+        {"id": "2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.onnx", "path": "2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.onnx", "scale": 2, "dtype": "float16", "input_multiple": 1, "minimum_input": 1, "network": "span_s"},
         {"id": "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.onnx", "path": "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.onnx", "scale": 4, "dtype": "float16", "input_multiple": 8, "minimum_input": 8, "network": "fdat_m"},
         {"id": "4x_IllustrationJaNai_V3detail_FDAT_XL_27k_fp16.onnx", "path": "4x_IllustrationJaNai_V3detail_FDAT_XL_27k_fp16.onnx", "scale": 4, "dtype": "float16", "input_multiple": 8, "minimum_input": 8, "network": "fdat_xl"}
       ],
@@ -365,6 +365,54 @@
               "role": "weight"
             },
             {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-denoise1x.bin",
+              "size_bytes": 2573648,
+              "sha256": "09373c4fddfd2a57fb4af5e516eba1b4c9caa132fd52ffd01bcaefee543bf7f6",
+              "role": "weight"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-denoise1x.param",
+              "size_bytes": 4818,
+              "sha256": "91efac7489bf249f092faa3764e3a3d1d31ef290051e39f2afd2138c98ccce30",
+              "role": "weight"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-denoise2x.bin",
+              "size_bytes": 2573648,
+              "sha256": "47427a52badebfbd7bb6db97196a2844c553f7f2bb93c9527b26347bea0430e7",
+              "role": "weight"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-denoise2x.param",
+              "size_bytes": 4818,
+              "sha256": "91efac7489bf249f092faa3764e3a3d1d31ef290051e39f2afd2138c98ccce30",
+              "role": "weight"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-denoise3x.bin",
+              "size_bytes": 2573648,
+              "sha256": "610ebae63f388fe6f39615cc5f4eaeb038d5aa6ba8b299ba3b989f7f7a1a280a",
+              "role": "weight"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-denoise3x.param",
+              "size_bytes": 4818,
+              "sha256": "91efac7489bf249f092faa3764e3a3d1d31ef290051e39f2afd2138c98ccce30",
+              "role": "weight"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up4x-denoise3x.bin",
+              "size_bytes": 2818348,
+              "sha256": "1fe05d6066901d354bbbc0cb53fba6588ef7637e1ec9c3bce7546900484d0b35",
+              "role": "weight"
+            },
+            {
+              "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up4x-denoise3x.param",
+              "size_bytes": 5078,
+              "sha256": "63e8f6a5a57acb4b7678fd928612538ae7208c836223becdb66ffb82bd2aab9b",
+              "role": "weight"
+            },
+            {
               "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up4x-conservative.param",
               "size_bytes": 5078,
               "sha256": "63e8f6a5a57acb4b7678fd928612538ae7208c836223becdb66ffb82bd2aab9b",
@@ -396,6 +444,38 @@
           "input_multiple": 1
         },
         {
+          "id": "up2x-denoise1x.bin",
+          "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-denoise1x.bin",
+          "scale": 2,
+          "denoise_level": 1,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "up2x-denoise2x.bin",
+          "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-denoise2x.bin",
+          "scale": 2,
+          "denoise_level": 2,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "up2x-denoise3x.bin",
+          "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up2x-denoise3x.bin",
+          "scale": 2,
+          "denoise_level": 3,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "up4x-denoise3x.bin",
+          "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up4x-denoise3x.bin",
+          "scale": 4,
+          "denoise_level": 3,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
           "id": "up4x-conservative.param",
           "path": "realcugan-ncnn-vulkan-20220728-windows/models-se/up4x-conservative.param",
           "scale": 4,
@@ -403,7 +483,7 @@
           "input_multiple": 1
         }
       ],
-      "description": "适合动漫插画与漫画，侧重线条和色块的放大。当前使用保留原有噪点的模式；扫描件与复杂纹理建议先预览。",
+      "description": "适合动漫插画与漫画，侧重线条和色块的放大。默认不额外降噪，2× 可选降噪 1、2、3，4× 仅支持关闭或 3。",
       "project_url": "https://github.com/nihui/realcugan-ncnn-vulkan",
       "archive_prefix": "realcugan-ncnn-vulkan-20220728-windows",
       "model_directory": "models-se",
@@ -470,6 +550,42 @@
               "role": "weight"
             },
             {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise1_scale2.0x_model.bin",
+              "size_bytes": 2776400,
+              "sha256": "862c0e40f3df956ff57bd4d168c85dea5d375b614077fdddd3ac8cfdb9a686da",
+              "role": "weight"
+            },
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise1_scale2.0x_model.param",
+              "size_bytes": 7310,
+              "sha256": "9b06073e039ca93d5bd79f6bb42016cd98d5bdefa0e9761df6b22b844c39965f",
+              "role": "weight"
+            },
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise2_scale2.0x_model.bin",
+              "size_bytes": 2776400,
+              "sha256": "5c836e6ae022636cdd5590fbb66dbca2a5fc20bbf8e628884c3612ef72d51858",
+              "role": "weight"
+            },
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise2_scale2.0x_model.param",
+              "size_bytes": 7310,
+              "sha256": "9b06073e039ca93d5bd79f6bb42016cd98d5bdefa0e9761df6b22b844c39965f",
+              "role": "weight"
+            },
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise3_scale2.0x_model.bin",
+              "size_bytes": 2776400,
+              "sha256": "f42c18610fecb14a40f75cca9b9276a6889689d5937a4f75f0c2b21bde7e49ed",
+              "role": "weight"
+            },
+            {
+              "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise3_scale2.0x_model.param",
+              "size_bytes": 7310,
+              "sha256": "9b06073e039ca93d5bd79f6bb42016cd98d5bdefa0e9761df6b22b844c39965f",
+              "role": "weight"
+            },
+            {
               "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/scale2.0x_model.param",
               "size_bytes": 7310,
               "sha256": "9b06073e039ca93d5bd79f6bb42016cd98d5bdefa0e9761df6b22b844c39965f",
@@ -501,6 +617,54 @@
           "input_multiple": 1
         },
         {
+          "id": "noise1_scale2.0x_model.bin",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise1_scale2.0x_model.bin",
+          "scale": 2,
+          "denoise_level": 1,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "noise1_scale2.0x_model.bin",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise1_scale2.0x_model.bin",
+          "scale": 4,
+          "denoise_level": 1,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "noise2_scale2.0x_model.bin",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise2_scale2.0x_model.bin",
+          "scale": 2,
+          "denoise_level": 2,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "noise2_scale2.0x_model.bin",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise2_scale2.0x_model.bin",
+          "scale": 4,
+          "denoise_level": 2,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "noise3_scale2.0x_model.bin",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise3_scale2.0x_model.bin",
+          "scale": 2,
+          "denoise_level": 3,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
+          "id": "noise3_scale2.0x_model.bin",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise3_scale2.0x_model.bin",
+          "scale": 4,
+          "denoise_level": 3,
+          "dtype": "ncnn",
+          "input_multiple": 1
+        },
+        {
           "id": "scale2.0x_model.param",
           "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/scale2.0x_model.param",
           "scale": 4,
@@ -508,7 +672,7 @@
           "input_multiple": 1
         }
       ],
-      "description": "适合动漫风格的插画与漫画，侧重较平滑的线条和色块。当前不额外去噪。可选 CPU 或 Vulkan 显卡；此版本的 CPU 模式可能因上游问题崩溃。",
+      "description": "适合动漫风格的插画与漫画，侧重较平滑的线条和色块。默认不额外降噪，可选降噪 1、2、3。此版本的 CPU 模式可能因上游问题崩溃。",
       "project_url": "https://github.com/nihui/waifu2x-ncnn-vulkan",
       "archive_prefix": "waifu2x-ncnn-vulkan-20250915-windows",
       "model_directory": "models-cunet",

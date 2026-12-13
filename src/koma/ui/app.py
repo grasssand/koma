@@ -95,8 +95,8 @@ class MainWindow(QMainWindow):
             ("工作流", self.workflow, "workflow"),
             ("扫描清理", self.scan, "scan_clean"),
             ("重命名", self.rename, "rename"),
-            ("格式转换", self.convert, "convert"),
             ("高清放大", self.upscale, "upscale"),
+            ("格式转换", self.convert, "convert"),
             ("归档查重", self.dedupe, "dedupe"),
             ("合集装订", self.bind, "bind"),
         ):

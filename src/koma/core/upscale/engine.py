@@ -84,6 +84,7 @@ class PageRequest:
     info: PageInfo | None = None
     # 仅由调用方自有的稳定快照填写；普通来源保持 None。
     source_stamp: SourceStamp | None = None
+    denoise_level: int = -1
 
 
 _CLI_INPUT_SUFFIXES = frozenset(
@@ -102,7 +103,9 @@ def group_page_requests(
             info = decode_page(request.source).info
             request = replace(request, info=info)
         model = catalog()[request.model_id]
-        weight = model.weight(request.scale, info.input_size[1], request.network)
+        weight = model.weight(
+            request.scale, info.input_size[1], request.network, request.denoise_level
+        )
         key = (
             info.grayscale,
             request.model_id,
@@ -595,12 +598,17 @@ class NcnnBackend:
         )
 
     def _command(
-        self, source_png: Path, target_png: Path, model: Model, scale: int, device: str
+        self,
+        source_png: Path,
+        target_png: Path,
+        model: Model,
+        scale: int,
+        device: str,
+        denoise_level: int,
     ) -> tuple[list[str], Path, int]:
         if model.runtime != "ncnn":
             raise ValueError(f"{model.display_name} 不是 NCNN 模型")
-        if type(scale) is not int or scale not in model.scales:
-            raise ValueError(f"{model.display_name} 不支持 {scale} 倍高清化")
+        weight = model.weight(scale, 1, denoise_level=denoise_level)
         gpu_index = self._device(model, device)
         if not self.platform_check(model):
             raise RuntimeError(f"{model.display_name} 不支持当前运行平台")
@@ -626,7 +634,7 @@ class NcnnBackend:
             "-s",
             str(scale),
             "-n",
-            "-1",
+            str(weight.denoise_level),
             "-t",
             "0",
             "-f",
@@ -647,9 +655,10 @@ class NcnnBackend:
         scale: int,
         device: str,
         control: TaskControl,
+        denoise_level: int = -1,
     ) -> str:
         command, package_root, gpu_index = self._command(
-            source_png, target_png, model, scale, device
+            source_png, target_png, model, scale, device, denoise_level
         )
         control.checkpoint()
         while True:
@@ -694,12 +703,13 @@ class NcnnBackend:
         scale: int,
         device: str,
         control: TaskControl,
+        denoise_level: int = -1,
     ) -> Iterator[CliResult]:
         """只从完成行释放页面；取消/关闭先排空管道并等待自然退出。"""
         with tempfile.TemporaryDirectory(prefix="koma-ncnn-output-") as directory:
             output = Path(directory)
             command, package_root, gpu_index = self._command(
-                inputs[0].parent, output, model, scale, device
+                inputs[0].parent, output, model, scale, device, denoise_level
             )
             command.append("-v")
             expected = {
@@ -885,6 +895,7 @@ class UpscaleEngine:
         scale: int,
         device: str,
         control: TaskControl,
+        denoise_level: int = -1,
     ) -> str:
         model = catalog().get(model_id)
         if model is None:
@@ -894,6 +905,7 @@ class UpscaleEngine:
             target_png,
             model,
             scale=scale,
+            denoise_level=denoise_level,
             device=device,
             control=control,
         )
@@ -906,10 +918,11 @@ class UpscaleEngine:
         device: str,
         height: int = 1,
         network: str = "",
+        denoise_level: int = -1,
     ) -> None:
         """在复制来源或推理前检查所用权重与实际执行后端。"""
         model = catalog()[model_id]
-        weight = model.weight(scale, height, network)
+        weight = model.weight(scale, height, network, denoise_level)
         if model.runtime == "onnx":
             selected = self._cli_device(device)
             path = self.onnx._weight_path(model, weight)
@@ -1005,7 +1018,12 @@ class UpscaleEngine:
                 index += 1
                 continue
             info = request.info or decode_page(request.source).info
-            weight = model.weight(request.scale, info.input_size[1], request.network)
+            weight = model.weight(
+                request.scale,
+                info.input_size[1],
+                request.network,
+                request.denoise_level,
+            )
             end = index + 1
             while end < len(requests):
                 other = requests[end]
@@ -1017,7 +1035,12 @@ class UpscaleEngine:
                     break
                 other_info = other.info or decode_page(other.source).info
                 if (
-                    model.weight(other.scale, other_info.input_size[1], other.network)
+                    model.weight(
+                        other.scale,
+                        other_info.input_size[1],
+                        other.network,
+                        other.denoise_level,
+                    )
                     != weight
                 ):
                     break
@@ -1164,6 +1187,7 @@ class UpscaleEngine:
                     tuple(inputs),
                     model,
                     scale=requests[0].scale,
+                    denoise_level=weight.denoise_level,
                     device=device,
                     control=control,
                 )
@@ -1283,6 +1307,7 @@ class UpscaleEngine:
         control: TaskControl,
         network: str = "",
         decoded: DecodedPage | None = None,
+        denoise_level: int = -1,
     ) -> PageResult:
         started = time.monotonic()
         created = False
@@ -1329,7 +1354,7 @@ class UpscaleEngine:
             input_size = page.info.input_size
             if page.pixels is None:
                 raise ValueError(page.info.reason)
-            weight = model.weight(scale, input_size[1], network)
+            weight = model.weight(scale, input_size[1], network, denoise_level)
             weight_id = weight.id
             if model.runtime == "onnx":
                 pixels = self.onnx.upscale(
@@ -1354,6 +1379,7 @@ class UpscaleEngine:
                         result,
                         model,
                         scale=scale,
+                        denoise_level=weight.denoise_level,
                         device=device,
                         control=control,
                     )

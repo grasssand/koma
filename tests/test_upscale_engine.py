@@ -318,16 +318,20 @@ def test_native_four_x_output_is_checked_against_task_canvas(
 
 
 @pytest.mark.parametrize(
-    ("model_id", "scale", "device", "nested_package"),
+    ("model_id", "scale", "device", "nested_package", "level"),
     [
-        ("realcugan", 2, "auto", False),
-        ("realcugan", 4, "cpu", True),
-        ("waifu2x", 2, "cpu", False),
-        ("waifu2x", 4, "auto", True),
+        ("realcugan", 2, "auto", False, -1),
+        ("realcugan", 4, "cpu", True, -1),
+        ("waifu2x", 2, "cpu", False, -1),
+        ("waifu2x", 4, "auto", True, -1),
+        ("realcugan", 2, "cpu", False, 1),
+        ("realcugan", 4, "cpu", True, 3),
+        ("waifu2x", 2, "auto", False, 2),
+        ("waifu2x", 4, "auto", True, 3),
     ],
 )
 def test_ncnn_uses_fixed_single_page_arguments_and_no_tta(
-    tmp_path, model_id, scale, device, nested_package
+    tmp_path, model_id, scale, device, nested_package, level
 ):
     model = catalog()[model_id]
     model_root = tmp_path / "models"
@@ -357,10 +361,11 @@ def test_ncnn_uses_fixed_single_page_arguments_and_no_tta(
         run_subprocess=runner,
         vulkan_device_index=lambda: 0,
     )
-    engine.prepare(model_id, scale=scale, device=device)
+    engine.prepare(model_id, scale=scale, device=device, denoise_level=level)
     provider = engine.upscale_ncnn(
         source,
         target,
+        denoise_level=level,
         model_id=model_id,
         scale=scale,
         device=device,
@@ -375,7 +380,7 @@ def test_ncnn_uses_fixed_single_page_arguments_and_no_tta(
     assert args[args.index("-m") + 1] == model.model_directory
     assert Path(kwargs["cwd"]) == package_root
     assert args[args.index("-s") + 1] == str(scale)
-    assert args[args.index("-n") + 1] == "-1"
+    assert args[args.index("-n") + 1] == str(level)
     assert args[args.index("-f") + 1] == "png"
     assert args[args.index("-j") + 1] == "1:1:1"
     assert "-t" in args and args[args.index("-t") + 1] == "0"
@@ -393,6 +398,7 @@ class DirectoryProcess:
         command,
         *,
         records,
+        expected_level=-1,
         order=None,
         corrupt=None,
         returncode=0,
@@ -410,7 +416,7 @@ class DirectoryProcess:
         assert self.input.is_dir() and self.output.is_dir()
         assert kwargs["shell"] is False
         assert kwargs["stderr"] is subprocess.STDOUT
-        assert command[command.index("-n") + 1] == "-1"
+        assert command[command.index("-n") + 1] == str(expected_level)
         assert command[command.index("-t") + 1] == "0"
         assert command[command.index("-j") + 1] == "1:1:1"
         assert command[command.index("-f") + 1] == "png"
@@ -461,6 +467,51 @@ def directory_requests(tmp_path, count=3, model_id="realcugan"):
         Image.new("RGB", (3, 5), (20 + index, 40, 60)).save(source)
         requests.append(PageRequest(source, folder / "result.png", model_id, 2))
     return tuple(requests)
+
+
+@pytest.mark.parametrize("level", [0, True, 1.0, "1", 1, 2, 4])
+def test_ncnn_rejects_invalid_denoise_before_launch(tmp_path, level):
+    engine = UpscaleEngine(tmp_path)
+    with pytest.raises(ValueError, match="denoise_level"):
+        engine.upscale_ncnn(
+            tmp_path / "input.png",
+            tmp_path / "output.png",
+            model_id="realcugan",
+            scale=4,
+            device="cpu",
+            control=control(),
+            denoise_level=level,
+        )
+
+
+@pytest.mark.parametrize("model_id", ["realcugan", "waifu2x"])
+def test_ncnn_denoise_separates_directory_batches_and_reports_weights(
+    tmp_path, model_id
+):
+    prepare_native(tmp_path, model_id)
+    records = []
+    levels = (1, 2, 3)
+    requests = tuple(
+        PageRequest(page.source, page.target_png, model_id, 2, denoise_level=level)
+        for page, level in zip(
+            directory_requests(tmp_path, count=3), levels, strict=True
+        )
+    )
+
+    def popen(command, **kwargs):
+        return DirectoryProcess(
+            command, records=records, expected_level=levels[len(records)], **kwargs
+        )
+
+    engine = UpscaleEngine(tmp_path, platform_check=lambda _: True, popen=popen)
+    assert len(group_page_requests(requests)) == 3
+    results = tuple(engine.process_batch(requests, device="cpu", control=control()))
+    assert [result.weight_id for result in results] == [
+        f"up2x-denoise{level}x.bin"
+        if model_id == "realcugan"
+        else f"noise{level}_scale2.0x_model.bin"
+        for level in levels
+    ]
 
 
 def test_grouped_interleaved_pages_use_actual_models_and_bounded_directory_chunks(

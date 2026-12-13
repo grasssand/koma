@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from koma.config import ARCHIVE_OUTPUT_FORMATS, GlobalConfig, is_upscale_device
+from koma.core.operation_models import validate_denoise
 
 
 @dataclass
@@ -40,6 +41,8 @@ class WorkflowUpscaleOptions:
     color_network: str = "fdat_m"
     scale: int = 2
     device: str = "auto"
+    bw_denoise_level: int = -1
+    color_denoise_level: int = -1
 
 
 @dataclass
@@ -57,8 +60,8 @@ class WorkflowBindOptions:
 NODE_OPTIONS = {
     "scan_clean": WorkflowCleanOptions,
     "rename": WorkflowRenameOptions,
-    "convert": WorkflowConvertOptions,
     "upscale": WorkflowUpscaleOptions,
+    "convert": WorkflowConvertOptions,
     "dedupe": WorkflowDedupeOptions,
     "bind": WorkflowBindOptions,
 }
@@ -187,8 +190,20 @@ def validate_node_structure(node: WorkflowNode) -> None:
     for name, values in enums.items():
         if name in node.params and node.params[name] not in values:
             raise WorkflowFormatError(f"{node.kind}.{name}: 无效枚举值")
-    if node.kind == "upscale" and not is_upscale_device(node.params["device"]):
-        raise WorkflowFormatError("upscale.device: 无效的运行设备")
+    if node.kind == "upscale":
+        if not is_upscale_device(node.params["device"]):
+            raise WorkflowFormatError("upscale.device: 无效的运行设备")
+        try:
+            for route in ("bw", "color"):
+                field_name = f"{route}_denoise_level"
+                validate_denoise(
+                    node.params[field_name],
+                    node.params["scale"],
+                    node.params[f"{route}_model"],
+                    field_name,
+                )
+        except ValueError as error:
+            raise WorkflowFormatError(f"upscale.{error}") from error
     if node.kind == "convert" and not (0 <= node.params["webp_compression_level"] <= 6):
         raise WorkflowFormatError("convert.webp_compression_level: 参数必须在 0–6")
     path_name = (
@@ -288,15 +303,12 @@ def new_node(
             "enable_ad_scan": config.scanner.enable_ad_scan,
             "enable_custom_ad_scan": config.scanner.enable_custom_ad_scan,
         }
-    elif kind == "convert":
-        source = asdict(config.converter)
+    elif kind in {"convert", "upscale"}:
+        source = asdict(config.converter if kind == "convert" else config.upscaler)
         params = {
             name: source.get(name, default)
-            for name, default in asdict(WorkflowConvertOptions()).items()
+            for name, default in asdict(NODE_OPTIONS[kind]()).items()
         }
-    elif kind == "upscale":
-        source = asdict(config.upscaler)
-        params = {name: source[name] for name in asdict(WorkflowUpscaleOptions())}
     elif kind in NODE_OPTIONS:
         params = asdict(NODE_OPTIONS[kind]())
     else:

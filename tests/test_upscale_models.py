@@ -186,6 +186,14 @@ def test_model_store_accepts_untouched_official_archive_tree(tmp_path):
     with store.lease((model.id,)):
         store.verify_files(model.id)
 
+    # 旧安装缺少新增文件时默认放大仍可用，选中降噪才必须有配对的参数文件。
+    denoise = model.weight(2, 1, denoise_level=2)
+    (root / model.archive_prefix / denoise.path).with_suffix(".param").unlink()
+    with store.lease((model.id,)):
+        store.verify_files(model.id, (model.weight(2, 1).id,))
+        with pytest.raises(RuntimeError, match=r"up2x-denoise2x\.param"):
+            store.verify_files(model.id, (denoise.id,))
+
 
 @pytest.mark.parametrize("layout", ["config", "models"])
 def test_model_store_installs_only_fixed_members_and_leases_use(

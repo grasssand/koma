@@ -2081,7 +2081,14 @@ def workflow_upscale_backend(monkeypatch):
     from koma.core.upscale.engine import PageResult, UpscaleEngine
     from koma.core.upscale.models import ModelStore
 
-    calls = SimpleNamespace(active=set(), processed=[], prepared=[], networks=[])
+    calls = SimpleNamespace(
+        active=set(),
+        processed=[],
+        prepared=[],
+        networks=[],
+        levels=[],
+        prepared_levels=[],
+    )
 
     @contextmanager
     def lease(store, model_ids, *, include_cli=False):
@@ -2095,8 +2102,11 @@ def workflow_upscale_backend(monkeypatch):
     def verify(store, model_id, weight_ids=None):
         assert model_id in calls.active
 
-    def prepare(engine, model_id, *, scale, device, height=1, network=""):
+    def prepare(
+        engine, model_id, *, scale, device, height=1, network="", denoise_level=-1
+    ):
         assert model_id in calls.active
+        calls.prepared_levels.append((model_id, denoise_level))
         calls.prepared.append((model_id, scale, device, height))
 
     def process(
@@ -2132,6 +2142,7 @@ def workflow_upscale_backend(monkeypatch):
 
     def process_batch(engine, requests, *, device, control):
         for request in requests:
+            calls.levels.append((request.model_id, request.denoise_level))
             yield engine.process(
                 request.source,
                 request.target_png,
@@ -2418,6 +2429,26 @@ def test_upscale_cancellation_keeps_original_archive_identity_in_node_results(
         assert not upscale.path_changes
         assert all(page.output_path is None for page in upscale.conversion_results)
     assert not workflow_upscale_backend.active
+
+
+def test_upscale_denoise_applies_to_workflow_preflight_and_output(
+    workflow_case, workflow_upscale_backend
+):
+    case = workflow_case
+    _write(case.source, "color.png", _rgb_page_bytes())
+    Image.new("L", (8, 8), 42).save(case.source / "bw.png")
+    definition = _definition(case, "upscale")
+    definition.nodes[1].params.update(
+        bw_model="waifu2x",
+        color_model="waifu2x",
+        bw_denoise_level=1,
+        color_denoise_level=2,
+    )
+    result, _ = _run(case, definition)
+    assert result.status == "succeeded", result.issues
+    expected = [("waifu2x", 1), ("waifu2x", 2)]
+    assert workflow_upscale_backend.prepared_levels[:2] == expected
+    assert workflow_upscale_backend.levels == expected
 
 
 @pytest.mark.parametrize(

@@ -320,6 +320,10 @@ class SourceInventory:
         self.ignored = tuple(natsorted(ignored, key=lambda item: item[0].key))
         self.verify()
 
+    def extracted_stamp(self, path: Path) -> SourceStamp:
+        """返回解压时记录的成员指纹；SourcePage.snapshot 标识原归档。"""
+        return self._extracted[path]
+
     def verify(self) -> None:
         self._control.checkpoint()
         _plain_path(self.source)
