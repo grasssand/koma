@@ -414,7 +414,6 @@
       "revision": "20250915",
       "display_name": "waifu2x CUNet",
       "runtime": "ncnn",
-      "supports_cpu": false,
       "scales": [
         2,
         4
@@ -495,21 +494,21 @@
           "input_multiple": 1
         },
         {
-          "id": "noise0_model.bin",
-          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise0_model.bin",
+          "id": "scale2.0x_model.bin",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/scale2.0x_model.bin",
           "scale": 4,
           "dtype": "ncnn",
           "input_multiple": 1
         },
         {
-          "id": "noise0_model.param",
-          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/noise0_model.param",
+          "id": "scale2.0x_model.param",
+          "path": "waifu2x-ncnn-vulkan-20250915-windows/models-cunet/scale2.0x_model.param",
           "scale": 4,
           "dtype": "ncnn",
           "input_multiple": 1
         }
       ],
-      "description": "适合动漫风格的插画与漫画，侧重较平滑的线条和色块。当前不额外去噪，细小纹理的表现需预览判断；需要兼容的显卡。",
+      "description": "适合动漫风格的插画与漫画，侧重较平滑的线条和色块。当前不额外去噪。可选 CPU 或 Vulkan 显卡；此版本的 CPU 模式可能因上游问题崩溃。",
       "project_url": "https://github.com/nihui/waifu2x-ncnn-vulkan",
       "archive_prefix": "waifu2x-ncnn-vulkan-20250915-windows",
       "model_directory": "models-cunet",

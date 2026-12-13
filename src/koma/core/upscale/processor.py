@@ -1,22 +1,28 @@
-"""两遍逐页高清化；散页直接输出，归档校验后单独发布，来源始终只读。"""
+"""全量判型与快照后分组推理，完整组装并原子发布新目录，来源始终只读。"""
 
 import contextlib
 import copy
 import filecmp
+import json
 import logging
 import shutil
 import tempfile
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from natsort import natsorted
 
 from koma.config import GlobalConfig, is_upscale_device
 from koma.core.archive import ArchiveHandler
-from koma.core.file_safety import available_directory, move_no_replace
+from koma.core.file_safety import (
+    available_directory,
+    move_no_replace,
+    probe_directory_publication,
+    publish_directory_no_replace,
+)
 from koma.core.operation_models import UpscaleOptions, validate_options
 from koma.core.report import write_report
 from koma.core.results import ConversionResult, Status, format_size
@@ -30,12 +36,19 @@ from koma.core.task import (
 )
 from koma.core.upscale.catalog import catalog
 from koma.core.upscale.cli import CliBackend
-from koma.core.upscale.engine import PageInfo, PageRequest, UpscaleEngine, decode_page
+from koma.core.upscale.engine import (
+    PageInfo,
+    PageRequest,
+    UpscaleEngine,
+    decode_page,
+    group_page_requests,
+)
 from koma.core.upscale.models import ModelStore
 from koma.core.upscale.png import open_result_png
 from koma.core.upscale.source import (
     SourceInventory,
     SourcePage,
+    SourceStamp,
     _Namespace,
     _plain_path,
     stamp,
@@ -56,13 +69,11 @@ class _PlannedPage:
 
 
 @dataclass(frozen=True)
-class _PendingArchivePage:
+class _CompletedPage:
     page: SourcePage
     row: ConversionResult
     change: PathChange
-    input_size: tuple[int, int]
-    output_size: tuple[int, int]
-    category: str
+    output: Path
 
 
 class UpscaleProcessor:
@@ -116,24 +127,6 @@ class UpscaleProcessor:
         target.parent.mkdir(parents=True, exist_ok=True)
         _plain_path(target.parent)
         return available_directory(target)
-
-    @staticmethod
-    def _prepare_output_parent(target: Path, output: Path, created: list[Path]) -> None:
-        """逐层创建普通目录，记录本次新建目录供终态清理空目录。"""
-        _plain_path(target)
-        relative = output.relative_to(target)
-        parent = target
-        for part in relative.parts[:-1]:
-            parent = parent / part
-            _plain_path(parent)
-            try:
-                parent.mkdir()
-            except FileExistsError:
-                if not parent.is_dir():
-                    raise FileExistsError(f"输出路径被文件占用：{parent}") from None
-            else:
-                created.append(parent)
-            _plain_path(parent)
 
     @staticmethod
     def _copy(source: Path, target: Path, control: TaskControl) -> None:
@@ -294,50 +287,74 @@ class UpscaleProcessor:
             0,
         )
         rows: list[ConversionResult] = []
+        completed: dict[str, _CompletedPage] = {}
         changes: list[PathChange] = []
         issues: list[Issue] = []
         reports: list[Path] = []
-        created_directories: list[Path] = []
-        pending_archives: dict[Path, list[_PendingArchivePage]] = {}
         workspace: Path | None = None
         inventory: SourceInventory | None = None
         published: Path | None = None
         report_stage: Path | None = None
-        report_name = ""
         current_page: SourcePage | None = None
         current_info: PageInfo | None = None
         current_size = 0
         current_action = "copy"
-        current_output: Path | None = None
         current_archive: Path | None = None
         phase = "预检"
-        failure = ""
         keep_workspace = False
         release_registered = False
+        report_name = ""
+        snapshots: dict[Path, SourceStamp] = {}
+        result_snapshots: dict[Path, SourceStamp] = {}
+
+        def verify_snapshots() -> None:
+            for records, label in (
+                (snapshots, "输入快照"),
+                (result_snapshots, "推理结果"),
+            ):
+                for path, expected in records.items():
+                    control.checkpoint()
+                    if stamp(path) != expected:
+                        raise RuntimeError(f"{label}发生变化：{path}")
 
         def record(
             page: SourcePage,
-            row: ConversionResult,
-            change: PathChange,
+            relative: Path,
+            output: Path,
             input_size: tuple[int, int],
             output_size: tuple[int, int],
+            status: Status,
+            error: str,
             category: str,
         ) -> None:
-            nonlocal published
+            final_path, final_member = self._final_path(
+                target, page, relative, archives
+            )
+            row = ConversionResult(
+                page.key,
+                current_size,
+                output.stat().st_size,
+                status,
+                error,
+                final_path.as_posix()
+                + (f"!/{final_member}" if final_member is not None else ""),
+                current_action,
+            )
             rows.append(row)
-            if page.member is None:
-                changes.append(change)
-                stats[category] += 1
-                published = target
-                self._log_page(
-                    source_root, page, input_size, output_size, row.status, row.error
-                )
-            else:
-                pending_archives.setdefault(page.source, []).append(
-                    _PendingArchivePage(
-                        page, row, change, input_size, output_size, category
-                    )
-                )
+            completed[page.key] = _CompletedPage(
+                page,
+                row,
+                PathChange(
+                    page.source,
+                    final_path,
+                    source_member=page.member,
+                    new_member=final_member,
+                ),
+                output,
+            )
+            stats[category] += 1
+            # 推理结果一到即记录，不能延后到整本推理或归档完成。
+            self._log_page(source_root, page, input_size, output_size, status, error)
 
         try:
             try:
@@ -353,12 +370,12 @@ class UpscaleProcessor:
                     raise ValueError("device: 运行设备参数无效")
                 source = _plain_path(source)
                 source_root = source if source.is_dir() else source.parent
+                target_base = _plain_path(target)
                 target = self._destination(source, target)
-                temporary_root = Path(tempfile.gettempdir())
-                if source.is_dir() and temporary_root.is_relative_to(source):
-                    temporary_root = target.parent
+                probe_directory_publication(target.parent)
+                # 工作区与最终目录同卷；推理时绝不创建公开目标目录。
                 workspace = Path(
-                    tempfile.mkdtemp(prefix="koma-upscale-", dir=temporary_root)
+                    tempfile.mkdtemp(prefix=".koma-upscale-", dir=target.parent)
                 )
                 inventory = SourceInventory(
                     self.config,
@@ -411,8 +428,8 @@ class UpscaleProcessor:
                 resources: dict[str, set[str]] = {}
                 prepares: dict[tuple[str, str, str], int] = {}
                 models = catalog()
-                required_bytes = archive_bytes = 0
-                # 第一遍只保存判型、尺寸及来源身份，不保留整本像素。
+                required_bytes = archive_bytes = snapshot_bytes = 0
+                # 第一遍固定所有页面元信息和路由，不保留整本像素。
                 for page in inventory.pages:
                     current_page = page
                     current_info = None
@@ -466,6 +483,7 @@ class UpscaleProcessor:
                         prepares.setdefault(
                             (model_id, weight.id, network), info.input_size[1]
                         )
+                        snapshot_bytes += current_size
                         size = (
                             info.input_size[0]
                             * info.input_size[1]
@@ -492,11 +510,9 @@ class UpscaleProcessor:
                     raise ValueError("来源没有可处理图片或可携带的白名单文件")
                 if report_name and report_dir is None:
                     namespace.add(Path(report_name))
-                # 散页只占输出卷；归档处理、重打包和复验另计临时卷。
-                temporary_bytes = archive_bytes * 3
-                same_volume = workspace.stat().st_dev == target.parent.stat().st_dev
-                output_required = required_bytes + (
-                    temporary_bytes if same_volume else 0
+                # 输入快照、推理结果、组装副本以及归档打包/复验均计入同卷峰值。
+                output_required = (
+                    snapshot_bytes + required_bytes * 2 + archive_bytes * 3
                 )
                 if (
                     shutil.disk_usage(target.parent).free
@@ -504,17 +520,6 @@ class UpscaleProcessor:
                 ):
                     raise OSError(
                         f"目标空间不足：{target.parent}，至少需要 {output_required} 字节"
-                    )
-                if (
-                    archives
-                    and not same_volume
-                    and (
-                        shutil.disk_usage(workspace).free
-                        < temporary_bytes + 1024 * 1024
-                    )
-                ):
-                    raise OSError(
-                        f"归档临时空间不足：{workspace}，至少需要 {temporary_bytes} 字节"
                     )
                 inventory.verify()
                 current_page = None
@@ -525,7 +530,6 @@ class UpscaleProcessor:
                             tuple(sorted(resources)), include_cli=device != "cpu"
                         )
                     )
-                    # 先释放 ORT/GPU 引用，再允许删除权重。
                     lease_stack.callback(self.engine.release)
                     release_registered = True
                     for model_id, weights in resources.items():
@@ -542,16 +546,139 @@ class UpscaleProcessor:
                             height=height,
                             network=network,
                         )
-                    control.checkpoint()
-                    target = available_directory(target, create=True)
-                    created_directories.append(target)
-                    _plain_path(target)
-                    phase = "页面处理"
+                    phase = "输入快照"
+                    requests: list[PageRequest] = []
+                    entries: dict[Path, _PlannedPage] = {}
+                    # 所有待处理页先完整复制，再启动任何模型推理。
+                    for index, entry in enumerate(planned):
+                        if not entry.supported or entry.model_id == "none":
+                            continue
+                        current_page = page = entry.page
+                        current_info = entry.info
+                        current_size = page.path.stat().st_size
+                        current_action = "upscale"
+                        control.checkpoint()
+                        if stamp(page.source) != page.snapshot:
+                            raise RuntimeError(f"来源发生变化：{page.source}")
+                        snapshot = workspace / "inputs" / str(index) / page.path.name
+                        snapshot.parent.mkdir(parents=True)
+                        self._copy(page.path, snapshot, control)
+                        snapshots[snapshot] = stamp(snapshot)
+                        if stamp(page.source) != page.snapshot:
+                            raise RuntimeError(f"来源发生变化：{page.source}")
+                        output = (
+                            workspace / "results" / str(index) / entry.relative.name
+                        )
+                        output.parent.mkdir(parents=True)
+                        requests.append(
+                            PageRequest(
+                                snapshot,
+                                output,
+                                entry.model_id,
+                                options.scale,
+                                entry.network,
+                                entry.info,
+                                source_stamp=snapshots[snapshot],
+                            )
+                        )
+                        entries[output] = entry
+                    inventory.verify()
+                    verify_snapshots()
+                    current_page = None
+                    current_info = None
+                    phase = "分组推理"
                     total = len(planned) + len(inventory.carried)
-                    batch_stack = lease_stack.enter_context(contextlib.ExitStack())
-                    batch_results = None
-                    batch_remaining = 0
-                    for index, entry in enumerate(planned, 1):
+                    progress = 0
+                    for group in group_page_requests(requests):
+                        # close 必须先排空管道并等待 CLI 自然退出，之后才允许清理。
+                        with contextlib.closing(
+                            self.engine.process_batch(
+                                group, device=device, control=control
+                            )
+                        ) as results:
+                            for request in group:
+                                entry = entries[request.target_png]
+                                current_page = page = entry.page
+                                current_info = entry.info
+                                current_size = page.path.stat().st_size
+                                current_action = "upscale"
+                                control.checkpoint()
+                                result = next(results)
+                                if result.status != Status.SUCCEEDED:
+                                    raise RuntimeError(
+                                        result.error or f"高清化失败：{page.key}"
+                                    )
+                                with open_result_png(
+                                    request.target_png,
+                                    tuple(
+                                        value * options.scale
+                                        for value in entry.info.input_size
+                                    ),
+                                ):
+                                    pass
+                                if stamp(request.source) != snapshots[request.source]:
+                                    raise RuntimeError(
+                                        f"输入快照发生变化：{request.source}"
+                                    )
+                                if stamp(page.source) != page.snapshot:
+                                    raise RuntimeError(f"来源发生变化：{page.source}")
+                                result_snapshots[request.target_png] = stamp(
+                                    request.target_png
+                                )
+                                record(
+                                    page,
+                                    entry.relative,
+                                    request.target_png,
+                                    entry.info.input_size,
+                                    result.output_size,
+                                    Status.SUCCEEDED,
+                                    "",
+                                    f"upscaled_{entry.effective_type}",
+                                )
+                                current_page = None
+                                current_info = None
+                                progress += 1
+                                emit(
+                                    TaskEvent(
+                                        control.task_id,
+                                        None,
+                                        "upscale_page",
+                                        f"{page.relative.as_posix()}：{Status.SUCCEEDED.value}，等待整批发布",
+                                        progress,
+                                        total,
+                                        {
+                                            "page_id": page.page_id,
+                                            "detected_type": "bw"
+                                            if entry.info.grayscale
+                                            else "color",
+                                            "effective_type": entry.effective_type,
+                                            "model_id": entry.model_id,
+                                            "network": entry.network,
+                                            "revision": result.revision,
+                                            "weight_id": result.weight_id,
+                                            "input_size": entry.info.input_size,
+                                            "output_size": result.output_size,
+                                            "duration_ms": result.duration_ms,
+                                            "result_path": request.target_png,
+                                            "status": Status.SUCCEEDED,
+                                            "error": "",
+                                        },
+                                    )
+                                )
+                            # 最后一次 yield 后仍需检查退出状态，不把晚到错误当成功。
+                            try:
+                                next(results)
+                            except StopIteration:
+                                pass
+                            else:
+                                raise RuntimeError("高清化批次返回了多余的页面结果")
+                    control.checkpoint()
+                    inventory.verify()
+                    verify_snapshots()
+                    phase = "结果组装"
+                    assembly = workspace / "publish"
+                    assembly.mkdir()
+                    for entry in planned:
                         current_page = page = entry.page
                         current_info = entry.info
                         current_size = page.path.stat().st_size
@@ -560,243 +687,110 @@ class UpscaleProcessor:
                         control.checkpoint()
                         if stamp(page.source) != page.snapshot:
                             raise RuntimeError(f"来源发生变化：{page.source}")
-                        final_path, final_member = self._final_path(
+                        _final_path, member = self._final_path(
                             target, page, entry.relative, archives
                         )
                         output = (
-                            archive_roots[page.source] / final_member
-                            if final_member is not None
-                            else final_path
+                            archive_roots[page.source] / member
+                            if member is not None
+                            else assembly / entry.relative
                         )
-                        if final_member is None:
-                            self._prepare_output_parent(
-                                target, output, created_directories
-                            )
-                        else:
-                            output.parent.mkdir(parents=True, exist_ok=True)
-                        input_size = output_size = entry.info.input_size
-                        duration = 0
-                        revision = weight_id = ""
+                        output.parent.mkdir(parents=True, exist_ok=True)
                         if processed:
-                            if batch_results is None:
-                                requests = []
-                                # 仅暂存连续四页的路径与元信息，不持有解码像素。
-                                for upcoming in planned[index - 1 : index + 3]:
-                                    if (
-                                        not upcoming.supported
-                                        or upcoming.model_id == "none"
-                                    ):
-                                        break
-                                    control.checkpoint()
-                                    if (
-                                        stamp(upcoming.page.source)
-                                        != upcoming.page.snapshot
-                                    ):
-                                        raise RuntimeError(
-                                            f"来源发生变化：{upcoming.page.source}"
-                                        )
-                                    destination, member = self._final_path(
-                                        target,
-                                        upcoming.page,
-                                        upcoming.relative,
-                                        archives,
-                                    )
-                                    destination = (
-                                        archive_roots[upcoming.page.source] / member
-                                        if member is not None
-                                        else destination
-                                    )
-                                    if member is None:
-                                        self._prepare_output_parent(
-                                            target, destination, created_directories
-                                        )
-                                    else:
-                                        destination.parent.mkdir(
-                                            parents=True, exist_ok=True
-                                        )
-                                    page_workspace = batch_stack.enter_context(
-                                        tempfile.TemporaryDirectory(
-                                            prefix=".koma-upscale-page-",
-                                            dir=destination.parent,
-                                        )
-                                    )
-                                    requests.append(
-                                        PageRequest(
-                                            upcoming.page.path,
-                                            Path(page_workspace) / destination.name,
-                                            upcoming.model_id,
-                                            options.scale,
-                                            upcoming.network,
-                                            upcoming.info,
-                                        )
-                                    )
-                                batch_results = self.engine.process_batch(
-                                    tuple(requests), device=device, control=control
-                                )
-                                # 关闭生成器必须先于暂存清理，等待当前 CLI 自然结束。
-                                batch_stack.callback(batch_results.close)
-                                batch_remaining = len(requests)
-                            result = next(batch_results)
-                            batch_remaining -= 1
-                            if result.status != Status.SUCCEEDED:
-                                raise RuntimeError(
-                                    result.error or f"高清化失败：{page.key}"
-                                )
-                            staged_output = requests[
-                                len(requests) - batch_remaining - 1
-                            ].target_png
+                            self._copy(completed[page.key].output, output, control)
                             with open_result_png(
-                                staged_output,
-                                tuple(value * options.scale for value in input_size),
+                                output,
+                                tuple(
+                                    value * options.scale
+                                    for value in entry.info.input_size
+                                ),
                             ):
                                 pass
-                            control.checkpoint()
-                            move_no_replace(staged_output, output)
-                            current_output = output
-                            if stamp(page.source) != page.snapshot:
-                                raise RuntimeError(f"来源发生变化：{page.source}")
-                            status, error = Status.SUCCEEDED, ""
-                            revision, weight_id = result.revision, result.weight_id
-                            output_size, duration = (
-                                result.output_size,
-                                result.duration_ms,
-                            )
-                            category = f"upscaled_{entry.effective_type}"
                         else:
                             self._copy(page.path, output, control)
-                            current_output = output
                             status = (
                                 Status.COPIED if entry.supported else Status.WARNING
                             )
                             error = "" if entry.supported else entry.info.reason
-                            category = (
-                                "copied_pages"
-                                if entry.supported
-                                else "retained_unsupported"
-                            )
-                        if stamp(page.source) != page.snapshot:
-                            raise RuntimeError(f"来源发生变化：{page.source}")
-                        record(
-                            page,
-                            ConversionResult(
-                                page.key,
-                                current_size,
-                                output.stat().st_size,
+                            record(
+                                page,
+                                entry.relative,
+                                output,
+                                entry.info.input_size,
+                                entry.info.input_size,
                                 status,
                                 error,
-                                final_path.as_posix() if final_member is None else None,
-                                current_action,
-                            ),
-                            PathChange(
-                                page.source,
-                                final_path,
-                                source_member=page.member,
-                                new_member=final_member,
-                            ),
-                            input_size,
-                            output_size,
-                            category,
-                        )
-                        current_output = None
+                                "copied_pages"
+                                if entry.supported
+                                else "retained_unsupported",
+                            )
+                            progress += 1
+                            emit(
+                                TaskEvent(
+                                    control.task_id,
+                                    None,
+                                    "upscale_page",
+                                    f"{page.relative.as_posix()}：{status.value}，等待整批发布",
+                                    progress,
+                                    total,
+                                    {
+                                        "page_id": page.page_id,
+                                        "detected_type": "bw"
+                                        if entry.info.grayscale
+                                        else "color",
+                                        "effective_type": entry.effective_type,
+                                        "model_id": "none",
+                                        "network": entry.network,
+                                        "revision": "",
+                                        "weight_id": "",
+                                        "input_size": entry.info.input_size,
+                                        "output_size": entry.info.input_size,
+                                        "duration_ms": 0,
+                                        "result_path": output,
+                                        "status": status,
+                                        "error": error,
+                                    },
+                                )
+                            )
                         current_page = None
                         current_info = None
-                        emit(
-                            TaskEvent(
-                                control.task_id,
-                                None,
-                                "upscale_page",
-                                f"{page.relative.as_posix()}：{status.value}"
-                                + (
-                                    "，等待归档发布" if final_member is not None else ""
-                                ),
-                                index,
-                                total,
-                                {
-                                    "page_id": page.page_id,
-                                    "detected_type": "bw"
-                                    if entry.info.grayscale
-                                    else "color",
-                                    "effective_type": entry.effective_type,
-                                    "model_id": entry.model_id if processed else "none",
-                                    "network": entry.network,
-                                    "revision": revision,
-                                    "weight_id": weight_id,
-                                    "input_size": input_size,
-                                    "output_size": output_size,
-                                    "duration_ms": duration,
-                                    "result_path": final_path
-                                    if final_member is None
-                                    else None,
-                                    "status": status,
-                                    "error": error,
-                                },
-                            )
-                        )
-                        if batch_results is not None and batch_remaining == 0:
-                            # 最后一次 yield 后仍需等待进程并检查退出状态。
-                            try:
-                                next(batch_results)
-                            except StopIteration:
-                                pass
-                            else:
-                                raise RuntimeError("高清化批次返回了多余的页面结果")
-                            batch_stack.close()
-                            batch_results = None
-                    for index, page in enumerate(inventory.carried, len(planned) + 1):
+                    for page in inventory.carried:
                         current_page = page
+                        current_info = None
                         current_action = "copy"
                         current_size = page.path.stat().st_size
                         control.checkpoint()
                         if stamp(page.source) != page.snapshot:
                             raise RuntimeError(f"来源发生变化：{page.source}")
-                        final_path, final_member = self._final_path(
+                        _final_path, member = self._final_path(
                             target, page, page.relative, archives
                         )
                         output = (
-                            archive_roots[page.source] / final_member
-                            if final_member is not None
-                            else final_path
+                            archive_roots[page.source] / member
+                            if member is not None
+                            else assembly / page.relative
                         )
-                        if final_member is None:
-                            self._prepare_output_parent(
-                                target, output, created_directories
-                            )
-                        else:
-                            output.parent.mkdir(parents=True, exist_ok=True)
+                        output.parent.mkdir(parents=True, exist_ok=True)
                         self._copy(page.path, output, control)
-                        current_output = output
-                        if stamp(page.source) != page.snapshot:
-                            raise RuntimeError(f"来源发生变化：{page.source}")
                         record(
                             page,
-                            ConversionResult(
-                                page.key,
-                                current_size,
-                                output.stat().st_size,
-                                Status.COPIED,
-                                "",
-                                final_path.as_posix() if final_member is None else None,
-                                "copy",
-                            ),
-                            PathChange(
-                                page.source,
-                                final_path,
-                                source_member=page.member,
-                                new_member=final_member,
-                            ),
+                            page.relative,
+                            output,
                             (0, 0),
                             (0, 0),
+                            Status.COPIED,
+                            "",
                             "whitelist_copied",
                         )
-                        current_output = None
                         current_page = None
+                        progress += 1
                         emit(
                             TaskEvent(
                                 control.task_id,
                                 None,
                                 "progress",
                                 f"携带白名单文件：{page.relative.as_posix()}",
-                                index,
+                                progress,
                                 total,
                             )
                         )
@@ -870,67 +864,79 @@ class UpscaleProcessor:
                                     raise RuntimeError(
                                         f"重新打包的归档成员内容不一致：{archive_source}!/{name}"
                                     )
-                        destination = target / archive_relative
-                        self._prepare_output_parent(
-                            target, destination, created_directories
-                        )
-                        with contextlib.ExitStack() as publication:
-                            local_archive = archive_output
-                            if (
-                                archive_output.stat().st_dev
-                                != destination.parent.stat().st_dev
-                            ):
-                                folder = publication.enter_context(
-                                    tempfile.TemporaryDirectory(
-                                        prefix=".koma-upscale-publish-",
-                                        dir=destination.parent,
-                                    )
-                                )
-                                local_archive = Path(folder) / destination.name
-                                self._copy(archive_output, local_archive, control)
-                            inventory.verify()
-                            with control.commit_section():
-                                move_no_replace(local_archive, destination)
-                                published = target
-                                for entry in pending_archives.pop(archive_source, ()):
-                                    entry.row.output_path = f"{destination.as_posix()}!/{entry.change.new_member}"
-                                    changes.append(entry.change)
-                                    stats[entry.category] += 1
-                                    self._log_page(
-                                        source_root,
-                                        entry.page,
-                                        entry.input_size,
-                                        entry.output_size,
-                                        entry.row.status,
-                                        entry.row.error,
-                                    )
-                        shutil.rmtree(archive_root)
+                        destination = assembly / archive_relative
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        self._copy(archive_output, destination, control)
                         current_archive = None
                     rows = natsorted(rows, key=lambda row: str(row.file))
-                    if report_name:
-                        phase = "报告写入"
-                        report_stage = workspace / report_name
-                        write_report(report_stage, rows)
+                    ordered = natsorted(
+                        completed.values(), key=lambda entry: entry.page.key
+                    )
                     phase = "来源复核"
-                    control.checkpoint()
                     inventory.verify()
-                    with control.commit_section():
-                        if report_stage is not None:
-                            phase = "报告发布"
-                            reports.append(
-                                self._publish_report(
-                                    report_stage,
-                                    report_dir if report_dir is not None else target,
-                                    source,
+                    verify_snapshots()
+                    # 并发占用目标时整目录改名发布，CSV 和 PathChange 同步重建。
+                    while True:
+                        candidate = available_directory(target_base)
+                        if candidate != target:
+                            for entry in ordered:
+                                new_path = (
+                                    candidate
+                                    / entry.change.new_path.relative_to(target)
                                 )
+                                entry.row.output_path = new_path.as_posix() + (
+                                    f"!/{entry.change.new_member}"
+                                    if entry.change.new_member is not None
+                                    else ""
+                                )
+                                completed[entry.page.key] = replace(
+                                    entry,
+                                    change=replace(entry.change, new_path=new_path),
+                                )
+                            target = candidate
+                            ordered = natsorted(
+                                completed.values(), key=lambda entry: entry.page.key
                             )
+                        if report_name:
+                            phase = "报告写入"
+                            report_stage = workspace / report_name
+                            write_report(report_stage, rows)
                             if report_dir is None:
+                                self._copy(
+                                    report_stage, assembly / report_name, control
+                                )
+                        phase = "发布前复核"
+                        inventory.verify()
+                        verify_snapshots()
+                        phase = "结果发布"
+                        try:
+                            with control.commit_section():
+                                _plain_path(target.parent)
+                                publish_directory_no_replace(assembly, target)
                                 published = target
+                        except FileExistsError:
+                            if report_dir is None and report_name:
+                                (assembly / report_name).unlink()
+                            continue
+                        break
+                    changes = [entry.change for entry in ordered]
+                    if report_name and report_dir is None:
+                        reports.append(target / report_name)
+                    # 整目录已经提交；此后的取消不能撤销成功，也不能跳过外部报告。
+                    if report_stage is not None and report_dir is not None:
+                        phase = "报告发布"
+                        reports.append(
+                            self._publish_report(report_stage, report_dir, source)
+                        )
                     outcome = "succeeded"
             except Exception as error:
-                cancelled = isinstance(error, TaskCancelled)
+                cancelled = isinstance(error, TaskCancelled) and published is None
                 outcome = (
-                    "cancelled" if cancelled else "partial" if published else "failed"
+                    "partial"
+                    if published is not None
+                    else "cancelled"
+                    if cancelled
+                    else "failed"
                 )
                 failure = str(error) if cancelled else f"{phase}失败：{error}"
                 issues.append(
@@ -943,98 +949,124 @@ class UpscaleProcessor:
                         failure,
                     )
                 )
-                if current_output is not None:
-                    try:
-                        _plain_path(current_output)
-                        current_output.unlink()
-                    except (OSError, ValueError) as cleanup_error:
-                        issues.append(
-                            Issue(str(current_output), f"残页清理失败：{cleanup_error}")
-                        )
-                if current_page is not None:
+                if published is None:
                     status = Status.CANCELLED if cancelled else Status.FAILED
-                    rows.append(
-                        ConversionResult(
-                            current_page.key,
-                            current_size,
-                            status=status,
-                            error=failure,
-                            action=current_action,
+                    if current_page is not None and current_page.key not in completed:
+                        rows.append(
+                            ConversionResult(
+                                current_page.key,
+                                current_size,
+                                status=status,
+                                error=failure,
+                                action=current_action,
+                            )
                         )
-                    )
-                    self._log_page(
-                        source_root,
-                        current_page,
-                        current_info.input_size if current_info else (0, 0),
-                        (0, 0),
-                        status,
-                        failure,
-                    )
-                keep_workspace = (
-                    bool(pending_archives)
+                        self._log_page(
+                            source_root,
+                            current_page,
+                            current_info.input_size if current_info else (0, 0),
+                            (0, 0),
+                            status,
+                            failure,
+                        )
+                    # 已完成数据只存在于恢复区，报告不得冒充已发布的完整结果。
+                    for entry in completed.values():
+                        entry.row.status = status
+                        entry.row.output_path = None
+                        entry.row.error = "；".join(
+                            part
+                            for part in (entry.row.error, f"整批未发布：{failure}")
+                            if part
+                        )
+                    stats["failed"] = sum(row.status == Status.FAILED for row in rows)
+                    if not cancelled and not stats["failed"]:
+                        stats["failed"] = 1
+                rows = natsorted(rows, key=lambda row: str(row.file))
+                keep_workspace = workspace is not None and (
+                    bool(snapshots)
+                    or bool(completed)
                     or current_archive is not None
                     or phase.startswith("报告")
                 )
-                for entries in pending_archives.values():
-                    for entry in entries:
-                        entry.row.status = (
-                            Status.CANCELLED if cancelled else Status.FAILED
-                        )
-                        entry.row.error = "；".join(
-                            part
-                            for part in (entry.row.error, f"归档成员未发布：{failure}")
-                            if part
-                        )
-                        entry.row.output_path = None
-                        entry.row.out_size = 0
-                        self._log_page(
-                            source_root,
-                            entry.page,
-                            entry.input_size,
-                            (0, 0),
-                            entry.row.status,
-                            entry.row.error,
-                        )
-                stats["failed"] = sum(row.status == Status.FAILED for row in rows)
-                if (
-                    not cancelled
-                    and not stats["failed"]
-                    and not phase.startswith("报告")
-                ):
-                    stats["failed"] = 1
-                rows = natsorted(rows, key=lambda row: str(row.file))
-                # 取消后仍写出已知结果；不再通过 checkpoint 丢掉已完成散页的报告。
-                if (
-                    report_name
-                    and workspace is not None
-                    and rows
-                    and created_directories
-                    and not phase.startswith("报告")
-                ):
-                    report_stage = workspace / report_name
+                if keep_workspace and workspace is not None:
                     try:
-                        write_report(report_stage, rows)
-                        report = self._publish_report(
-                            report_stage,
-                            report_dir if report_dir is not None else target,
-                            source,
-                        )
-                        reports.append(report)
-                        if report_dir is None:
-                            published = target
-                    except Exception as report_error:
-                        keep_workspace = True
+                        # 自然序索引与 inputs/results 一一对应，归档成员仍绑定原包身份。
+                        with (workspace / "recovery-pages.jsonl").open(
+                            "w", encoding="utf-8"
+                        ) as manifest:
+                            for index, entry in enumerate(planned):
+                                json.dump(
+                                    {
+                                        "source": entry.page.key,
+                                        "relative": entry.relative.as_posix(),
+                                        "input": (
+                                            workspace
+                                            / "inputs"
+                                            / str(index)
+                                            / entry.page.path.name
+                                        ).as_posix()
+                                        if entry.supported and entry.model_id != "none"
+                                        else entry.page.path.as_posix(),
+                                        "result": (
+                                            workspace
+                                            / "results"
+                                            / str(index)
+                                            / entry.relative.name
+                                        ).as_posix()
+                                        if entry.supported and entry.model_id != "none"
+                                        else None,
+                                        "model_id": entry.model_id,
+                                        "network": entry.network,
+                                        "scale": options.scale,
+                                    },
+                                    manifest,
+                                    ensure_ascii=False,
+                                )
+                                manifest.write("\n")
+                            for page in inventory.carried:
+                                json.dump(
+                                    {
+                                        "source": page.key,
+                                        "relative": page.relative.as_posix(),
+                                        "input": page.path.as_posix(),
+                                        "model_id": "none",
+                                    },
+                                    manifest,
+                                    ensure_ascii=False,
+                                )
+                                manifest.write("\n")
+                    except Exception as recovery_error:
                         issues.append(
-                            Issue(
-                                str(report_stage), f"报告生成或发布失败：{report_error}"
-                            )
+                            Issue(str(workspace), f"恢复映射写入失败：{recovery_error}")
                         )
+                    if (
+                        report_name
+                        and rows
+                        and (cancelled or not phase.startswith("报告"))
+                    ):
+                        try:
+                            report_stage = workspace / report_name
+                            write_report(report_stage, rows)
+                        except Exception as report_error:
+                            issues.append(
+                                Issue(
+                                    str(report_stage),
+                                    f"恢复报告写入失败：{report_error}",
+                                )
+                            )
+                    issues.append(
+                        Issue(
+                            workspace.as_posix(),
+                            "任务恢复区已保留（输入快照、推理结果及待发布内容）",
+                        )
+                    )
                 if published is not None:
                     issues.append(
-                        Issue(published.as_posix(), "已完成结果保留在输出目录中")
+                        Issue(
+                            published.as_posix(),
+                            "结果目录已发布；外部报告失败不影响已发布数据",
+                        )
                     )
-                if keep_workspace and workspace is not None:
-                    issues.append(Issue(workspace.as_posix(), "归档或报告恢复区已保留"))
             return OperationResult(
                 outcome,
                 tuple(issues),
@@ -1047,15 +1079,10 @@ class UpscaleProcessor:
         finally:
             if not release_registered:
                 self.engine.release()
-            if inventory is not None:
+            if inventory is not None and not keep_workspace:
                 inventory.close()
             if workspace is not None and not keep_workspace:
                 shutil.rmtree(workspace)
-            # 只尝试移除本次创建且仍为空的普通目录，绝不递归删除输出。
-            for directory in reversed(created_directories):
-                with contextlib.suppress(OSError, ValueError):
-                    _plain_path(directory)
-                    directory.rmdir()
             self._log_summary(
                 stats,
                 started,

@@ -28,10 +28,15 @@ from koma.core.results import Status
 from koma.core.task import Issue, OperationResult, TaskCancelled, TaskControl, TaskEvent
 from koma.core.upscale.catalog import catalog
 from koma.core.upscale.cli import CliBackend
-from koma.core.upscale.engine import PageRequest, UpscaleEngine, decode_page
+from koma.core.upscale.engine import (
+    PageRequest,
+    UpscaleEngine,
+    decode_page,
+    group_page_requests,
+)
 from koma.core.upscale.models import ModelStore, _ensure_plain_path
 from koma.core.upscale.png import open_result_png
-from koma.core.upscale.source import SourceInventory, SourcePage, stamp
+from koma.core.upscale.source import SourceInventory, SourcePage, SourceStamp, stamp
 
 
 class _Files:
@@ -191,6 +196,7 @@ class PreviewSession:
         self._inventory_files: _Files | None = None
         self._sample_files: _Files | None = None
         self._originals: dict[str, Path] = {}
+        self._original_stamps: dict[str, SourceStamp] = {}
         self.publication_roots: tuple[Path, ...] = ()
         self._closed = False
 
@@ -263,9 +269,11 @@ class PreviewSession:
     def select_group(self, group_id: str) -> None:
         group = next(group for group in self.groups if group.id == group_id)
         self.group_id = group.id
+        # 末页常为广告；只有排除后不足封面加三页时才纳入候选。
+        body = group.pages[1:-1] if len(group.pages) > 4 else group.pages[1:]
         self.samples = (
             group.pages[0],
-            *self._random.sample(group.pages[1:], min(3, len(group.pages) - 1)),
+            *self._random.sample(body, min(3, len(body))),
         )
         self._new_samples()
 
@@ -292,6 +300,7 @@ class PreviewSession:
             self._sample_files.close()
             self._sample_files = None
         self._originals.clear()
+        self._original_stamps.clear()
         self.sample_set_id = uuid.uuid4().hex
 
     def request(self, options: UpscaleOptions, *, device: str) -> PreviewRequest:
@@ -336,6 +345,7 @@ class PreviewSession:
                 continue
             if page.member is not None:
                 self._originals[page.page_id] = page.path
+                self._original_stamps[page.page_id] = page.snapshot
                 continue
             before = stamp(page.source)
             if before != page.snapshot:
@@ -345,6 +355,7 @@ class PreviewSession:
             if stamp(page.source) != before:
                 raise RuntimeError(f"建立预览快照时来源已改变：{page.source}")
             self._originals[page.page_id] = destination
+            self._original_stamps[page.page_id] = stamp(destination)
 
     def generate(
         self, request: PreviewRequest, *, control: TaskControl, emit: Callable
@@ -488,100 +499,103 @@ class PreviewSession:
                         )
                         prepared.add((model_id, weight.id))
                     requests[index] = (model_id, network, info)
-                for start in range(0, len(rows), 4):
-                    with ExitStack() as batch_stack:
-                        batch = {}
-                        for index in range(start, min(start + 4, len(rows))):
-                            if index not in requests:
-                                continue
-                            model_id, network, info = requests[index]
-                            temporary = batch_stack.enter_context(
-                                tempfile.TemporaryDirectory(
-                                    prefix=".koma-upscale-page-", dir=folder
-                                )
-                            )
-                            batch[index] = PageRequest(
-                                rows[index].original_path,
-                                Path(temporary) / f"{rows[index].page_id}.png",
-                                model_id,
-                                params.scale,
-                                network,
-                                info,
-                            )
-                        results = (
-                            batch_stack.enter_context(
-                                closing(
-                                    self.engine.process_batch(
-                                        tuple(batch.values()),
-                                        device=params.device,
-                                        control=control,
-                                    )
-                                )
-                            )
-                            if batch
-                            else None
+                indexed_requests = {}
+                for index, (model_id, network, info) in requests.items():
+                    temporary = folder / f".koma-upscale-page-{index}"
+                    temporary.mkdir()
+                    indexed_requests[index] = PageRequest(
+                        rows[index].original_path,
+                        temporary / f"{rows[index].page_id}.png",
+                        model_id,
+                        params.scale,
+                        network,
+                        info,
+                        source_stamp=self._original_stamps[rows[index].page_id],
+                    )
+                indices_by_target = {
+                    page_request.target_png: index
+                    for index, page_request in indexed_requests.items()
+                }
+                completed = 0
+
+                def finish_page(index: int) -> None:
+                    nonlocal completed
+                    row = rows[index]
+                    if row.error:
+                        issues.append(Issue(row.key, row.error))
+                    completed += 1
+                    emit(
+                        TaskEvent(
+                            control.task_id,
+                            None,
+                            "progress",
+                            f"正在处理第 {completed}/{len(rows)} 页：{row.label}",
+                            completed,
+                            len(rows),
                         )
-                        for index in range(start, min(start + 4, len(rows))):
+                    )
+                    notify_page(
+                        f"第 {completed}/{len(rows)} 页 · {row.label}：{row.status.value}",
+                        "upscale_preview",
+                        completed,
+                        **{
+                            name: getattr(row, name)
+                            for name in row.__dataclass_fields__
+                        },
+                    )
+
+                for batch in group_page_requests(tuple(indexed_requests.values())):
+                    with ExitStack() as batch_stack:
+                        results = batch_stack.enter_context(
+                            closing(
+                                self.engine.process_batch(
+                                    batch, device=params.device, control=control
+                                )
+                            )
+                        )
+                        for page_request in batch:
                             control.checkpoint()
-                            emit(
-                                TaskEvent(
-                                    control.task_id,
-                                    None,
-                                    "progress",
-                                    f"正在处理第 {index + 1}/{len(rows)} 页：{rows[index].label}",
-                                    index,
-                                    len(rows),
-                                )
+                            index = indices_by_target[page_request.target_png]
+                            result = next(results)
+                            control.checkpoint()
+                            destination = None
+                            if result.status == Status.SUCCEEDED:
+                                staged = page_request.target_png
+                                with open_result_png(
+                                    staged,
+                                    tuple(
+                                        value * params.scale
+                                        for value in rows[index].input_size
+                                    ),
+                                ):
+                                    pass
+                                destination = folder / f"{rows[index].page_id}.png"
+                                move_no_replace(staged, destination)
+                            rows[index] = replace(
+                                rows[index],
+                                model_id=result.model_id,
+                                revision=result.revision,
+                                weight_id=result.weight_id,
+                                input_size=result.input_size,
+                                output_size=result.output_size,
+                                duration_ms=result.duration_ms,
+                                result_path=destination,
+                                status=result.status,
+                                error=result.error,
                             )
-                            if index in batch:
-                                assert results is not None
-                                result = next(results)
-                                control.checkpoint()
-                                destination = None
-                                if result.status == Status.SUCCEEDED:
-                                    staged = batch[index].target_png
-                                    with open_result_png(
-                                        staged,
-                                        tuple(
-                                            value * params.scale
-                                            for value in rows[index].input_size
-                                        ),
-                                    ):
-                                        pass
-                                    destination = folder / f"{rows[index].page_id}.png"
-                                    move_no_replace(staged, destination)
-                                rows[index] = replace(
-                                    rows[index],
-                                    model_id=result.model_id,
-                                    revision=result.revision,
-                                    weight_id=result.weight_id,
-                                    input_size=result.input_size,
-                                    output_size=result.output_size,
-                                    duration_ms=result.duration_ms,
-                                    result_path=destination,
-                                    status=result.status,
-                                    error=result.error,
-                                )
-                            row = rows[index]
-                            if row.error:
-                                issues.append(Issue(row.key, row.error))
-                            notify_page(
-                                f"第 {index + 1}/{len(rows)} 页 · {row.label}：{row.status.value}",
-                                "upscale_preview",
-                                index + 1,
-                                **{
-                                    name: getattr(row, name)
-                                    for name in row.__dataclass_fields__
-                                },
-                            )
-                        if results is not None:
-                            # 驱动尾部退出检查，不能用 close 跳过 CLI 错误。
-                            try:
-                                next(results)
-                            except StopIteration:
-                                pass
-                            else:
-                                raise RuntimeError("高清化批次返回了多余的页面结果")
+                            finish_page(index)
+                        try:
+                            next(results)
+                        except StopIteration:
+                            pass
+                        else:
+                            raise RuntimeError("高清化批次返回了多余的页面结果")
+                    for page_request in batch:
+                        page_request.target_png.parent.rmdir()
+                for index in range(len(rows)):
+                    if index not in indexed_requests:
+                        control.checkpoint()
+                        finish_page(index)
             inventory.verify()
             control.checkpoint()
             if request.sample_set_id != self.sample_set_id or self._closed:

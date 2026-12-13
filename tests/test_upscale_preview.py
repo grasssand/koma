@@ -39,6 +39,7 @@ class PreviewStore(ModelStore):
 class PreviewEngine(UpscaleEngine):
     def __init__(self):
         self.calls = []
+        self.batches = []
         self.fail = set()
         self.prepared = []
         self.networks = []
@@ -50,6 +51,7 @@ class PreviewEngine(UpscaleEngine):
         return None
 
     def process_batch(self, requests, *, device, control):
+        self.batches.append(tuple(request.model_id for request in requests))
         for request in requests:
             yield self.process(
                 request.source,
@@ -138,13 +140,47 @@ def generate(item, options=None, *, device="cpu"):
     return item.current
 
 
-@pytest.mark.parametrize("count", [1, 8])
+def test_preview_groups_mixed_bw_color_pages_and_restores_sample_order(tmp_path):
+    config = GlobalConfig(config_dir=tmp_path / "配置")
+    source = tmp_path / "混合样本"
+    source.mkdir()
+    Image.new("RGB", (6, 8), (240, 40, 20)).save(source / "000.png")
+    for index, value in enumerate((42, 70, 100), 1):
+        Image.new("RGB", (6, 8), (value, value, value)).save(source / f"{index:03}.png")
+    store = PreviewStore(config.config_dir)
+    engine = PreviewEngine()
+    item = PreviewSession(config, store, engine, seed=13)
+    try:
+        options = UpscaleOptions(bw_model="realcugan", color_model="waifu2x")
+        item.load(source, options, control=control(), emit=lambda _event: None)
+        sample_labels = [page.relative.name for page in item.samples]
+        current = generate(item, options)
+
+        assert engine.batches == [
+            ("waifu2x",),
+            ("realcugan", "realcugan", "realcugan"),
+        ]
+        assert [page.model_id for page in current.pages] == [
+            "waifu2x",
+            "realcugan",
+            "realcugan",
+            "realcugan",
+        ]
+        assert all(page.exportable for page in current.pages)
+        assert [page.label for page in current.pages] == sample_labels
+    finally:
+        item.close()
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 5, 8])
 def test_samples_are_fixed_unique_and_models_do_not_resample(tmp_path, count):
     item, _, _ = session(tmp_path, count)
     try:
         ids = tuple(page.page_id for page in item.samples)
         assert len(set(ids)) == min(4, count)
         assert item.samples[0].relative.name == "000.png"
+        last_id = item.groups[0].pages[-1].page_id
+        assert (last_id in ids) is (count <= 4)
         generate(item)
         generate(
             item, UpscaleOptions(bw_model="realcugan", color_model="realcugan", scale=4)
@@ -155,8 +191,10 @@ def test_samples_are_fixed_unique_and_models_do_not_resample(tmp_path, count):
             for page in item.current.pages
         )
         item.resample()
-        assert len({page.page_id for page in item.samples}) == min(4, count)
+        resampled_ids = {page.page_id for page in item.samples}
+        assert len(resampled_ids) == min(4, count)
         assert item.samples[0].relative.name == "000.png"
+        assert (last_id in resampled_ids) is (count <= 4)
     finally:
         item.close()
 

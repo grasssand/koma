@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -57,39 +58,68 @@ class CliBackend:
         self.runtime = runtime
         self.run_subprocess = run_subprocess
         self.popen = popen
+        self._device_lock = threading.Lock()
+        self._device_cache: dict[tuple[Path, tuple[int, ...]], frozenset[int]] = {}
 
     def prepare(self, device: Device) -> tuple[Path, int]:
         executable = self.runtime.verify()
         identifier = directml_cli_device_id(device)
-        result = self.run_subprocess(
-            [
-                native_path(executable),
-                "--list-devices",
-                "--backend",
-                "directml",
-                "--aji-dir",
-                native_path(executable.parent),
-            ],
-            shell=False,
-            cwd=executable.parent,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        info = executable.stat()
+        key = (
+            executable,
+            (
+                info.st_dev,
+                info.st_ino,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            ),
         )
-        if result.returncode:
-            raise RuntimeError(
-                f"MangaJaNaiCLI 无法枚举 DirectML 显卡：{result.stderr or result.stdout}"
-            )
-        devices = json.loads(result.stdout)
-        if not any(int(item["id"]) == identifier for item in devices):
-            raise RuntimeError(
-                f"所选 GPU {device.name} 没有可用的 MangaJaNaiCLI DirectML 后端；未回退 CPU"
-            )
+        with self._device_lock:
+            devices = self._device_cache.get(key)
+            if devices is None:
+                result = self.run_subprocess(
+                    [
+                        native_path(executable),
+                        "--list-devices",
+                        "--backend",
+                        "directml",
+                        "--aji-dir",
+                        native_path(executable.parent),
+                    ],
+                    shell=False,
+                    cwd=executable.parent,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if result.returncode:
+                    raise RuntimeError(
+                        "MangaJaNaiCLI 无法枚举 DirectML 显卡："
+                        f"{result.stderr or result.stdout}"
+                    )
+                devices = frozenset(
+                    int(item["id"]) for item in json.loads(result.stdout)
+                )
+                if identifier not in devices:
+                    raise RuntimeError(
+                        f"所选 GPU {device.name} 没有可用的 MangaJaNaiCLI DirectML 后端；未回退 CPU"
+                    )
+                self._device_cache[key] = devices
+            elif identifier not in devices:
+                raise RuntimeError(
+                    f"所选 GPU {device.name} 没有可用的 MangaJaNaiCLI DirectML 后端；未回退 CPU"
+                )
         return executable, identifier
+
+    def release(self) -> None:
+        """任务终态时清除设备枚举缓存。"""
+        with self._device_lock:
+            self._device_cache.clear()
 
     def run(
         self,

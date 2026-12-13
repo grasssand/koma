@@ -20,7 +20,9 @@ from koma.core.upscale.engine import (
     PageRequest,
     UpscaleEngine,
     decode_page,
+    group_page_requests,
 )
+from koma.core.upscale.source import stamp
 
 
 @pytest.fixture(autouse=True)
@@ -33,11 +35,13 @@ class FakeCli:
     def __init__(self):
         self.devices = []
         self.weights = []
+        self.inputs = []
 
     def prepare(self, device):
         self.devices.append(device)
 
     def run(self, inputs, weight, *, device, control):
+        self.inputs.append(tuple(inputs))
         self.weights.append(weight)
         self.devices.append(device)
         scale = 4 if weight.name.startswith("4x") else 2
@@ -318,6 +322,7 @@ def test_native_four_x_output_is_checked_against_task_canvas(
     [
         ("realcugan", 2, "auto", False),
         ("realcugan", 4, "cpu", True),
+        ("waifu2x", 2, "cpu", False),
         ("waifu2x", 4, "auto", True),
     ],
 )
@@ -380,6 +385,405 @@ def test_ncnn_uses_fixed_single_page_arguments_and_no_tta(
     assert provider == ("NCNN CPU" if device == "cpu" else "NCNN Vulkan")
 
 
+class DirectoryProcess:
+    """按读取事件写出小图，记录自然等待时输入/输出目录仍然存在。"""
+
+    def __init__(
+        self,
+        command,
+        *,
+        records,
+        order=None,
+        corrupt=None,
+        returncode=0,
+        on_complete=None,
+        **kwargs,
+    ):
+        self.command = tuple(command)
+        self.input = Path(command[command.index("-i") + 1])
+        self.output = Path(command[command.index("-o") + 1])
+        self.inputs = sorted(self.input.iterdir())
+        self.returncode = returncode
+        self.waited = False
+        self.closed = False
+        self.drained = False
+        assert self.input.is_dir() and self.output.is_dir()
+        assert kwargs["shell"] is False
+        assert kwargs["stderr"] is subprocess.STDOUT
+        assert command[command.index("-n") + 1] == "-1"
+        assert command[command.index("-t") + 1] == "0"
+        assert command[command.index("-j") + 1] == "1:1:1"
+        assert command[command.index("-f") + 1] == "png"
+        assert "-v" in command and "-x" not in command
+        records.append(self)
+        scale = int(command[command.index("-s") + 1])
+
+        def lines():
+            for index in order if order is not None else range(len(self.inputs)):
+                source = self.inputs[index]
+                target = self.output / source.name
+                with Image.open(source) as image:
+                    assert image.mode == "RGB" and image.format == "PNG"
+                    size = tuple(value * scale for value in image.size)
+                    if index == corrupt:
+                        size = (size[0] + 1, size[1])
+                    image.resize(size, Image.Resampling.NEAREST).save(target)
+                if on_complete is not None:
+                    on_complete(index)
+                yield f"{source} -> {target} done\n"
+            self.drained = True
+
+        self.lines = lines()
+        self.stdout = self
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self.lines)
+
+    def close(self):
+        self.closed = True
+
+    def wait(self):
+        assert self.input.is_dir() and self.output.is_dir()
+        assert self.drained
+        self.waited = True
+        return self.returncode
+
+
+def directory_requests(tmp_path, count=3, model_id="realcugan"):
+    requests = []
+    for index in range(count):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        source = folder / "same page.png"
+        Image.new("RGB", (3, 5), (20 + index, 40, 60)).save(source)
+        requests.append(PageRequest(source, folder / "result.png", model_id, 2))
+    return tuple(requests)
+
+
+def test_grouped_interleaved_pages_use_actual_models_and_bounded_directory_chunks(
+    tmp_path,
+):
+    prepare_native(tmp_path, "realcugan")
+    prepare_native(tmp_path, "waifu2x")
+    requests = directory_requests(tmp_path, count=12)
+    requests = tuple(
+        PageRequest(
+            request.source,
+            request.target_png,
+            "realcugan" if index % 2 == 0 else "waifu2x",
+            2,
+        )
+        for index, request in enumerate(requests)
+    )
+    for index, request in enumerate(requests):
+        if index % 2 == 0:
+            Image.new("RGB", (3, 5), (23, 23, 24)).save(request.source)
+    original = [request.source.read_bytes() for request in requests]
+    calls = []
+    engine = UpscaleEngine(
+        tmp_path,
+        platform_check=lambda _model: True,
+        vulkan_device_index=lambda: 0,
+        popen=lambda command, **kwargs: DirectoryProcess(
+            command, records=calls, **kwargs
+        ),
+    )
+    groups = group_page_requests(iter(requests))
+    assert [[request.source for request in group] for group in groups] == [
+        [request.source for request in requests[::2]],
+        [request.source for request in requests[1::2]],
+    ]
+    results = [
+        result
+        for group in groups
+        for result in engine.process_batch(group, device="auto", control=control())
+    ]
+    assert len(calls) == 4
+    assert [len(call.inputs) for call in calls] == [4, 2, 4, 2]
+    assert all(call.waited and call.closed for call in calls)
+    assert [result.result_path for result in results] == [
+        request.target_png for group in groups for request in group
+    ]
+    for request in requests:
+        with Image.open(request.target_png) as output:
+            assert output.size == (6, 10)
+            assert output.mode == ("L" if request.model_id == "realcugan" else "RGB")
+    assert [request.source.read_bytes() for request in requests] == original
+
+
+@pytest.mark.parametrize("action", ["cancel", "close"])
+def test_ncnn_arbitrary_batch_stops_after_current_four_page_chunk(tmp_path, action):
+    prepare_native(tmp_path)
+    requests = directory_requests(tmp_path, count=9)
+    calls = []
+    task_control = control()
+    engine = UpscaleEngine(
+        tmp_path,
+        platform_check=lambda _model: True,
+        popen=lambda command, **kwargs: DirectoryProcess(
+            command, records=calls, **kwargs
+        ),
+    )
+    results = engine.process_batch(requests, device="cpu", control=task_control)
+    assert next(results).result_path == requests[0].target_png
+    if action == "cancel":
+        task_control.cancel()
+        with pytest.raises(TaskCancelled):
+            next(results)
+    results.close()
+    assert len(calls) == 1
+    assert len(calls[0].inputs) == 4
+    assert calls[0].waited and calls[0].drained and calls[0].closed
+    assert not any(request.target_png.exists() for request in requests[1:])
+    assert not calls[0].input.exists() and not calls[0].output.exists()
+
+
+def test_group_requests_reuses_info_and_separates_height_network_scale_and_gray(
+    tmp_path,
+    monkeypatch,
+):
+    from dataclasses import replace
+
+    from koma.core.upscale.engine import PageInfo
+
+    request = PageRequest(
+        tmp_path / "not-read.png",
+        tmp_path / "out.png",
+        "mangajanai",
+        2,
+        info=PageInfo((3, 1200), True),
+    )
+    high = replace(request, info=PageInfo((3, 2000), True))
+    four = replace(request, scale=4)
+    color = replace(request, info=PageInfo((3, 1200), False))
+    illustration = replace(
+        request, model_id="illustrationjanai-denoise", network="span_s"
+    )
+    other_network = replace(illustration, network="fdat_m")
+
+    def unexpected(_path):
+        raise AssertionError("已有 info 不应再次解码")
+
+    monkeypatch.setattr("koma.core.upscale.engine.decode_page", unexpected)
+    groups = group_page_requests(
+        (request, high, four, color, illustration, other_network, request)
+    )
+    assert groups == (
+        (request, request),
+        (high,),
+        (four,),
+        (color,),
+        (illustration,),
+        (other_network,),
+    )
+
+
+@pytest.mark.parametrize("model_id", ["realcugan", "waifu2x"])
+def test_ncnn_directory_stream_orders_and_validates_before_yield(tmp_path, model_id):
+    prepare_native(tmp_path, model_id)
+    requests = directory_requests(tmp_path, model_id=model_id)
+    calls = []
+    engine = UpscaleEngine(
+        tmp_path,
+        platform_check=lambda _model: True,
+        vulkan_device_index=lambda: 0,
+        popen=lambda command, **kwargs: DirectoryProcess(
+            command,
+            records=calls,
+            order=(1, 0, 2),
+            **kwargs,
+        ),
+    )
+    results = engine.process_batch(requests, device="auto", control=control())
+    first = next(results)
+    assert first.result_path == requests[0].target_png
+    assert not calls[0].waited  # 第一页在进程自然退出前可用。
+    assert not requests[1].target_png.exists()
+    assert [result.result_path for result in results] == [
+        request.target_png for request in requests[1:]
+    ]
+    assert calls[0].waited and calls[0].closed
+    assert not calls[0].input.exists() and not calls[0].output.exists()
+
+
+@pytest.mark.parametrize("gray", [False, True])
+def test_ncnn_directory_restores_alpha_gray_and_compatible_metadata(tmp_path, gray):
+    prepare_native(tmp_path)
+    source, target = tmp_path / "alpha.png", tmp_path / "result.png"
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    image = Image.new("RGBA", (3, 5), (23, 23, 24, 128) if gray else (20, 40, 60, 128))
+    image.save(source, icc_profile=profile, dpi=(144, 144))
+    calls = []
+    engine = UpscaleEngine(
+        tmp_path,
+        platform_check=lambda _model: True,
+        popen=lambda command, **kwargs: DirectoryProcess(
+            command, records=calls, **kwargs
+        ),
+    )
+    (result,) = engine.process_batch(
+        (PageRequest(source, target, "realcugan", 2),),
+        device="cpu",
+        control=control(),
+    )
+    assert result.status is Status.SUCCEEDED
+    with Image.open(target) as output:
+        assert output.mode == ("LA" if gray else "RGBA")
+        assert output.getpixel((0, 0)) == ((23, 128) if gray else (20, 40, 60, 128))
+        assert output.info.get("icc_profile") == (None if gray else profile)
+        assert output.info["dpi"] == pytest.approx((144, 144), abs=0.02)
+
+
+@pytest.mark.parametrize("model_id", ["realcugan", "waifu2x"])
+@pytest.mark.parametrize("device", ["auto", "manual"])
+def test_ncnn_directory_retries_cpu_only_for_auto_gpu_rejection(
+    tmp_path,
+    physical_gpus,
+    model_id,
+    device,
+):
+    prepare_native(tmp_path, model_id)
+    requests = directory_requests(tmp_path, model_id=model_id)
+    calls = []
+
+    def launch(command, **kwargs):
+        if command[command.index("-g") + 1] == "-1":
+            return DirectoryProcess(command, records=calls, **kwargs)
+        calls.append(tuple(command))
+        output = Path(command[command.index("-o") + 1])
+
+        class Rejected:
+            stdout = io.StringIO("invalid gpu device\n")
+
+            def wait(self):
+                assert output.is_dir()
+                return -1
+
+        return Rejected()
+
+    engine = UpscaleEngine(
+        tmp_path,
+        platform_check=lambda _model: True,
+        vulkan_device_index=lambda: 0,
+        popen=launch,
+    )
+    selected = "auto" if device == "auto" else physical_gpus[0].id
+    if device == "auto":
+        results = tuple(
+            engine.process_batch(requests, device=selected, control=control())
+        )
+        assert [result.result_path for result in results] == [
+            request.target_png for request in requests
+        ]
+        assert all(result.status is Status.SUCCEEDED for result in results)
+        gpu, cpu = calls
+        assert gpu[gpu.index("-g") + 1] == "0"
+        assert cpu.command[cpu.command.index("-g") + 1] == "-1"
+        assert cpu.drained and cpu.closed and cpu.waited
+    else:
+        with pytest.raises(RuntimeError, match="退出码"):
+            tuple(engine.process_batch(requests, device=selected, control=control()))
+        assert len(calls) == 1
+        assert not any(request.target_png.exists() for request in requests)
+
+
+@pytest.mark.parametrize(
+    "failure", ["cancel", "close", "bad_png", "source_changed", "exit"]
+)
+def test_ncnn_directory_failure_drains_before_cleanup_without_unchecked_outputs(
+    tmp_path,
+    failure,
+):
+    prepare_native(tmp_path)
+    requests = directory_requests(tmp_path)
+    task_control = control()
+    calls = []
+
+    def changed(index):
+        if failure == "source_changed" and index == 1:
+            requests[1].source.write_bytes(b"source replaced during inference")
+
+    engine = UpscaleEngine(
+        tmp_path,
+        platform_check=lambda _model: True,
+        popen=lambda command, **kwargs: DirectoryProcess(
+            command,
+            records=calls,
+            corrupt=1 if failure == "bad_png" else None,
+            returncode=1 if failure == "exit" else 0,
+            on_complete=changed,
+            **kwargs,
+        ),
+    )
+    results = engine.process_batch(requests, device="cpu", control=task_control)
+    assert next(results).status is Status.SUCCEEDED
+    try:
+        if failure == "cancel":
+            task_control.cancel()
+            with pytest.raises(TaskCancelled):
+                next(results)
+        elif failure == "close":
+            results.close()
+        elif failure == "bad_png":
+            with pytest.raises(ValueError, match="尺寸"):
+                next(results)
+        elif failure == "source_changed":
+            with pytest.raises(RuntimeError, match="来源发生变化"):
+                next(results)
+        else:
+            assert next(results).status is Status.SUCCEEDED
+            assert next(results).status is Status.SUCCEEDED
+            with pytest.raises(RuntimeError, match="NCNN 退出码 1"):
+                next(results)
+    finally:
+        results.close()
+    assert calls[0].drained and calls[0].waited and calls[0].closed
+    assert requests[0].target_png.exists()
+    assert requests[1].target_png.exists() is (failure == "exit")
+    assert requests[2].target_png.exists() is (failure == "exit")
+    assert not calls[0].input.exists() and not calls[0].output.exists()
+
+
+def test_ncnn_directory_existing_target_rejected_before_launch(tmp_path):
+    prepare_native(tmp_path)
+    requests = directory_requests(tmp_path)
+    requests[1].target_png.write_bytes(b"existing user file")
+    calls = []
+    engine = UpscaleEngine(
+        tmp_path,
+        platform_check=lambda _model: True,
+        popen=lambda *args, **kwargs: calls.append(args),
+    )
+    with pytest.raises(FileExistsError):
+        tuple(engine.process_batch(requests, device="cpu", control=control()))
+    assert not calls
+    assert requests[1].target_png.read_bytes() == b"existing user file"
+    assert not requests[0].target_png.exists()
+
+
+def test_janai_arbitrary_batch_keeps_cli_calls_bounded_to_four(tmp_path, physical_gpus):
+    prepare_model(tmp_path, "mangajanai", 2)
+    requests = directory_requests(tmp_path, count=9, model_id="mangajanai")
+    cli = FakeCli()
+    engine = UpscaleEngine(
+        tmp_path, cli_backend=cli, platform_check=lambda _model: True
+    )
+    results = tuple(
+        engine.process_batch(
+            requests,
+            device=physical_gpus[0].id,
+            control=control(),
+        )
+    )
+    assert [result.result_path for result in results] == [
+        request.target_png for request in requests
+    ]
+    assert len(cli.weights) == 3
+
+
 @pytest.mark.parametrize(
     ("shape", "scale", "model_id"),
     [
@@ -421,7 +825,7 @@ def test_onnx_tiles_preserve_content_coordinates_and_edges(
 )
 @pytest.mark.parametrize(("alpha", "orientation"), [(True, 1), (False, 6)])
 def test_cli_keeps_selected_weight_canvas_color_alpha_and_metadata(
-    tmp_path, physical_gpus, model_id, scale, network, alpha, orientation
+    tmp_path, monkeypatch, physical_gpus, model_id, scale, network, alpha, orientation
 ):
     model = catalog()[model_id]
     weight = model.weight(scale, 7, network)
@@ -443,8 +847,19 @@ def test_cli_keeps_selected_weight_canvas_color_alpha_and_metadata(
     engine = UpscaleEngine(
         tmp_path, cli_backend=backend, platform_check=lambda _model: True
     )
+    info = decode_page(source).info
+    monkeypatch.setattr(
+        "koma.core.upscale.engine._is_monochrome_page",
+        lambda *_args: pytest.fail("snapshot gray classification should be reused"),
+    )
     request = PageRequest(
-        source, target, model_id, scale, network, decode_page(source).info
+        source,
+        target,
+        model_id,
+        scale,
+        network,
+        info,
+        source_stamp=stamp(source),
     )
     (result,) = engine.process_batch(
         (request,), device=physical_gpus[0].id, control=control()
@@ -457,6 +872,109 @@ def test_cli_keeps_selected_weight_canvas_color_alpha_and_metadata(
         assert output.info["icc_profile"] == profile
         assert output.info["dpi"] == pytest.approx((144, 144), abs=0.02)
     assert source.read_bytes() == original
+
+
+def test_cli_device_enumeration_is_cached_until_engine_release(
+    tmp_path, monkeypatch, physical_gpus
+):
+    executable = tmp_path / "mangajanai.exe"
+    executable.write_bytes(b"test program")
+    calls = []
+    monkeypatch.setattr(
+        "koma.core.upscale.cli.directml_cli_device_id", lambda _device: 123
+    )
+    backend = CliBackend(
+        tmp_path,
+        runtime=SimpleNamespace(verify=lambda: executable),
+        run_subprocess=lambda *args, **kwargs: (
+            calls.append((args, kwargs))
+            or SimpleNamespace(
+                returncode=0, stdout=json.dumps([{"id": 123}]), stderr=""
+            )
+        ),
+    )
+    engine = UpscaleEngine(tmp_path, cli_backend=backend)
+
+    backend.prepare(physical_gpus[0])
+    backend.prepare(physical_gpus[0])
+    assert len(calls) == 1
+
+    engine.release()
+    backend.prepare(physical_gpus[0])
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("suffix", [".png", ".jpg"])
+def test_cli_reuses_owned_snapshot_without_decode_or_copy(
+    tmp_path, monkeypatch, physical_gpus, suffix
+):
+    prepare_model(tmp_path, "mangajanai", 2)
+    source = tmp_path / f"input{suffix}"
+    Image.new("RGB", (4, 6), (20, 40, 60)).save(source)
+    request = PageRequest(
+        source,
+        tmp_path / "result.png",
+        "mangajanai",
+        2,
+        info=decode_page(source).info,
+        source_stamp=stamp(source),
+    )
+    backend = FakeCli()
+    engine = UpscaleEngine(
+        tmp_path, cli_backend=backend, platform_check=lambda _model: True
+    )
+    monkeypatch.setattr(
+        "koma.core.upscale.engine.decode_page",
+        lambda _source: pytest.fail("owned RGB snapshot should reuse PageInfo"),
+    )
+
+    (result,) = engine.process_batch(
+        (request,), device=physical_gpus[0].id, control=control()
+    )
+
+    assert result.status == Status.SUCCEEDED
+    assert backend.inputs == [(source,)]
+
+
+def test_cli_copies_owned_snapshots_when_batch_stems_duplicate(
+    tmp_path, monkeypatch, physical_gpus
+):
+    prepare_model(tmp_path, "mangajanai", 2)
+    sources = (tmp_path / "left" / "page.png", tmp_path / "right" / "page.png")
+    requests = []
+    for index, source in enumerate(sources):
+        source.parent.mkdir()
+        Image.new("RGB", (4, 6), (20 + index, 40, 60)).save(source)
+        requests.append(
+            PageRequest(
+                source,
+                tmp_path / f"result-{index}.png",
+                "mangajanai",
+                2,
+                info=decode_page(source).info,
+                source_stamp=stamp(source),
+            )
+        )
+    backend = FakeCli()
+    engine = UpscaleEngine(
+        tmp_path, cli_backend=backend, platform_check=lambda _model: True
+    )
+    monkeypatch.setattr(
+        "koma.core.upscale.engine.decode_page",
+        lambda _source: pytest.fail("owned RGB snapshots should reuse PageInfo"),
+    )
+
+    results = tuple(
+        engine.process_batch(
+            tuple(requests), device=physical_gpus[0].id, control=control()
+        )
+    )
+
+    assert all(result.status == Status.SUCCEEDED for result in results)
+    staged = backend.inputs[0]
+    assert len(staged) == 2
+    assert all(path not in sources for path in staged)
+    assert len({path.stem for path in staged}) == 2
 
 
 @pytest.mark.parametrize(
@@ -543,21 +1061,53 @@ def test_cli_waits_for_batch_and_never_publishes_unconsumed_pages(
     assert all(source.exists() for source in sources)
 
 
-def test_waifu_cpu_is_rejected_before_launching_broken_official_component(tmp_path):
-    called = []
-    engine = make_engine(
-        tmp_path, None, runner=lambda *_args, **_kwargs: called.append(True)
+def test_waifu_cpu_crash_reports_exit_code_without_publishing(tmp_path):
+    prepare_native(tmp_path, "waifu2x")
+    (request,) = directory_requests(tmp_path, count=1, model_id="waifu2x")
+    original = request.source.read_bytes()
+    devices_used = []
+
+    def runner(args, **kwargs):
+        devices_used.append(args[args.index("-g") + 1])
+        Path(args[args.index("-o") + 1]).write_bytes(b"partial PNG")
+        return SimpleNamespace(returncode=3221225477, stdout="", stderr="")
+
+    engine = make_engine(tmp_path, None, runner=runner)
+    result = engine.process(
+        request.source,
+        request.target_png,
+        model_id=request.model_id,
+        scale=request.scale,
+        device="cpu",
+        control=control(),
     )
-    with pytest.raises(RuntimeError, match="仅支持 Vulkan GPU"):
-        engine.upscale_ncnn(
-            tmp_path / "in.png",
-            tmp_path / "out.png",
-            model_id="waifu2x",
-            scale=2,
-            device="cpu",
-            control=control(),
-        )
-    assert not called
+    assert devices_used == ["-1"]
+    assert result.status is Status.FAILED and result.result_path is None
+    assert "NCNN 退出码 3221225477" in result.error
+    assert not request.target_png.exists()
+    assert request.source.read_bytes() == original
+
+
+def test_waifu_cpu_directory_crash_leaves_no_results(tmp_path):
+    prepare_native(tmp_path, "waifu2x")
+    requests = directory_requests(tmp_path, model_id="waifu2x")
+    original = [request.source.read_bytes() for request in requests]
+    calls = []
+    engine = UpscaleEngine(
+        tmp_path,
+        platform_check=lambda _model: True,
+        popen=lambda command, **kwargs: DirectoryProcess(
+            command, records=calls, order=(), returncode=3221225477, **kwargs
+        ),
+    )
+    with pytest.raises(RuntimeError, match="NCNN 退出码 3221225477"):
+        tuple(engine.process_batch(requests, device="cpu", control=control()))
+    (process,) = calls
+    assert process.command[process.command.index("-g") + 1] == "-1"
+    assert process.drained and process.closed and process.waited
+    assert not process.input.exists() and not process.output.exists()
+    assert not any(request.target_png.exists() for request in requests)
+    assert [request.source.read_bytes() for request in requests] == original
 
 
 def test_manual_weight_edit_reloads_session_without_changing_model_or_scale(tmp_path):
@@ -608,7 +1158,7 @@ def test_unavailable_registered_gpu_falls_back_to_cpu_self_test(tmp_path):
 
 
 @pytest.mark.parametrize("model_id", ["realcugan", "waifu2x"])
-def test_native_auto_without_gpu_never_launches_unsafe_waifu_cpu(tmp_path, model_id):
+def test_native_auto_without_gpu_uses_cpu(tmp_path, model_id):
     model = catalog()[model_id]
     folder = tmp_path / model.id
     (folder / model.model_directory).mkdir(parents=True)
@@ -626,28 +1176,16 @@ def test_native_auto_without_gpu_never_launches_unsafe_waifu_cpu(tmp_path, model
         run_subprocess=runner,
         vulkan_device_index=lambda: None,
     )
-    if model_id == "waifu2x":
-        with pytest.raises(RuntimeError, match="仅支持 Vulkan GPU"):
-            engine.upscale_ncnn(
-                tmp_path / "in.png",
-                tmp_path / "out.png",
-                model_id=model_id,
-                scale=2,
-                device="auto",
-                control=control(),
-            )
-        assert not calls
-    else:
-        provider = engine.upscale_ncnn(
-            tmp_path / "in.png",
-            tmp_path / "out.png",
-            model_id=model_id,
-            scale=2,
-            device="auto",
-            control=control(),
-        )
-        assert provider == "NCNN CPU"
-        assert calls[0][calls[0].index("-g") + 1] == "-1"
+    provider = engine.upscale_ncnn(
+        tmp_path / "in.png",
+        tmp_path / "out.png",
+        model_id=model_id,
+        scale=2,
+        device="auto",
+        control=control(),
+    )
+    assert provider == "NCNN CPU"
+    assert [args[args.index("-g") + 1] for args in calls] == ["-1"]
 
 
 def test_native_gpu_failure_is_not_retried_on_cpu(tmp_path):
@@ -731,7 +1269,7 @@ def test_manual_float32_onnx_uses_actual_input_dtype_instead_of_official_precisi
 
 
 @pytest.mark.parametrize("model_id", ["realcugan", "waifu2x"])
-def test_native_gpu_rejection_only_retries_cpu_for_safe_component(tmp_path, model_id):
+def test_native_auto_retries_cpu_on_gpu_rejection(tmp_path, model_id):
     model = catalog()[model_id]
     folder = tmp_path / model.id
     (folder / model.model_directory).mkdir(parents=True)
@@ -753,28 +1291,16 @@ def test_native_gpu_rejection_only_retries_cpu_for_safe_component(tmp_path, mode
         run_subprocess=runner,
         vulkan_device_index=lambda: 0,
     )
-    if model_id == "waifu2x":
-        with pytest.raises(RuntimeError, match="没有可用的兼容 Vulkan GPU"):
-            engine.upscale_ncnn(
-                tmp_path / "in.png",
-                tmp_path / "out.png",
-                model_id=model_id,
-                scale=2,
-                device="auto",
-                control=control(),
-            )
-        assert len(calls) == 1
-    else:
-        provider = engine.upscale_ncnn(
-            tmp_path / "in.png",
-            tmp_path / "out.png",
-            model_id=model_id,
-            scale=2,
-            device="auto",
-            control=control(),
-        )
-        assert provider == "NCNN CPU"
-        assert [args[args.index("-g") + 1] for args in calls] == ["0", "-1"]
+    provider = engine.upscale_ncnn(
+        tmp_path / "in.png",
+        tmp_path / "out.png",
+        model_id=model_id,
+        scale=2,
+        device="auto",
+        control=control(),
+    )
+    assert provider == "NCNN CPU"
+    assert [args[args.index("-g") + 1] for args in calls] == ["0", "-1"]
 
 
 @pytest.fixture

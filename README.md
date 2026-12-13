@@ -36,7 +36,7 @@ KOMA 是一个专为本地漫画/同人本收藏者设计的整理工具。集�
 - [IllustrationJaNai v3 denoise](https://github.com/the-database/MangaJaNai/releases/tag/3.0.0): 适合彩色插画和漫画彩页，去噪版侧重减轻噪点与网纹，画面可能更干净，也可能损失细小纹理。
 - [IllustrationJaNai v3 detail](https://github.com/the-database/MangaJaNai/releases/tag/3.0.0): 适合彩色插画和漫画彩页，保细节版更侧重线条与纹理，相比去噪版可能保留更多噪点。
 - [Real-CUGAN](https://github.com/nihui/realcugan-ncnn-vulkan): 适合动漫插画与漫画，侧重线条和色块的放大。
-- [waifu2x](https://github.com/nihui/waifu2x-ncnn-vulkan): 适合动漫风格的插画与漫画，侧重较平滑的线条和色块。
+- [waifu2x](https://github.com/nihui/waifu2x-ncnn-vulkan): 适合动漫风格的插画与漫画，侧重较平滑的线条和色块。20250915 版在 CPU 模式下可能崩溃。
 
 #### 6. 📚 归档查重
 多个路径内递归扫描所有文件夹及压缩包，找出重复文件。
@@ -66,7 +66,10 @@ KOMA 是一个专为本地漫画/同人本收藏者设计的整理工具。集�
 
 #### 方式一：下载可执行文件（推荐普通用户）
 前往 [Releases](https://github.com/grasssand/koma/releases) 页面下载最新的 `Koma-Windows.zip`，解压即用。
-请确保安装 `ffmpeg.exe` 且编译时开启 `--enable-libsvtav1`，`--enable-libaom`，`--enable-libjxl`，`--enable-libwebp`；或者下载完整内置 `ffmpeg` 的 Full 版本 `Koma-Windows-with-FFmpeg.zip`
+
+**格式转换**使用前请确保安装 `ffmpeg.exe` 且编译时开启 `--enable-libsvtav1`，`--enable-libaom` (avif 格式需要)，`--enable-libjxl` (jxl 格式需要)，`--enable-libwebp` (webp 格式需要)；或者下载完整内置 `ffmpeg` 的 Full 版本 `Koma-Windows-with-FFmpeg.zip`
+
+**高清放大**使用前按需下载模型和运行环境，程序提供内置下载和安装，或自行下载并解压放入对应文件夹内。
 
 #### 方式二：源码运行（开发人员）
 本项目使用 uv 进行依赖管理。

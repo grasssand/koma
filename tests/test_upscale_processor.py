@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+import json
 import logging
 import zipfile
 from contextlib import contextmanager
@@ -40,6 +41,7 @@ class MemoryStore:
 class PixelEngine:
     def __init__(self):
         self.calls = []
+        self.batches = []
         self.prepared = []
         self.after_page = None
         self.networks = []
@@ -55,6 +57,7 @@ class PixelEngine:
         self.released = True
 
     def process_batch(self, requests, *, device, control):
+        self.batches.append(tuple(requests))
         for request in requests:
             yield self.process(
                 request.source,
@@ -188,7 +191,8 @@ def test_none_and_whitelist_are_byte_preserving(setup, preserve):
     )
     assert result.status == "succeeded", result.issues
     assert (target / color.name).read_bytes() == color.read_bytes()
-    assert len(engine.calls) == 1 and engine.calls[0][0] == gray
+    assert len(engine.calls) == 1 and engine.calls[0][0].name == gray.name
+    assert engine.calls[0][0] != gray
     assert (target / "ComicInfo.XML").exists() is preserve
     assert (target / "readme.txt").exists() is preserve
     assert not (target / "ignored.url").exists()
@@ -432,7 +436,7 @@ def test_page_failure_removes_incomplete_output(setup, monkeypatch, failure):
     else:
 
         def damage():
-            output = next(target.glob(".koma-upscale-page-*/1.png"))
+            output = engine.batches[-1][0].target_png
             if failure == "corrupt_png":
                 output.write_bytes(output.read_bytes()[:-12])
             else:
@@ -451,9 +455,10 @@ def test_page_failure_removes_incomplete_output(setup, monkeypatch, failure):
 
 
 @pytest.mark.parametrize("moment", ["page", "report", "before_commit"])
-def test_cancel_preserves_completed_pages_and_report(setup, monkeypatch, moment):
+def test_cancel_retains_recovery_without_publishing(setup, monkeypatch, moment):
     source, target, _, _, engine, control = setup
-    image(source / "1.png")
+    page = image(source / "1.png")
+    before = digest(page)
     if moment == "page":
         engine.after_page = control.cancel
     elif moment == "report":
@@ -466,44 +471,40 @@ def test_cancel_preserves_completed_pages_and_report(setup, monkeypatch, moment)
 
         monkeypatch.setattr(module, "write_report", write)
     else:
-        original = SourceInventory.verify
-        count = 0
+        original_verify = SourceInventory.verify
 
         def verify(self):
-            nonlocal count
-            original(self)
-            count += 1
-            if count == 3:
+            original_verify(self)
+            if any(self._workspace.parent.glob("publish/*.csv")):
                 control.cancel()
 
         monkeypatch.setattr(SourceInventory, "verify", verify)
     result = run(setup, UpscaleOptions(export_csv=True))
-    assert result.status == "cancelled" and result.published_paths == (target,)
-    if moment == "page":
-        assert not result.path_changes and not (target / "1.png").exists()
-    else:
-        assert result.path_changes[0].new_path == target / "1.png"
-        with Image.open(target / "1.png") as output:
-            assert output.size == (10, 14)
-    with result.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
-        row = next(csv.DictReader(stream))
-    assert row["新文件"] == ("" if moment == "page" else (target / "1.png").as_posix())
-    assert row["状态"] == (
-        Status.CANCELLED.value if moment == "page" else Status.SUCCEEDED.value
+    assert result.status == "cancelled" and not target.exists()
+    assert (
+        not result.published_paths
+        and not result.path_changes
+        and not result.report_paths
     )
+    recovery = next(
+        Path(issue.path) for issue in result.issues if "恢复区" in issue.message
+    )
+    assert (recovery / "results/0/1.png").is_file()
+    assert digest(page) == before
+    assert all(row.output_path is None for row in result.conversion_results)
 
 
 def test_late_cancel_after_report_commit_still_succeeds(setup, monkeypatch):
     source, target, _, _, _, control = setup
     image(source / "1.png")
-    original = module.move_no_replace
+    original = module.publish_directory_no_replace
 
     def publish(staged, final):
         original(staged, final)
-        if final.suffix == ".csv":
+        if final == target:
             control.cancel()
 
-    monkeypatch.setattr(module, "move_no_replace", publish)
+    monkeypatch.setattr(module, "publish_directory_no_replace", publish)
     result = run(setup, UpscaleOptions(export_csv=True))
     assert result.status == "succeeded" and (target / "1.png").exists()
     assert result.report_paths[0].is_file()
@@ -529,14 +530,12 @@ def test_source_changes_stop_processing_and_preserve_completed_pages(setup, chan
 
     engine.after_page = mutate
     result = run(setup)
-    if change == "page":
-        assert result.status == "failed" and not target.exists()
-        assert not result.path_changes and not result.published_paths
-    else:
-        assert result.status == "partial" and result.published_paths == (target,)
-        assert (target / "1.png").is_file()
-        assert result.path_changes[0].old_path == page
-        assert not (target / "book.zip").exists()
+    assert result.status == "failed" and not target.exists()
+    assert not result.path_changes and not result.published_paths
+    recovery = next(
+        Path(issue.path) for issue in result.issues if "恢复区" in issue.message
+    )
+    assert (recovery / "inputs/0/1.png").is_file()
     assert "变化" in result.issues[0].message
 
 
@@ -697,42 +696,44 @@ def test_empty_archive_is_not_an_extra_file_or_size_in_summary(setup, caplog, me
 
 
 @pytest.mark.parametrize("external", [False, True])
-def test_external_report_publish_failure_is_partial_after_data_commit(
-    setup, monkeypatch, external
-):
-    source, target, _, _, _, _ = setup
+def test_report_failure_respects_whole_directory_commit(setup, monkeypatch, external):
+    source, target, processor, _, _, _ = setup
     image(source / "1.png")
-    original = module.move_no_replace
+    original = processor._publish_report if external else processor._copy
 
-    def publish(staged, final):
-        if final.suffix == ".csv":
+    def publish(staged, final, *args):
+        if external or final.suffix == ".csv":
             raise OSError("report denied")
-        return original(staged, final)
+        return original(staged, final, *args)
 
-    monkeypatch.setattr(module, "move_no_replace", publish)
+    monkeypatch.setattr(processor, "_publish_report" if external else "_copy", publish)
     result = run(
         setup,
         UpscaleOptions(export_csv=True),
         report_dir=source.parent / "reports" if external else None,
     )
-    assert result.status == "partial" and result.published_paths == (target,)
-    assert (target / "1.png").exists()
-    assert "报告发布失败" in result.issues[0].message
+    assert result.status == ("partial" if external else "failed")
+    assert result.published_paths == ((target,) if external else ())
+    assert target.exists() is external
+    if external:
+        assert (target / "1.png").exists()
+        assert any("已发布" in issue.message for issue in result.issues)
+    assert "报告" in result.issues[0].message
     assert Path(result.issues[0].path).read_bytes().startswith(b"\xef\xbb\xbf")
 
 
 def test_target_race_reserves_another_directory_without_merging(setup, monkeypatch):
     source, target, _, _, _, _ = setup
     image(source / "1.png")
-    original = module.available_directory
+    original = module.publish_directory_no_replace
 
-    def reserve(path, *, create=False):
-        if create:
-            path.mkdir()
-            (path / "sentinel").write_bytes(b"existing")
-        return original(path, create=create)
+    def reserve(staged, final):
+        if final == target:
+            final.mkdir()
+            (final / "sentinel").write_bytes(b"existing")
+        return original(staged, final)
 
-    monkeypatch.setattr(module, "available_directory", reserve)
+    monkeypatch.setattr(module, "publish_directory_no_replace", reserve)
     result = run(setup)
     assert result.status == "succeeded"
     assert (target / "sentinel").read_bytes() == b"existing"
@@ -818,6 +819,116 @@ def test_webp_is_eligible_for_inference_not_passthrough(setup):
     assert (target / "page.png").exists() and not (target / "page.webp").exists()
 
 
+def test_grouped_snapshot_inference_preserves_identity_and_defers_all_assembly(
+    setup, monkeypatch
+):
+    source, target, processor, _, engine, control = setup
+    gray_first = image(source / "1.jpg")
+    color = image(source / "2.png", color=(250, 10, 20))
+    gray_last = image(source / "10.png")
+    unsupported = source / "11.jpg"
+    unsupported.write_bytes(b"broken page")
+    (source / "readme.txt").write_bytes(b"ordinary metadata")
+    archive = source / "book.cbz"
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.write(gray_first, "chapter/1.jpg")
+        stream.write(color, "chapter/2.png")
+        stream.writestr("ComicInfo.XML", b"archive metadata")
+    before = {path: digest(path) for path in source.rglob("*") if path.is_file()}
+    batches = []
+    original = engine.process_batch
+
+    def infer(requests, **kwargs):
+        batches.append(tuple(requests))
+        workspace = requests[0].source.parents[2]
+        assert not target.exists() and not (workspace / "publish").exists()
+        assert not (workspace / "archives").exists()
+        assert len(tuple((workspace / "inputs").rglob("*.*"))) == 5
+        assert all(request.info is not None for request in requests)
+        assert all(
+            request.source.is_relative_to(workspace / "inputs") for request in requests
+        )
+        assert all(not request.source.is_relative_to(source) for request in requests)
+        yield from original(requests, **kwargs)
+
+    monkeypatch.setattr(engine, "process_batch", infer)
+    events = []
+
+    def emit(event):
+        if event.kind == "upscale_page" and event.payload["model_id"] != "none":
+            assert not target.exists()
+            assert "等待整批发布" in event.message
+            assert event.payload["result_path"].is_file()
+            events.append(event)
+
+    result = processor.run(
+        source,
+        target,
+        UpscaleOptions(export_csv=True),
+        control=control,
+        emit=emit,
+    )
+    assert result.status == "succeeded", result.issues
+    assert [len(batch) for batch in batches] == [3, 2]
+    assert [[request.source.name for request in batch] for batch in batches] == [
+        [gray_first.name, gray_last.name, "1.jpg"],
+        [color.name, "2.png"],
+    ]
+    assert [event.payload["effective_type"] for event in events] == ["bw"] * 3 + [
+        "color"
+    ] * 2
+    assert [row.file for row in result.conversion_results] == [
+        gray_first.as_posix(),
+        color.as_posix(),
+        gray_last.as_posix(),
+        unsupported.as_posix(),
+        f"{archive.as_posix()}!/ComicInfo.XML",
+        f"{archive.as_posix()}!/chapter/1.jpg",
+        f"{archive.as_posix()}!/chapter/2.png",
+        (source / "readme.txt").as_posix(),
+    ]
+    assert [
+        change.old_path.as_posix()
+        + (f"!/{change.source_member}" if change.source_member else "")
+        for change in result.path_changes
+    ] == [row.file for row in result.conversion_results]
+    assert (target / unsupported.name).read_bytes() == unsupported.read_bytes()
+    assert (target / "readme.txt").read_bytes() == b"ordinary metadata"
+    with zipfile.ZipFile(target / "book.zip") as stream:
+        assert {"chapter/1.png", "chapter/2.png", "ComicInfo.XML"} <= set(
+            stream.namelist()
+        )
+    assert before == {path: digest(path) for path in before}
+    with result.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
+        report = list(csv.reader(stream))
+    assert all(len(row) == 7 for row in report)
+    assert [row[0] for row in report[1:]] == [
+        row.file for row in result.conversion_results
+    ]
+
+
+def test_none_and_whitelist_copy_wait_until_all_inference_succeeds(setup, monkeypatch):
+    source, target, processor, _, engine, _ = setup
+    gray = image(source / "1.png")
+    color = image(source / "2.jpg", color=(250, 10, 20))
+    color_before = digest(color)
+    (source / "readme.txt").write_bytes(b"metadata")
+    copied = []
+    original = processor._copy
+
+    def copy(incoming, outgoing, control):
+        copied.append(incoming)
+        return original(incoming, outgoing, control)
+
+    monkeypatch.setattr(processor, "_copy", copy)
+    engine.failure = "inference failed"
+    result = run(setup, UpscaleOptions(color_model="none", export_csv=False))
+    assert result.status == "failed" and not target.exists()
+    assert copied == [gray]
+    assert digest(color) == color_before
+    assert (source / "readme.txt").read_bytes() == b"metadata"
+
+
 def test_shared_weight_is_prepared_once(setup):
     source, target, _, _, engine, _ = setup
     for index in range(5):
@@ -892,13 +1003,14 @@ def test_report_staging_failure_retains_completed_data(setup, monkeypatch):
 
     monkeypatch.setattr(module, "write_report", fail)
     result = run(setup, UpscaleOptions(export_csv=True))
-    assert result.status == "partial" and result.published_paths == (target,)
-    assert (target / "1.png").is_file()
-    assert result.path_changes[0].new_path == target / "1.png"
-    assert result.stats["upscaled_bw"] == 1 and result.stats["failed"] == 0
+    assert result.status == "failed" and not target.exists()
+    assert not result.path_changes and not result.published_paths
+    assert result.stats["upscaled_bw"] == 1 and result.stats["failed"] == 1
     assert not result.report_paths
     assert "报告写入失败" in result.issues[0].message
-    assert Path(result.issues[-1].path).is_dir()
+    recovery = Path(result.issues[-1].path)
+    assert (recovery / "results/0/1.png").is_file()
+    assert (recovery / "publish/1.png").is_file()
 
 
 def test_external_report_uses_destination_volume_staging_and_never_overwrites(
@@ -1136,23 +1248,23 @@ def test_repack_failure_or_cancel_retains_completed_ordinary_pages(
     monkeypatch.setattr(ArchiveHandler, "pack", pack)
     result = run(setup, UpscaleOptions(export_csv=True))
     cancelled = failure == "cancel"
-    assert result.status == ("cancelled" if cancelled else "partial")
-    assert result.published_paths == (target,) and result.report_paths[0].is_file()
-    assert (target / "普通/001.png").is_file()
-    assert not (target / "中文 包.zip").exists()
-    assert len(result.path_changes) == 1
-    assert result.path_changes[0].old_path == picture
+    assert result.status == ("cancelled" if cancelled else "failed")
+    assert (
+        not result.published_paths and not result.report_paths and not target.exists()
+    )
+    assert not result.path_changes
     members = [row for row in result.conversion_results if "!/" in str(row.file)]
     assert len(members) == 2
     assert all(
         row.status == (Status.CANCELLED if cancelled else Status.FAILED)
         for row in members
     )
-    assert all(row.output_path is None and row.out_size == 0 for row in members)
-    assert result.stats["upscaled_bw"] == 1 and result.stats["whitelist_copied"] == 0
-    assert Path(result.issues[-1].path).is_dir()
+    assert all(row.output_path is None for row in members)
+    assert result.stats["upscaled_bw"] == 2 and result.stats["whitelist_copied"] == 1
+    recovery = Path(result.issues[-1].path)
+    assert (recovery / "publish/普通/001.png").is_file()
     assert "恢复区" in result.issues[-1].message
-    with result.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
+    with next(recovery.glob("*.csv")).open(encoding="utf-8-sig", newline="") as stream:
         reported = list(csv.DictReader(stream))
     assert all(not row["新文件"] for row in reported if "!/" in row["源文件"])
     assert before == {
@@ -1278,21 +1390,20 @@ def test_four_x_publication_revalidates_output_above_source_limit(setup, monkeyp
         Image.open(target / "1.png")
 
 
-def test_completed_files_are_visible_before_next_page_and_temp_is_external(
-    setup, monkeypatch
-):
+def test_inference_results_arrive_before_assembly_and_failure_keeps_recovery(setup):
     source, target, processor, _, engine, control = setup
     image(source / "1.png")
     image(source / "2.png")
     (source / "readme.txt").write_bytes(b"metadata")
-    temporary = source.parent / "system-temp"
-    temporary.mkdir()
-    monkeypatch.setattr(module.tempfile, "gettempdir", lambda: str(temporary))
+    events = []
 
     def after_page(event):
         if event.kind == "upscale_page":
-            assert (target / "1.png").is_file()
-            assert not list(source.parent.glob(".koma-upscale-*"))
+            events.append(event)
+            assert not target.exists()
+            assert event.payload["result_path"].is_file()
+            recovery = event.payload["result_path"].parents[2]
+            assert not (recovery / "publish").exists()
             engine.failure = "第二页失败"
 
     result = processor.run(
@@ -1302,16 +1413,28 @@ def test_completed_files_are_visible_before_next_page_and_temp_is_external(
         control=control,
         emit=after_page,
     )
-    assert result.status == "partial" and result.published_paths == (target,)
-    assert (target / "1.png").is_file() and not (target / "2.png").exists()
-    assert result.stats["upscaled_bw"] == result.stats["failed"] == 1
-    assert [row.status for row in result.conversion_results] == [
-        Status.SUCCEEDED,
-        Status.FAILED,
+    assert result.status == "failed" and not target.exists()
+    assert not result.published_paths and not result.path_changes
+    assert len(events) == 1
+    recovery = next(
+        Path(issue.path) for issue in result.issues if "恢复区" in issue.message
+    )
+    assert (recovery / "results/0/1.png").is_file()
+    assert not (recovery / "publish").exists()
+    identities = [
+        json.loads(line)
+        for line in (recovery / "recovery-pages.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
     ]
-    assert len(result.path_changes) == 1
-    assert result.conversion_results[1].output_path is None
-    assert not list(temporary.iterdir())
+    assert [entry["source"] for entry in identities] == [
+        (source / "1.png").as_posix(),
+        (source / "2.png").as_posix(),
+        (source / "readme.txt").as_posix(),
+    ]
+    assert Path(identities[0]["result"]).is_file()
+    assert result.stats["upscaled_bw"] == 1 and result.stats["failed"] == 2
+    assert all(row.output_path is None for row in result.conversion_results)
     assert (source / "1.png").is_file() and (source / "2.png").is_file()
 
 
@@ -1342,18 +1465,26 @@ def test_cancel_between_pages_records_completed_mapping(setup, monkeypatch, eage
     result = processor.run(
         source, target, UpscaleOptions(export_csv=True), control=control, emit=cancel
     )
-    assert result.status == "cancelled" and result.published_paths == (target,)
-    assert [change.old_path for change in result.path_changes] == [first]
+    assert result.status == "cancelled" and not target.exists()
+    assert (
+        not result.published_paths
+        and not result.path_changes
+        and not result.report_paths
+    )
     assert [row.status for row in result.conversion_results] == [
-        Status.SUCCEEDED,
+        Status.CANCELLED,
         Status.CANCELLED,
     ]
-    assert (target / first.name).is_file() and not (target / second.name).exists()
-    with result.report_paths[0].open(encoding="utf-8-sig", newline="") as stream:
+    recovery = next(
+        Path(issue.path) for issue in result.issues if "恢复区" in issue.message
+    )
+    assert (recovery / "results/0/1.png").is_file()
+    assert first.exists() and second.exists()
+    with next(recovery.glob("*.csv")).open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    assert rows[0]["新文件"] == (target / first.name).as_posix()
-    assert rows[1]["状态"] == Status.CANCELLED.value and not rows[1]["新文件"]
-    assert not tuple(target.rglob(".koma-upscale-page-*"))
+    assert all(
+        row["状态"] == Status.CANCELLED.value and not row["新文件"] for row in rows
+    )
     if eager:
         assert closed == [True]
 
@@ -1391,22 +1522,27 @@ def test_archive_publication_race_does_not_overwrite_user_file(setup, monkeypatc
     with zipfile.ZipFile(archive, "w") as stream:
         stream.write(page, "1.png")
     before = digest(archive)
-    original = module.move_no_replace
+    original = module.publish_directory_no_replace
 
     def occupy(staged, final):
-        if final == target / "book.zip":
-            final.write_bytes(b"existing user file")
+        if final == target:
+            final.mkdir()
+            (final / "book.zip").write_bytes(b"existing user file")
         return original(staged, final)
 
-    monkeypatch.setattr(module, "move_no_replace", occupy)
+    monkeypatch.setattr(module, "publish_directory_no_replace", occupy)
     result = run(setup)
-    assert result.status == "failed" and not result.published_paths
+    assert result.status == "succeeded"
     assert (target / "book.zip").read_bytes() == b"existing user file"
-    assert not result.path_changes
-    assert all(
-        row.status == Status.FAILED and row.output_path is None
-        for row in result.conversion_results
+    actual = target.with_name(target.name + " (2)")
+    assert result.published_paths == (actual,)
+    assert result.path_changes[0].new_path == actual / "book.zip"
+    assert (
+        result.conversion_results[0].output_path
+        == f"{actual.as_posix()}/book.zip!/1.png"
     )
+    with zipfile.ZipFile(actual / "book.zip") as stream:
+        assert stream.namelist() == ["1.png"]
     assert digest(archive) == before
 
 
@@ -1443,7 +1579,7 @@ def test_cross_volume_archive_is_copied_locally_before_publication(setup, monkey
     result = run(setup)
     assert result.status == "succeeded"
     assert any(
-        incoming.parent.name == "packages" and outgoing.parent.parent == target
+        incoming.parent.name == "packages" and outgoing.parent.name == "publish"
         for incoming, outgoing in copied
     )
     with zipfile.ZipFile(target / "book.zip") as stream:
@@ -1468,6 +1604,11 @@ def test_batch_exit_failure_keeps_completed_pages_but_cannot_report_success(
 
     monkeypatch.setattr(engine, "process_batch", fail_after_output)
     result = run(setup)
-    assert result.status == "partial"
+    assert result.status == "failed" and not target.exists()
+    assert not result.path_changes and not result.published_paths
     assert any("CLI late failure" in issue.message for issue in result.issues)
-    assert (target / "1.png").is_file() and page.read_bytes() == original
+    recovery = next(
+        Path(issue.path) for issue in result.issues if "恢复区" in issue.message
+    )
+    assert (recovery / "results/0/1.png").is_file()
+    assert page.read_bytes() == original

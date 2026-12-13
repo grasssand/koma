@@ -2415,10 +2415,8 @@ def test_upscale_cancellation_keeps_original_archive_identity_in_node_results(
             for change in upscale.path_changes
         )
     else:
-        assert len(upscale.path_changes) == 1
-        assert upscale.path_changes[0].old_path == archive
-        assert upscale.path_changes[0].source_member == "01.png"
-        assert upscale.path_changes[0].new_path.is_file()
+        assert not upscale.path_changes
+        assert all(page.output_path is None for page in upscale.conversion_results)
     assert not workflow_upscale_backend.active
 
 
