@@ -206,6 +206,7 @@ def apply_theme(app: QApplication, config: GlobalConfig) -> None:
         QPushButton {{ min-height: 32px; padding: 0 12px; border: 1px solid {colors["border"]}; border-radius: 6px; background: {colors["surface"]}; }}
         QPushButton:hover {{ border-color: {colors["accent"]}; }}
         QLineEdit {{ min-height: 28px; padding: 0 6px; background: {colors["surface"]}; color: {colors["foreground"]}; border: 1px solid {colors["border"]}; border-radius: 6px; }}
+        QLineEdit:focus {{ border-color: {colors["accent"]}; }}
         QComboBox QLineEdit, QAbstractSpinBox QLineEdit {{ min-height: 0; padding: 0; border: none; border-radius: 0; background: transparent; }}
         QComboBox, QAbstractSpinBox {{ min-height: 28px; }}
         QComboBox {{ combobox-popup: 0; }}
