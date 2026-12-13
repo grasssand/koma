@@ -284,8 +284,7 @@ version = "2.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "natsort" },
-    { name = "onnxruntime", marker = "platform_machine != 'AMD64' or sys_platform != 'win32'" },
-    { name = "onnxruntime-directml", marker = "platform_machine == 'AMD64' and sys_platform == 'win32'" },
+    { name = "onnxruntime" },
     { name = "opencv-contrib-python-headless" },
     { name = "pillow" },
     { name = "pyside6-essentials" },
@@ -305,8 +304,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "natsort", specifier = ">=8.4.0" },
-    { name = "onnxruntime", marker = "platform_machine != 'AMD64' or sys_platform != 'win32'", specifier = ">=1.25.1" },
-    { name = "onnxruntime-directml", marker = "platform_machine == 'AMD64' and sys_platform == 'win32'", specifier = ">=1.24.4" },
+    { name = "onnxruntime", specifier = ">=1.25.1" },
     { name = "opencv-contrib-python-headless", specifier = ">=5.1.0" },
     { name = "pillow", specifier = ">=12.1.0" },
     { name = "pyside6-essentials", specifier = ">=6.12.0,<6.13" },
@@ -414,15 +412,6 @@ wheels = [
 ]
 
 [[package]]
-name = "mpmath"
-version = "1.3.0"
-source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
-sdist = { url = "https://mirrors.aliyun.com/pypi/packages/e0/47/dd32fa426cc72114383ac549964eecb20ecfd886d1e5ccf5340b55b02f57/mpmath-1.3.0.tar.gz", hash = "sha256:7a28eb2a9774d00c7bc92411c19a89209d5da7c4c9a9e227be8330a23a25b91f" }
-wheels = [
-    { url = "https://mirrors.aliyun.com/pypi/packages/43/e3/7d92a15f894aa0c9c4b49b8ee9ac9850d6e63b03c9c32c0367a13ae62209/mpmath-1.3.0-py3-none-any.whl", hash = "sha256:a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c" },
-]
-
-[[package]]
 name = "natsort"
 version = "8.4.0"
 source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
@@ -512,23 +501,6 @@ wheels = [
     { url = "https://mirrors.aliyun.com/pypi/packages/67/12/c7a4ddc0e13e34ca16306b952ccc65be3fba1ef67eee96461c55bb3d155d/onnxruntime-1.32.0-cp314-cp314-win_arm64.whl", hash = "sha256:b33d822c19d036944bd969491d20095fc8def8ad0f32a969f6376df7568c0344" },
     { url = "https://mirrors.aliyun.com/pypi/packages/f4/36/3a7a2333b88b7cb30b7b63185467f0476fd78e72ec33a51592edd3c3ead3/onnxruntime-1.32.0-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:2c4338c899144fd055a86c1d89424001db60e48a474e198c0fd0d1d577e4b663" },
     { url = "https://mirrors.aliyun.com/pypi/packages/c2/db/80ef2ff511eb24c21eebea2649a4d2db611107fb35171bf4fd2515ae1070/onnxruntime-1.32.0-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:b224d11cfaecc95b85bdbd69f1673a984c7879af5823bb3ff377b9cb90b176fc" },
-]
-
-[[package]]
-name = "onnxruntime-directml"
-version = "1.24.4"
-source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
-dependencies = [
-    { name = "flatbuffers" },
-    { name = "numpy" },
-    { name = "packaging" },
-    { name = "protobuf" },
-    { name = "sympy" },
-]
-wheels = [
-    { url = "https://mirrors.aliyun.com/pypi/packages/88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915aef0e06fa3/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl", hash = "sha256:f2ecb68b7b7b259d2ef3112ae760149f9b5a1e7c0fbb73d539da6250a648a614" },
-    { url = "https://mirrors.aliyun.com/pypi/packages/60/53/2bd2696fac19cf8ca55496a0bcfe431f3aff9579eabbb0e231dc238acf6f/onnxruntime_directml-1.24.4-cp313-cp313-win_amd64.whl", hash = "sha256:2f1031cb2281e5b27cca9efe0b9399317c7286e4d226f7a79d4ab79bbd94d19e" },
-    { url = "https://mirrors.aliyun.com/pypi/packages/b7/04/816932a3ade867a687e406716ca76e0774c6b921545b45818e3ebfcc54ce/onnxruntime_directml-1.24.4-cp314-cp314-win_amd64.whl", hash = "sha256:51d86bb949488e572b00422f344990a4a81d982416d73b6c0e4ced2bcd423d19" },
 ]
 
 [[package]]
@@ -886,18 +858,6 @@ wheels = [
     { url = "https://mirrors.aliyun.com/pypi/packages/bf/0f/bc297bc07a0bd424ea5e098c348536b8c9b40dba7afc3edca3780840894a/shiboken6-6.12.1-cp310-abi3-manylinux_2_39_aarch64.whl", hash = "sha256:dfaa78c84515c0ca6c960092e0482e92792073020afaa986e6ac5d4e35fb4cab" },
     { url = "https://mirrors.aliyun.com/pypi/packages/d7/6e/afda9ab9c5a148af65ac154815b1a857407e35c3b9a629bf08bceb308ff2/shiboken6-6.12.1-cp310-abi3-win_amd64.whl", hash = "sha256:2f1946526681a6b18c5cb9bc3dd40c30d1eb1e074d5ae092ab05ecdd9b50b8ff" },
     { url = "https://mirrors.aliyun.com/pypi/packages/38/a2/99252fc9148b24e223a6ae62ed7ff0f08a89d92e96ffec43635c47d87775/shiboken6-6.12.1-cp310-abi3-win_arm64.whl", hash = "sha256:91d3cc78364fb9c0c493d1d1bf5ea7815d74ddeac7241f714538006c9ff911d0" },
-]
-
-[[package]]
-name = "sympy"
-version = "1.14.0"
-source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
-dependencies = [
-    { name = "mpmath" },
-]
-sdist = { url = "https://mirrors.aliyun.com/pypi/packages/83/d3/803453b36afefb7c2bb238361cd4ae6125a569b4db67cd9e79846ba2d68c/sympy-1.14.0.tar.gz", hash = "sha256:d3d3fe8df1e5a0b42f0e7bdf50541697dbe7d23746e894990c030e2b05e72517" }
-wheels = [
-    { url = "https://mirrors.aliyun.com/pypi/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl", hash = "sha256:e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5" },
 ]
 
 [[package]]

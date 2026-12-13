@@ -172,15 +172,7 @@ class ModelStore:
         try:
             import onnxruntime
 
-            return bool(
-                set(onnxruntime.get_available_providers())
-                & {
-                    "CPUExecutionProvider",
-                    "DmlExecutionProvider",
-                    "CoreMLExecutionProvider",
-                    "CUDAExecutionProvider",
-                }
-            )
+            return "CPUExecutionProvider" in onnxruntime.get_available_providers()
         except (ImportError, OSError):
             return False
 

@@ -22,8 +22,7 @@ classifiers = [
 ]
 dependencies = [
     "natsort>=8.4.0",
-    "onnxruntime-directml>=1.24.4; sys_platform == 'win32' and platform_machine == 'AMD64'",
-    "onnxruntime>=1.25.1; sys_platform != 'win32' or platform_machine != 'AMD64'",
+    "onnxruntime>=1.25.1",
     "opencv-contrib-python-headless>=5.1.0",
     "pillow>=12.1.0",
     "PySide6-Essentials>=6.12.0,<6.13",

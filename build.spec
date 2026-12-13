@@ -5,10 +5,8 @@ import importlib.util
 import json
 import logging
 import os
-import platform
 import re
 import shutil
-import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_dynamic_libs
@@ -141,16 +139,11 @@ if not seven_zip_dll.is_file():
 
 ort_spec = importlib.util.find_spec("onnxruntime")
 if ort_spec is None or not ort_spec.submodule_search_locations:
-    raise RuntimeError("构建依赖缺失：未安装唯一的 ONNX Runtime 包")
+    raise RuntimeError("构建依赖缺失：未安装 onnxruntime")
 ort_root = Path(next(iter(ort_spec.submodule_search_locations)))
 ort_binaries = collect_dynamic_libs("onnxruntime")
 if not ort_binaries:
     raise RuntimeError(f"ONNX Runtime DLL 未收集：{ort_root}")
-if sys.platform == "win32" and platform.machine().casefold() == "amd64":
-    if not any(
-        Path(source).name.casefold() == "directml.dll" for source, _ in ort_binaries
-    ):
-        raise RuntimeError("Windows x64 构建缺少 DirectML.dll；检查互斥 ORT 依赖")
 binaries = [
     *ort_binaries,
     (str(seven_zip), "koma/resources/7z"),
