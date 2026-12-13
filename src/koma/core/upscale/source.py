@@ -210,8 +210,10 @@ class SourceInventory:
                         or "D" in fields.get("Attributes", ""),
                     )
                 )
+        # Windows 临时目录可能使用 8.3 短名，校验基准需与成员路径一样展开。
+        base = self._workspace.resolve(strict=True)
         for name, directory in entries:
-            if not self._handler._is_safe_member(self._workspace, name):
+            if not self._handler._is_safe_member(base, name):
                 raise ValueError(f"归档包含越界路径：{name}")
             namespace.add(Path(*PurePosixPath(name).parts), directory=directory)
 
