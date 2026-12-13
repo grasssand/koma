@@ -1,7 +1,7 @@
 """与界面无关的任务、审核和结果契约。"""
 
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -159,7 +159,7 @@ class TaskControl:
             self._condition.notify_all()
 
     @contextmanager
-    def commit_section(self) -> Iterator[None]:
+    def commit_section(self) -> Generator[None, None, None]:
         with self._condition:
             self.checkpoint()
             self._committing += 1

@@ -6,7 +6,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -54,7 +54,7 @@ def output_directory(kind: str, source: Path, *, unique: bool = True) -> Path:
 
 
 @contextmanager
-def atomic_output(target: Path) -> Iterator[Path]:
+def atomic_output(target: Path) -> Generator[Path, None, None]:
     """在目标所在文件系统写入，成功后替换；失败保留原目标。"""
     target = Path(target).absolute()
     target.parent.mkdir(parents=True, exist_ok=True)
