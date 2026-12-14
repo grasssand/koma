@@ -409,7 +409,7 @@ def test_pinned_a_survives_b_regeneration_source_change_and_main_close(tmp_path)
 
 
 def test_queued_generations_run_and_source_changes_do_not_publish(tmp_path):
-    item, engine, source = session(tmp_path)
+    item, engine, _ = session(tmp_path)
     frozen = None
     try:
         first = item.request(UpscaleOptions(), device="cpu")
@@ -428,7 +428,7 @@ def test_queued_generations_run_and_source_changes_do_not_publish(tmp_path):
 
         previous = item.current
         request = item.request(UpscaleOptions(), device="cpu")
-        (source / "001.png").write_bytes(b"modified")
+        item.samples[1].source.write_bytes(b"modified")
         result = item.generate(request, control=control(), emit=lambda _event: None)
         assert result.status == "failed"
         assert item.current is previous
@@ -640,7 +640,7 @@ def test_random_initial_group_includes_archives_and_pins_short_groups(
             (digest(page.original_path), digest(page.result_path))
             for page in first.pages
         ]
-        item.select_group("a")
+        item.select_group("a", control=control())
         generate(item)
         item.close()
         first.close()
@@ -658,6 +658,68 @@ def test_random_initial_group_includes_archives_and_pins_short_groups(
             first.close()
         if second is not None:
             second.close()
+
+
+def test_library_preview_only_extracts_and_tracks_sampled_pages(tmp_path, monkeypatch):
+    config = GlobalConfig(config_dir=tmp_path / "配置")
+    source = tmp_path / "书库"
+    source.mkdir()
+    page = io.BytesIO()
+    Image.new("L", (6, 8), 127).save(page, format="PNG")
+    books = [source / f"卷 {index}.cbz" for index in range(5)]
+    for book in books:
+        with zipfile.ZipFile(book, "w") as archive:
+            for number in (10, 9, 8, 7, 6, 5, 4, 3, 2):
+                archive.writestr(f"内页/{number}.png", page.getvalue())
+            archive.writestr("ComicInfo.xml", b"metadata")
+    opened_archives = []
+    opened_members = []
+    zip_init = zipfile.ZipFile.__init__
+    zip_open = zipfile.ZipFile.open
+
+    def track_archive(self, file, *args, **kwargs):
+        if Path(file).parent == source:
+            opened_archives.append(Path(file))
+        zip_init(self, file, *args, **kwargs)
+
+    def track_member(self, name, *args, **kwargs):
+        if Path(self.filename).parent == source:
+            opened_members.append(
+                name.filename if isinstance(name, zipfile.ZipInfo) else name
+            )
+        return zip_open(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "__init__", track_archive)
+    monkeypatch.setattr(zipfile.ZipFile, "open", track_member)
+    store = PreviewStore(config.config_dir)
+    item = PreviewSession(config, store, PreviewEngine(), seed=13)
+    try:
+        item.load(source, UpscaleOptions(), control=control(), emit=lambda _: None)
+        chosen = item.samples[0].source
+        assert opened_archives == [chosen]
+        assert set(opened_members) == {sample.member for sample in item.samples}
+        assert len(opened_members) == len(item.samples) <= 4
+        assert {sample.source for sample in item.samples} == {chosen}
+        assert item.samples[0].member == "内页/2.png"
+        assert "内页/10.png" not in {sample.member for sample in item.samples}
+        cached = {path for path in item.root.rglob("*") if path.is_file()}
+        assert len(cached) == 4
+        for book in books:
+            if book != chosen:
+                book.unlink()
+        first = generate(item)
+        assert {row.original_path for row in first.successful} == cached
+        second = generate(item, UpscaleOptions(scale=4))
+        assert {row.original_path for row in second.successful} == cached
+        monkeypatch.setattr(zipfile.ZipFile, "__init__", zip_init)
+        monkeypatch.setattr(zipfile.ZipFile, "open", zip_open)
+        with zipfile.ZipFile(chosen, "a") as archive:
+            archive.writestr("new.txt", b"changed")
+        request = item.request(UpscaleOptions(), device="cpu")
+        result = item.generate(request, control=control(), emit=lambda _: None)
+        assert result.status == "failed" and item.current is second
+    finally:
+        item.close()
 
 
 @pytest.mark.parametrize("eager", [False, True])

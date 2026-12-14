@@ -7,6 +7,7 @@ import stat
 import subprocess
 import tempfile
 import zipfile
+from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path, PurePosixPath
@@ -90,6 +91,129 @@ class _Namespace:
                 self.entries[key] = (name, is_dir)
 
 
+def archive_members(
+    archive: Path,
+    workspace: Path,
+    handler: ArchiveHandler,
+    control: TaskControl,
+    stream: zipfile.ZipFile | None,
+) -> list[tuple[str, bool]]:
+    """预览与全量处理共用成员校验，保留原名供按需读取。"""
+    control.checkpoint()
+    entries = []
+    if stream is not None:
+        for info in stream.infolist():
+            control.checkpoint()
+            mode = info.external_attr >> 16
+            if info.flag_bits & 1:
+                raise ValueError(f"加密压缩包需要口令：{archive}")
+            if stat.S_IFMT(mode) not in {0, stat.S_IFREG, stat.S_IFDIR}:
+                raise ValueError(f"压缩包包含链接或特殊文件：{info.filename}")
+            entries.append((info.filename, info.is_dir()))
+    else:
+        if not handler.seven_zip:
+            raise RuntimeError(f"缺少 7-Zip，无法解压：{archive}")
+        result = subprocess.run(
+            [
+                handler.seven_zip,
+                "l",
+                "-slt",
+                "-ba",
+                "-sccUTF-8",
+                "-p",
+                "--",
+                str(archive),
+            ],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            creationflags=handler._get_creation_flags(),
+        )
+        control.checkpoint()
+        if result.returncode:
+            raise RuntimeError(f"无法读取归档（可能损坏或需要口令）：{archive}")
+        listing = result.stdout.decode("utf-8").replace("\r\n", "\n")
+        for block in listing.split("\n\n"):
+            control.checkpoint()
+            fields = dict(
+                line.split(" = ", 1) for line in block.splitlines() if " = " in line
+            )
+            if "Path" not in fields:
+                continue
+            if (
+                fields.get("Encrypted") == "+"
+                or any(
+                    field in fields
+                    for field in ("Symbolic Link", "Hard Link", "Reparse Point")
+                )
+                or "l" in fields.get("Attributes", "").lower()
+                or fields.get("Mode", "").startswith("l")
+            ):
+                raise ValueError(f"归档包含加密或链接成员：{archive}")
+            entries.append(
+                (
+                    fields["Path"].replace("\\", "/"),
+                    fields.get("Folder") == "+" or "D" in fields.get("Attributes", ""),
+                )
+            )
+    # Windows 临时目录可能使用 8.3 短名，校验基准需与成员路径一样展开。
+    base = workspace.resolve(strict=True)
+    namespace = _Namespace()
+    for name, directory in entries:
+        control.checkpoint()
+        if not handler._is_safe_member(base, name):
+            raise ValueError(f"归档包含越界路径：{name}")
+        namespace.add(Path(*PurePosixPath(name).parts), directory=directory)
+    return entries
+
+
+def open_zip(archive: Path | None) -> zipfile.ZipFile | nullcontext[None]:
+    """ZIP 的清单和选页共用一个打开的文件，其他格式由 7-Zip 处理。"""
+    if archive is not None and archive.suffix.casefold() in {".zip", ".cbz"}:
+        return zipfile.ZipFile(archive)
+    return nullcontext()
+
+
+def extract_7z_samples(
+    handler: ArchiveHandler,
+    samples: tuple[SourcePage, ...],
+    folder: Path,
+    control: TaskControl,
+) -> None:
+    """只向空白快照目录提取校验过的样本，固实归档只启动一次解压。"""
+    archive = samples[0].source
+    if not handler.seven_zip:
+        raise RuntimeError(f"缺少 7-Zip，无法解压：{archive}")
+    control.checkpoint()
+    result = subprocess.run(
+        [
+            handler.seven_zip,
+            "x",
+            "-spd",
+            "-ssc",
+            "-r-",
+            "-p",
+            "-aos",
+            f"-o{folder}",
+            *(f"-i!{page.path}" for page in samples),
+            "--",
+            str(archive),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=handler._get_creation_flags(),
+    )
+    control.checkpoint()
+    if result.returncode:
+        raise RuntimeError(f"无法提取选中的预览图片：{archive}")
+    extracted = {
+        path.relative_to(folder)
+        for path in handler._iter_files(folder, control=control)
+    }
+    if extracted != {page.path for page in samples}:
+        raise ValueError(f"归档内容与预览样本不一致：{archive}")
+
+
 class SourceInventory:
     def __init__(
         self,
@@ -149,74 +273,6 @@ class SourceInventory:
         visit(self.source)
         return tuple(files), tuple(tree)
 
-    def _archive_members(self, archive: Path) -> None:
-        """在提取前检查成员命名，避免大小写不敏感磁盘上先覆盖再发现。"""
-        namespace = _Namespace()
-        if archive.suffix.casefold() in {".zip", ".cbz"}:
-            with zipfile.ZipFile(archive) as stream:
-                entries = []
-                for info in stream.infolist():
-                    self._control.checkpoint()
-                    mode = info.external_attr >> 16
-                    if info.flag_bits & 1:
-                        raise ValueError(f"加密压缩包需要口令：{archive}")
-                    if stat.S_IFMT(mode) not in {0, stat.S_IFREG, stat.S_IFDIR}:
-                        raise ValueError(f"压缩包包含链接或特殊文件：{info.filename}")
-                    entries.append((info.filename, info.is_dir()))
-        else:
-            if not self._handler.seven_zip:
-                raise RuntimeError(f"缺少 7-Zip，无法解压：{archive}")
-            result = subprocess.run(
-                [
-                    self._handler.seven_zip,
-                    "l",
-                    "-slt",
-                    "-ba",
-                    "-sccUTF-8",
-                    "-p",
-                    "--",
-                    str(archive),
-                ],
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                creationflags=self._handler._get_creation_flags(),
-            )
-            self._control.checkpoint()
-            if result.returncode:
-                raise RuntimeError(f"无法读取归档（可能损坏或需要口令）：{archive}")
-            entries = []
-            for block in (
-                result.stdout.decode("utf-8").replace("\r\n", "\n").split("\n\n")
-            ):
-                fields = dict(
-                    line.split(" = ", 1) for line in block.splitlines() if " = " in line
-                )
-                if "Path" not in fields:
-                    continue
-                if (
-                    fields.get("Encrypted") == "+"
-                    or any(
-                        field in fields
-                        for field in ("Symbolic Link", "Hard Link", "Reparse Point")
-                    )
-                    or "l" in fields.get("Attributes", "").lower()
-                    or fields.get("Mode", "").startswith("l")
-                ):
-                    raise ValueError(f"归档包含加密或链接成员：{archive}")
-                entries.append(
-                    (
-                        fields["Path"].replace("\\", "/"),
-                        fields.get("Folder") == "+"
-                        or "D" in fields.get("Attributes", ""),
-                    )
-                )
-        # Windows 临时目录可能使用 8.3 短名，校验基准需与成员路径一样展开。
-        base = self._workspace.resolve(strict=True)
-        for name, directory in entries:
-            if not self._handler._is_safe_member(base, name):
-                raise ValueError(f"归档包含越界路径：{name}")
-            namespace.add(Path(*PurePosixPath(name).parts), directory=directory)
-
     def _scan(self) -> None:
         self._control.checkpoint()
         if self.source.is_dir():
@@ -274,7 +330,10 @@ class SourceInventory:
                     if file != self.source
                     else Path()
                 )
-                self._archive_members(file)
+                with open_zip(file) as stream:
+                    archive_members(
+                        file, self._workspace, self._handler, self._control, stream
+                    )
                 result = self._handler.extract(
                     file,
                     self._workspace,
@@ -321,10 +380,6 @@ class SourceInventory:
         )
         self.ignored = tuple(natsorted(ignored, key=lambda item: item[0].key))
         self.verify()
-
-    def extracted_stamp(self, path: Path) -> SourceStamp:
-        """返回解压时记录的成员指纹；SourcePage.snapshot 标识原归档。"""
-        return self._extracted[path]
 
     def verify(self) -> None:
         self._control.checkpoint()

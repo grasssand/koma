@@ -456,6 +456,8 @@ class UpscalePage(QWidget):
         if event.task_id in self._cancelling:
             return
         window = job.window
+        if job.kind == "load" and event.kind == "progress" and window is not None:
+            window.set_status(event.message)
         if event.kind in {"upscale_preview_started", "upscale_preview"}:
             request = job.request
             payload = event.payload

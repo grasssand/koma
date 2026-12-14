@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import logging
 import os
 import random
 import shutil
@@ -9,14 +10,17 @@ import tempfile
 import threading
 import uuid
 import weakref
+import zipfile
 from collections.abc import Callable
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 
 from natsort import natsorted
 
 from koma.config import GlobalConfig, is_upscale_device
+from koma.core.archive import ArchiveHandler
 from koma.core.file_safety import (
     available_directory,
     move_no_replace,
@@ -36,7 +40,17 @@ from koma.core.upscale.engine import (
 )
 from koma.core.upscale.models import ModelStore, _ensure_plain_path
 from koma.core.upscale.png import open_result_png
-from koma.core.upscale.source import SourceInventory, SourcePage, SourceStamp, stamp
+from koma.core.upscale.source import (
+    SourcePage,
+    SourceStamp,
+    _plain_path,
+    archive_members,
+    extract_7z_samples,
+    open_zip,
+    stamp,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class _Files:
@@ -73,11 +87,12 @@ class _Files:
                 self._lease.__exit__(None, None, None)
 
 
-@dataclass(frozen=True)
+@dataclass
 class PreviewGroup:
     id: str
-    label: str
-    pages: tuple[SourcePage, ...]
+    path: Path
+    archive: bool
+    pages: tuple[SourcePage, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -194,13 +209,50 @@ class PreviewSession:
         self.samples: tuple[SourcePage, ...] = ()
         self.sample_set_id = ""
         self.current: PreviewSnapshot | None = None
-        self.inventory: SourceInventory | None = None
-        self._inventory_files: _Files | None = None
+        self._source: Path | None = None
+        self._images = {ext.casefold() for ext in config.extensions.all_supported_img}
         self._sample_files: _Files | None = None
         self._originals: tuple[PreviewPage, ...] = ()
         self._original_stamps: dict[str, SourceStamp] = {}
         self.publication_roots: tuple[Path, ...] = ()
         self._closed = False
+
+    @cached_property
+    def _handler(self) -> ArchiveHandler:
+        return ArchiveHandler(self.config.extensions)
+
+    def _candidates(
+        self, source: Path, include_archives: bool, control: TaskControl
+    ) -> list[PreviewGroup]:
+        """只读目录项。每个含散图的目录和每个外层归档各占一个抽样名额。"""
+        archives = {ext.casefold() for ext in self.config.extensions.archive}
+        if not source.is_dir():
+            if source.suffix.casefold() not in archives:
+                raise ValueError("输入必须是文件夹或支持的压缩包")
+            return [PreviewGroup(str(source), source, True)]
+        groups = []
+        pending = [source]
+        while pending:
+            control.checkpoint()
+            directory = _plain_path(pending.pop())
+            has_images = False
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    control.checkpoint()
+                    if entry.is_symlink() or entry.is_junction():
+                        raise ValueError(f"路径不能包含链接或 junction：{entry.path}")
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry))
+                    elif entry.is_file(follow_symlinks=False):
+                        suffix = os.path.splitext(entry.name)[1].casefold()
+                        if include_archives and suffix in archives:
+                            groups.append(PreviewGroup(entry.path, Path(entry), True))
+                        elif suffix in self._images:
+                            has_images = True
+            if has_images:
+                key = str(directory.relative_to(source))
+                groups.append(PreviewGroup(key, directory, False))
+        return natsorted(groups, key=lambda group: group.id)
 
     def load(
         self,
@@ -211,53 +263,48 @@ class PreviewSession:
         emit: Callable,
     ) -> OperationResult:
         validate_options(options)
-        if self.inventory is not None:
+        if self._source is not None or self._closed:
             raise RuntimeError("切输入必须建立新的预览会话")
-        self.store._ensure_layout()
+        control.checkpoint()
+        source = _plain_path(source)
         _ensure_plain_path(self.root, directory=True)
-        workspace = self.root / "inventory"
-        workspace.mkdir(parents=True)
-        self._inventory_files = _Files(workspace, self.store)
+        if self.root.resolve().is_relative_to(source.resolve(strict=True)):
+            raise ValueError("预览工作区不能位于来源目录中")
+        self._source = source
         try:
-            self.inventory = SourceInventory(
-                self.config,
-                source,
-                workspace,
-                include_archives=options.include_archives,
-                preserve_whitelist=options.preserve_whitelist,
-                control=control,
-            )
-            grouped: dict[str, list[SourcePage]] = {}
-            for page in self.inventory.pages:
-                key = (
-                    str(page.source)
-                    if page.member is not None
-                    else str(page.relative.parent)
-                )
-                grouped.setdefault(key, []).append(page)
-            self.groups = tuple(
-                PreviewGroup(
-                    key,
-                    key if key != "." else "输入目录",
-                    tuple(natsorted(pages, key=lambda p: p.relative.as_posix())),
-                )
-                for key, pages in natsorted(grouped.items(), key=lambda item: item[0])
-            )
-            if self.groups:
-                self.select_group(self._random.choice(self.groups).id)
-                self._capture(control)
+            emit(TaskEvent(control.task_id, None, "progress", "正在查找预览漫画…"))
+            candidates = self._candidates(source, options.include_archives, control)
+            if not candidates:
+                raise ValueError("输入中没有可预览的图片")
+            self.groups = tuple(candidates)
+            self.store._ensure_layout()
+            while candidates:
+                control.checkpoint()
+                index = self._random.randrange(len(candidates))
+                group = candidates[index]
+                candidates[index] = candidates[-1]
+                candidates.pop()
+                try:
+                    self._load_group(group, control)
+                except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as error:
+                    if not candidates or not group.archive:
+                        raise
+                    self._release_originals()
+                    logger.warning("跳过无法预览的归档 %s：%s", group.path, error)
+                else:
+                    break
             emit(
                 TaskEvent(
                     control.task_id,
                     None,
                     "upscale_sources",
-                    "预览样本已固定；尚未推理",
+                    f"已固定 {group.path.name} 的 {len(self.samples)} 张预览样本",
                     payload={"session_id": self.session_id},
                 )
             )
             return OperationResult(
                 "succeeded",
-                stats={"groups": len(self.groups), "pages": len(self.inventory.pages)},
+                stats={"groups": len(self.groups), "pages": len(group.pages)},
             )
         except Exception:
             self.close()
@@ -269,19 +316,65 @@ class PreviewSession:
             self.current.close()
             self.current = None
 
-    def select_group(self, group_id: str) -> None:
+    def select_group(self, group_id: str, *, control: TaskControl) -> None:
         group = next(group for group in self.groups if group.id == group_id)
-        self.group_id = group.id
+        self._load_group(group, control)
+
+    def _load_group(self, group: PreviewGroup, control: TaskControl) -> None:
+        source = self._source
+        if source is None:
+            raise RuntimeError("尚未枚举来源")
+        control.checkpoint()
+        path = _plain_path(group.path)
+        pages = []
+        before = stamp(path) if group.archive else None
+        with open_zip(path if group.archive else None) as stream:
+            if before is not None:
+                prefix = (
+                    path.parent.relative_to(source) / f"{path.stem}({path.suffix[1:]})"
+                    if path != source
+                    else Path()
+                )
+                self.root.mkdir(parents=True, exist_ok=True)
+                for name, directory in archive_members(
+                    path, self.root, self._handler, control, stream
+                ):
+                    member = Path(name)
+                    if not directory and member.suffix.casefold() in self._images:
+                        pages.append(
+                            SourcePage(path, name, member, prefix / member, before)
+                        )
+            else:
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        control.checkpoint()
+                        if os.path.splitext(entry.name)[
+                            1
+                        ].casefold() in self._images and entry.is_file(
+                            follow_symlinks=False
+                        ):
+                            file = Path(entry)
+                            relative = file.relative_to(source)
+                            pages.append(
+                                SourcePage(file, None, file, relative, stamp(file))
+                            )
+            if not pages:
+                raise ValueError(f"没有可预览的图片：{path}")
+            group.pages = tuple(natsorted(pages, key=lambda p: p.relative.as_posix()))
+            self.group_id = group.id
+            self._sample(group.pages)
+            self._capture(control, stream)
+
+    def _sample(self, pages: tuple[SourcePage, ...]) -> None:
         # 末页常为广告；只有排除后不足封面加三页时才纳入候选。
-        body = group.pages[1:-1] if len(group.pages) > 4 else group.pages[1:]
-        self.samples = (
-            group.pages[0],
-            *self._random.sample(body, min(3, len(body))),
-        )
+        end = len(pages) - 1 if len(pages) > 4 else len(pages)
+        indices = self._random.sample(range(1, end), min(3, end - 1))
+        self.samples = (pages[0], *(pages[i] for i in indices))
         self._new_samples()
 
     def resample(self) -> None:
-        self.select_group(self.group_id)
+        group = next(group for group in self.groups if group.id == self.group_id)
+        self._sample(group.pages)
 
     def replace_page(self, page_id: str, replacement_id: str) -> None:
         group = next(group for group in self.groups if group.id == self.group_id)
@@ -339,32 +432,48 @@ class PreviewSession:
             ),
         )
 
-    def _capture(self, control: TaskControl) -> None:
-        """在后台固定整组原图，排队窗口和各轮推理只读同一份样本。"""
-        if self.inventory is None:
-            raise RuntimeError("尚未枚举来源")
+    def _verify_samples(self, control: TaskControl) -> None:
+        for page in self.samples:
+            control.checkpoint()
+            if stamp(page.source) != page.snapshot:
+                raise RuntimeError(f"预览来源发生变化：{page.source}")
+            if page.member is not None:
+                break  # 一组归档样本共用同一来源指纹。
+        for row in self._originals:
+            if stamp(row.original_path) != self._original_stamps[row.page_id]:
+                raise RuntimeError(f"预览快照发生变化：{row.label}")
+
+    def _capture(self, control: TaskControl, stream: zipfile.ZipFile | None) -> None:
+        """只固定抽中的原图，排队窗口和各轮推理共用同一份样本。"""
+        self._verify_samples(control)
+        folder = self.root / f"samples-{self.sample_set_id}"
+        folder.mkdir(parents=True)
+        self._sample_files = _Files(folder, self.store)
+        if self.samples[0].member is not None and stream is None:
+            extract_7z_samples(self._handler, self.samples, folder, control)
         rows = []
         for page in self.samples:
             control.checkpoint()
             page_id = page.page_id
-            if page.member is not None:
-                original = page.path
-                self._original_stamps[page_id] = self.inventory.extracted_stamp(
-                    original
-                )
+            if page.member is not None and stream is None:
+                original = folder / page.path
             else:
-                if self._sample_files is None:
-                    path = self.root / f"samples-{self.sample_set_id}"
-                    path.mkdir()
-                    self._sample_files = _Files(path, self.store)
-                before = stamp(page.source)
-                if before != page.snapshot:
-                    raise RuntimeError(f"来源已改变：{page.source}")
-                original = self._sample_files.path / f"{page_id}{page.path.suffix}"
-                _copy(page.path, original, control)
-                if stamp(page.source) != before:
-                    raise RuntimeError(f"建立预览快照时来源已改变：{page.source}")
-                self._original_stamps[page_id] = stamp(original)
+                original = folder / f"{page_id}{page.path.suffix}"
+                incoming = (
+                    stream.open(page.member)
+                    if stream is not None and page.member is not None
+                    else page.path.open("rb")
+                )
+                with incoming, original.open("xb") as output:
+                    while block := incoming.read(1024 * 1024):
+                        control.checkpoint()
+                        output.write(block)
+                if (
+                    page.member is None
+                    and original.stat().st_size != page.snapshot.size
+                ):
+                    raise OSError(f"复制预览时来源变化：{page.source}")
+            self._original_stamps[page_id] = stamp(original)
             rows.append(
                 PreviewPage(
                     page_id,
@@ -383,25 +492,26 @@ class PreviewSession:
                     Status.PENDING,
                 )
             )
+        self._verify_samples(control)
         self._originals = tuple(rows)
 
     def _pending_snapshot(
         self, request: PreviewRequest, generation_files: _Files | None = None
     ) -> PreviewSnapshot:
         if (
-            self.inventory is None
+            self._source is None
             or request.sample_set_id != self.sample_set_id
             or not self._originals
         ):
             raise ValueError("当前预览样本尚未就绪")
-        files = (self._inventory_files, self._sample_files, generation_files)
+        files = (self._sample_files, generation_files)
         return PreviewSnapshot(
             uuid.uuid4().hex,
             request.sample_set_id,
             self._originals,
             request.parameters,
             (
-                self.inventory.source,
+                self._source,
                 self.store.root,
                 self.store.cache_root,
                 *self.publication_roots,
@@ -424,17 +534,20 @@ class PreviewSession:
         ):
             return OperationResult("cancelled")
         generation_files = None
-        inventory = self.inventory
         release_registered = False
-        if inventory is None:
-            return OperationResult("failed", (Issue(None, "尚未枚举来源"),))
         try:
-            inventory.verify()
-            if not self._originals:
+            if self._originals:
+                self._verify_samples(control)
+            else:
                 # 重新抽样后首次生成才固定原图，取消时清理未完成的副本。
                 with ExitStack() as rollback:
                     rollback.callback(self._release_originals)
-                    self._capture(control)
+                    first = self.samples[0]
+                    archive = (
+                        _plain_path(first.source) if first.member is not None else None
+                    )
+                    with open_zip(archive) as stream:
+                        self._capture(control, stream)
                     rollback.pop_all()
             folder = self.root / f"generation-{request.generation}-{uuid.uuid4().hex}"
             folder.mkdir()
@@ -628,7 +741,7 @@ class PreviewSession:
                     if index not in indexed_requests:
                         control.checkpoint()
                         finish_page(index)
-            inventory.verify()
+            self._verify_samples(control)
             control.checkpoint()
             if request.sample_set_id != self.sample_set_id or self._closed:
                 return OperationResult("cancelled")
@@ -677,10 +790,13 @@ class PreviewSession:
         self._closed = True
         self._invalidate()
         self._release_originals()
-        if self._inventory_files:
-            self._inventory_files.close()
-            self._inventory_files = None
-        self.inventory = None
+        self._source = None
+        self.groups = ()
+        self.samples = ()
+        try:
+            self.root.rmdir()
+        except OSError:
+            pass
 
 
 def _copy(source: Path, target: Path, control: TaskControl) -> None:
