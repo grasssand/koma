@@ -14,10 +14,10 @@ jobs:
     name: Build on Windows
     runs-on: windows-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
 
     - name: Install 7-Zip
-      shell: powershell
+      shell: pwsh
       run: |
         Write-Host "Copying 7-Zip from GitHub runner environment..."
         $DestDir = "src/koma/resources/7z"
@@ -27,20 +27,26 @@ jobs:
         Write-Host "7-Zip binaries are ready."
 
     - name: Install FFmpeg
-      shell: powershell
+      shell: pwsh
       run: |
         Write-Host "Downloading FFmpeg from GitHub (BtbN)..."
         $Url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
         $Output = "ffmpeg.zip"
-        Invoke-WebRequest -Uri $Url -OutFile $Output
-        Expand-Archive -Path $Output -DestinationPath "ffmpeg_temp" -Force
-        $FFmpegBin = Get-ChildItem -Path "ffmpeg_temp" -Recurse -Filter "ffmpeg.exe" | Select-Object -ExpandProperty DirectoryName -First 1
+        curl.exe --fail --location --retry 3 --retry-delay 2 --connect-timeout 30 --output $Output $Url
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $FFmpegTemp = "ffmpeg_temp"
+        $SevenZip = "C:\Program Files\7-Zip\7z.exe"
+        & $SevenZip x $Output "-o$FFmpegTemp" -y
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $FFmpegBin = Get-ChildItem -Path $FFmpegTemp -Recurse -Filter "ffmpeg.exe" | Select-Object -ExpandProperty DirectoryName -First 1
+        if (-not $FFmpegBin) { throw "ffmpeg.exe was not found in the extracted archive." }
         Write-Host "Found FFmpeg binary at: $FFmpegBin"
         echo "$FFmpegBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8
 
     - name: Install uv
-      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
       with:
+        version: "latest"
         python-version: '3.14'
 
     - name: Install dependencies
@@ -77,17 +83,20 @@ jobs:
 
     - name: Package Application
       id: package
-      shell: powershell
+      shell: pwsh
       run: |
         $Version = $env:GITHUB_REF_NAME
+        $SevenZip = "src/koma/resources/7z/7z.exe"
 
         $ZipLite = "Koma-Windows-x64_$Version.zip"
         Write-Host "Zipping Lite: $ZipLite"
-        Compress-Archive -Path "staging/Lite/*" -DestinationPath "$ZipLite" -Force
+        & $SevenZip a -tzip -mx=1 $ZipLite "$PWD/staging/Lite/Koma.exe"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         $ZipFull = "Koma-Windows-x64-with-FFmpeg_$Version.zip"
         Write-Host "Zipping Full: $ZipFull"
-        Compress-Archive -Path "staging/Full/*" -DestinationPath "$ZipFull" -Force
+        & $SevenZip a -tzip -mx=1 $ZipFull "$PWD/staging/Full/Koma.exe"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_FILES<<EOF"
         Add-Content -Path $env:GITHUB_ENV -Value "$ZipLite"

@@ -20,10 +20,10 @@ htmlcov/
 src/koma/resources/7z/
 
 # Project-specific files
-custom_ads/
-data/
-logs/
-models/
-workflows/
+/custom_ads/
+/data/
+/logs/
+/models/
+/workflows/
 config.toml
 HANDOFF.md
