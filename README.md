@@ -30,7 +30,7 @@ KOMA 是一个专为本地漫画/同人本收藏者设计的整理工具。集�
 - **可视化报告**: 任务结束后生成 CSV 统计报表，详细列出压缩率和体积变化。
 
 #### 5. 🔍 高清放大
-自动识漫画的黑白／彩色页类型，分别使用所选模型进行 2× 或 4× 高清化。
+自动识别漫画的黑白／彩色页类型，分别使用所选模型进行 2× 或 4× 高清化。
 
 - [MangaJaNai](https://github.com/the-database/MangaJaNai/releases/tag/1.0.0): 适合黑白漫画，侧重线条、文字和网点的放大。
 - [IllustrationJaNai v3 denoise](https://github.com/the-database/MangaJaNai/releases/tag/3.0.0): 适合彩色插画和漫画彩页，去噪版侧重减轻噪点与网纹，画面可能更干净，也可能损失细小纹理。
@@ -105,8 +105,9 @@ uv run pyinstaller build.spec
 - **FFmpeg**：图像格式转换核心 (LGPL v2.1+ / GPL v3)。Lite 版不内置 FFmpeg，其它构建须按实际发行包及编解码库核对许可。
 - **7-Zip**：归档解压支持，保留其 LGPL、BSD 条款及 unRAR 限制。
 - **OpenCV & WeChatQRCode**: 二维码识别 (Apache 2.0)
-- **PySide6 / Shiboken6 / Qt 6**：Qt Widgets 界面
-- **MangaJaNaiCLI**：按需下载的独立 GPU 推理程序，采用 GPL v3；[源码及构建脚本](https://github.com/the-database/MangaJaNaiCLI)、[animejanai-inference 源码](https://github.com/the-database/animejanai-inference)。固定版本、运行库来源和许可见程序资源 `upscale/cli-runtime.json`、`upscale/cli-NOTICES.txt` 及 `upscale/mangajanai-cli-GPL-3.0.txt`。
+- **PySide6 / Shiboken6 / Qt 6** 用于构建 Qt Widgets 界面。Koma 按 LGPLv3 使用相应的动态库。详见[源码获取、替换与重新链接说明](./src/koma/resources/licenses/Qt-NOTICES.txt)和[许可原文及组件署名](./src/koma/resources/licenses/THIRD-PARTY-NOTICES.txt)。
+- **[MangaJaNaiCLI](https://github.com/the-database/MangaJaNaiCLI)** & **[animejanai-inference](https://github.com/the-database/animejanai-inference)**：按需下载的独立 GPU 推理程序，采用 GPL v3。固定版本、运行库来源和许可见程序资源 [upscale/cli-runtime.json](./src/koma/resources/upscale/cli-runtime.json)、[upscale/cli-NOTICES.txt](./src/koma/resources/upscale/cli-NOTICES.txt) 及 [upscale/mangajanai-cli-GPL-3.0.txt](./src/koma/resources/upscale/mangajanai-cli-GPL-3.0.txt)。
+- **[realcugan-ncnn-vulkan](https://github.com/nihui/realcugan-ncnn-vulkan)** & **[waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan)** 按需下载的高清放大命令行工具，均采用 [MIT 许可](./src/koma/resources/upscale/ncnn-MIT-LICENSE.txt)（Copyright © 2019 nihui）。
 
 > **免责声明**
 > 本工具仅供个人学习与本地文件整理使用。软件按“原样”提供，不提供任何明示或暗示的保证。在使用本工具处理重要数据前，建议做好备份。
