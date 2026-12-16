@@ -2,7 +2,39 @@
 
 import pytest
 
-from koma.core.results import ConversionResult, Status, conversion_status
+from koma.core.results import (
+    ConversionResult,
+    Status,
+    conversion_status,
+    format_size,
+    format_space_shortage,
+)
+
+
+@pytest.mark.parametrize(
+    ("size_bytes", "expected"),
+    [
+        (0, "0 KB"),
+        (1, "<0.01 KB"),
+        (10, "<0.01 KB"),
+        (11, "0.01 KB"),
+        (1024, "1.00 KB"),
+        (1024**2, "1.00 MB"),
+        (1024**3, "1.00 GB"),
+        (1024**4, "1.00 TB"),
+    ],
+)
+def test_format_size_uses_readable_binary_units(size_bytes, expected):
+    assert format_size(size_bytes) == expected
+
+
+def test_space_shortage_shows_exact_gap_even_when_displayed_totals_round_equal():
+    required = 1_000_000
+    free = required - 1
+
+    assert format_space_shortage(required, free) == (
+        "预计需要 976.56 KB，当前可用 976.56 KB，还差 <0.01 KB"
+    )
 
 
 @pytest.mark.parametrize(
@@ -70,7 +102,7 @@ def test_archive_result_log_preserves_archive_and_full_member_path(source):
     assert [column.strip() for column in str(result).split("|")] == [
         "书.cbz!/章节2/第10页.png",
         "1.00 KB",
-        "512.00 B",
+        "0.50 KB",
         "-50.0%",
         Status.SUCCEEDED.value,
     ]

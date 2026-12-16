@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from koma.config import ExtensionsConfig
 from koma.core.archive import ArchiveHandler
 from koma.core.file_safety import publish_directory_no_replace
+from koma.core.results import format_size, format_space_shortage
 from koma.core.task import Issue, OperationResult, TaskCancelled, TaskControl, TaskEvent
 from koma.core.upscale.catalog import Asset, Model, ResourceFile, catalog, relative_path
 
@@ -750,16 +751,16 @@ class ModelStore:
             if ancestor.parent == ancestor:
                 raise FileNotFoundError(f"模型库目标卷不存在：{self.root}")
             ancestor = ancestor.parent
-        free = shutil.disk_usage(ancestor).free
-        if free < required:
-            raise OSError(
-                f"模型库空间不足：需要约 {required} 字节（含安全余量），"
-                f"可用 {free} 字节；目标 {self.root}"
-            )
-        if shutil.disk_usage(self.staging_root).free < required:
-            raise OSError(
-                f"系统临时目录空间不足：需要约 {required} 字节；{self.staging_root}"
-            )
+        for name, volume, target in (
+            ("模型库", ancestor, self.root),
+            ("系统临时目录", self.staging_root, self.staging_root),
+        ):
+            free = shutil.disk_usage(volume).free
+            if free < required:
+                raise OSError(
+                    f"{name}空间不足（含安全余量），{format_space_shortage(required, free)}"
+                    f"（{target.as_posix()}）"
+                )
 
     def _download(
         self,
@@ -777,6 +778,7 @@ class ModelStore:
             destination.unlink()
         digest = hashlib.sha256()
         received = 0
+        download_size = format_size(asset.size_bytes)
         response = self._open_url(asset.url, 30.0)
         with response, destination.open("xb") as output:
             final_url = response.geturl() if hasattr(response, "geturl") else asset.url
@@ -800,7 +802,7 @@ class ModelStore:
                     control,
                     emit,
                     model,
-                    f"下载 {model.display_name}：{received:,}/{asset.size_bytes:,} 字节",
+                    f"下载 {model.display_name}：{format_size(received)} / {download_size}",
                     received,
                     asset.size_bytes,
                     kind="download",
@@ -810,7 +812,8 @@ class ModelStore:
         control.checkpoint()
         if received != asset.size_bytes:
             raise ValueError(
-                f"模型包大小不符：收到 {received} 字节，预期 {asset.size_bytes} 字节"
+                f"模型包大小不符：预期 {download_size}，"
+                f"还差 {format_size(asset.size_bytes - received)}"
             )
         if digest.hexdigest() != asset.sha256:
             raise ValueError("模型包 SHA-256 校验失败")

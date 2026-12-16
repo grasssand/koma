@@ -25,14 +25,25 @@ def conversion_status(original_size: int, new_size: int) -> Status:
 
 
 def format_size(size_bytes: int | float) -> str:
-    """将字节数格式化为文件结果和汇总日志使用的可读单位。"""
+    """按 1024 进位显示容量，避免把非零的小文件或空间缺口显示为零。"""
     if size_bytes == 0:
-        return "0 B"
-    for unit in ["B", "KB", "MB", "GB"]:
-        if size_bytes < 1024:
-            return f"{size_bytes:.2f} {unit}"
-        size_bytes /= 1024
-    return f"{size_bytes:.2f} TB"
+        return "0 KB"
+    size = size_bytes / 1024
+    if 0 < size < 0.01:
+        return "<0.01 KB"
+    for unit in ("KB", "MB", "GB"):
+        if size < 1024:
+            return f"{size:.2f} {unit}"
+        size /= 1024
+    return f"{size:.2f} TB"
+
+
+def format_space_shortage(required: int | float, free: int) -> str:
+    """按预检使用的总需求计算缺口，避免显示值取整后看似仍有足够空间。"""
+    return (
+        f"预计需要 {format_size(required)}，当前可用 {format_size(free)}，"
+        f"还差 {format_size(required - free)}"
+    )
 
 
 @dataclass

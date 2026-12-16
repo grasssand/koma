@@ -7,6 +7,7 @@ import stat
 from collections.abc import Callable
 from pathlib import Path
 
+from koma.core.results import format_size, format_space_shortage
 from koma.core.task import TaskControl, TaskEvent
 
 _RESERVE = 64 * 1024 * 1024
@@ -37,8 +38,8 @@ def ensure_space(
             control.task_id,
             node_id,
             "log",
-            f"工作空间估算: 新增 {required} 字节，保留 {_RESERVE} 字节，"
-            f"目标卷可用 {free} 字节 ({ancestor})",
+            f"工作空间估算: 新增 {format_size(required)}，保留 {format_size(_RESERVE)}，"
+            f"目标卷可用 {format_size(free)} ({ancestor.as_posix()})",
             payload={
                 "path": str(target),
                 "required": required,
@@ -49,7 +50,12 @@ def ensure_space(
     )
     control.checkpoint()
     if free < total:
-        raise OSError(errno.ENOSPC, "工作空间不足（含 64 MiB 安全余量）", str(target))
+        raise OSError(
+            errno.ENOSPC,
+            f"工作空间不足（含 {format_size(_RESERVE)} 安全余量），"
+            f"{format_space_shortage(total, free)}",
+            target.as_posix(),
+        )
 
 
 def tree_size(root: Path, control: TaskControl) -> int:

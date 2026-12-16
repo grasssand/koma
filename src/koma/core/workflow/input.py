@@ -250,7 +250,7 @@ class InputLoader:
             for entry in manifest
         ):
             self._log(
-                "初始工作空间仅估算已知图片/白名单字节；归档展开大小将在各单元加载时检查"
+                "初始工作空间仅估算已知图片和白名单文件的大小，归档展开大小将在各单元加载时检查"
             )
 
     def _log(self, message: str) -> None:

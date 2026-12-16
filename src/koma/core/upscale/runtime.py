@@ -15,6 +15,7 @@ from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from koma.core.results import format_size
 from koma.core.task import Issue, OperationResult, TaskCancelled, TaskControl, TaskEvent
 from koma.core.upscale.catalog import (
     Asset,
@@ -508,7 +509,10 @@ class CliRuntime:
                     license_source=f"https://github.com/{_CLI_REPO}/tree/{version}",
                 )
                 update = CliUpdate(current.revision, model)
-                message = f"发现新版本：{current.revision} → {model.revision}，下载 {model.download_bytes / 1_000_000:.2f} MB"
+                message = (
+                    f"发现新版本：{current.revision} → {model.revision}，"
+                    f"下载 {format_size(model.download_bytes)}"
+                )
             emit(
                 TaskEvent(
                     control.task_id, None, "runtime_update", message, payload=update

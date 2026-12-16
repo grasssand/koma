@@ -13,6 +13,7 @@ from koma.config import ARCHIVE_OUTPUT_FORMATS, ExtensionsConfig
 from koma.core.archive import ArchiveHandler
 from koma.core.image_matching import normalized_rgb
 from koma.core.image_processor import ImageProcessor
+from koma.core.results import format_space_shortage
 from koma.core.task import TaskCancelled, TaskControl
 
 logger = logging.getLogger(__name__)
@@ -220,8 +221,8 @@ class Scanner:
 
             if free_space < required_space:
                 logger.error(
-                    f"❌ 跳过压缩包 {archive_path.name}: 磁盘空间不足 "
-                    f"(需要 {required_space / 1024 / 1024:.1f}MB, 剩余 {free_space / 1024 / 1024:.1f}MB)"
+                    f"❌ 跳过压缩包 {archive_path.name}: 磁盘空间不足，"
+                    f"{format_space_shortage(required_space, free_space)}"
                 )
                 return None
         except TaskCancelled:
