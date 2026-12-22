@@ -3,6 +3,8 @@
 import io
 import json
 import subprocess
+import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +16,7 @@ from koma.core.results import Status
 from koma.core.task import TaskCancelled, TaskControl
 from koma.core.upscale import devices
 from koma.core.upscale.catalog import catalog
-from koma.core.upscale.cli import CliBackend, CliResult
+from koma.core.upscale.cli import CliBackend, CliResult, running_cli
 from koma.core.upscale.engine import (
     BackendOutput,
     PageRequest,
@@ -40,20 +42,47 @@ class FakeCli:
     def prepare(self, device):
         self.devices.append(device)
 
-    def run(self, inputs, weight, *, device, control):
+    def run(self, inputs, weight, *, directory, device, control):
         self.inputs.append(tuple(inputs))
         self.weights.append(weight)
         self.devices.append(device)
         scale = 4 if weight.name.startswith("4x") else 2
         for index, source in enumerate(inputs):
             control.checkpoint()
-            target = source.with_name(source.stem + "-result.png")
+            target = directory / (source.stem + "-result.png")
             with Image.open(source) as image:
                 image.resize(
                     tuple(value * scale for value in image.size),
                     Image.Resampling.NEAREST,
                 ).save(target)
             yield CliResult(index, target, 1)
+
+
+class FakeProcess:
+    """已启动的小型假进程；保留终止、回收和管道关闭的独立生命周期。"""
+
+    def __init__(self, returncode=0, output=""):
+        self.exitcode = returncode
+        self.returncode = None
+        self.stdout = io.StringIO(output)
+        self.output_length = len(output)
+        self.killed = False
+        self.waited = False
+
+    def poll(self):
+        if self.returncode is None and self.stdout.tell() == self.output_length:
+            self.returncode = self.exitcode
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self):
+        self.waited = True
+        if self.returncode is None:
+            self.returncode = self.exitcode
+        return self.returncode
 
 
 class FakeSession:
@@ -131,13 +160,13 @@ def factory_for(sessions):
     return create
 
 
-def make_engine(model_root, factory, providers=("CPUExecutionProvider",), runner=None):
+def make_engine(model_root, factory, providers=("CPUExecutionProvider",), popen=None):
     return UpscaleEngine(
         model_root,
         session_factory=factory,
         available_providers=providers,
         platform_check=lambda _model: True,
-        run_subprocess=runner if runner is not None else subprocess.run,
+        popen=popen if popen is not None else subprocess.Popen,
     )
 
 
@@ -299,9 +328,9 @@ def test_native_four_x_output_is_checked_against_task_canvas(
             )
         if output == "corrupt":
             path.write_bytes(path.read_bytes()[:-12])
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return FakeProcess()
 
-    engine = make_engine(tmp_path, lambda *_args, **_kwargs: None, runner=runner)
+    engine = make_engine(tmp_path, lambda *_args, **_kwargs: None, popen=runner)
     result = engine.process(
         source, target, model_id="realcugan", scale=4, device="cpu", control=control()
     )
@@ -351,14 +380,14 @@ def test_ncnn_uses_fixed_single_page_arguments_and_no_tta(
     def runner(args, **kwargs):
         commands.append((args, kwargs))
         Path(args[args.index("-o") + 1]).write_bytes(b"output PNG")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return FakeProcess()
 
     engine = UpscaleEngine(
         model_root,
         session_factory=lambda *_args, **_kwargs: None,
         available_providers=("CPUExecutionProvider",),
         platform_check=lambda _model: True,
-        run_subprocess=runner,
+        popen=runner,
         vulkan_device_index=lambda: 0,
     )
     engine.prepare(model_id, scale=scale, device=device, denoise_level=level)
@@ -374,7 +403,8 @@ def test_ncnn_uses_fixed_single_page_arguments_and_no_tta(
     args, kwargs = commands[0]
 
     assert kwargs["shell"] is False
-    assert kwargs["check"] is False
+    assert kwargs["stdout"] is subprocess.PIPE
+    assert kwargs["stderr"] is subprocess.STDOUT
     assert args[args.index("-i") + 1] == str(source.absolute())
     assert args[args.index("-o") + 1] == str(target.absolute())
     assert args[args.index("-m") + 1] == model.model_directory
@@ -391,7 +421,7 @@ def test_ncnn_uses_fixed_single_page_arguments_and_no_tta(
 
 
 class DirectoryProcess:
-    """按读取事件写出小图，记录自然等待时输入/输出目录仍然存在。"""
+    """按读取事件写出小图；终止不再产出，回收时输入/输出必须仍存在。"""
 
     def __init__(
         self,
@@ -409,10 +439,13 @@ class DirectoryProcess:
         self.input = Path(command[command.index("-i") + 1])
         self.output = Path(command[command.index("-o") + 1])
         self.inputs = sorted(self.input.iterdir())
-        self.returncode = returncode
+        self.exitcode = returncode
+        self.returncode = None
         self.waited = False
         self.closed = False
         self.drained = False
+        self.killed = False
+        self.completed = []
         assert self.input.is_dir() and self.output.is_dir()
         assert kwargs["shell"] is False
         assert kwargs["stderr"] is subprocess.STDOUT
@@ -434,6 +467,7 @@ class DirectoryProcess:
                     if index == corrupt:
                         size = (size[0] + 1, size[1])
                     image.resize(size, Image.Resampling.NEAREST).save(target)
+                self.completed.append(index)
                 if on_complete is not None:
                     on_complete(index)
                 yield f"{source} -> {target} done\n"
@@ -446,15 +480,31 @@ class DirectoryProcess:
         return self
 
     def __next__(self):
-        return next(self.lines)
+        if self.killed:
+            raise StopIteration
+        try:
+            return next(self.lines)
+        except StopIteration:
+            self.returncode = self.exitcode
+            raise
 
     def close(self):
         self.closed = True
+        self.lines.close()
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
 
     def wait(self):
         assert self.input.is_dir() and self.output.is_dir()
-        assert self.drained
+        assert self.drained or self.killed
         self.waited = True
+        if self.returncode is None:
+            self.returncode = self.exitcode
         return self.returncode
 
 
@@ -552,8 +602,7 @@ def test_grouped_interleaved_pages_use_actual_models_and_bounded_directory_chunk
         for group in groups
         for result in engine.process_batch(group, device="auto", control=control())
     ]
-    assert len(calls) == 4
-    assert [len(call.inputs) for call in calls] == [4, 2, 4, 2]
+    assert [len(call.inputs) for call in calls] == [6, 6]
     assert all(call.waited and call.closed for call in calls)
     assert [result.result_path for result in results] == [
         request.target_png for group in groups for request in group
@@ -566,10 +615,13 @@ def test_grouped_interleaved_pages_use_actual_models_and_bounded_directory_chunk
 
 
 @pytest.mark.parametrize("action", ["cancel", "close"])
-def test_ncnn_arbitrary_batch_stops_after_current_four_page_chunk(tmp_path, action):
+def test_ncnn_cancel_or_close_stops_current_batch_without_remaining_pages(
+    tmp_path, action
+):
     prepare_native(tmp_path)
-    requests = directory_requests(tmp_path, count=9)
+    requests = directory_requests(tmp_path, count=33)
     calls = []
+    original = [request.source.read_bytes() for request in requests]
     task_control = control()
     engine = UpscaleEngine(
         tmp_path,
@@ -580,15 +632,23 @@ def test_ncnn_arbitrary_batch_stops_after_current_four_page_chunk(tmp_path, acti
     )
     results = engine.process_batch(requests, device="cpu", control=task_control)
     assert next(results).result_path == requests[0].target_png
+    assert calls[0].inputs[0].samefile(requests[0].source)
     if action == "cancel":
         task_control.cancel()
         with pytest.raises(TaskCancelled):
-            next(results)
+            tuple(results)
     results.close()
     assert len(calls) == 1
-    assert len(calls[0].inputs) == 4
-    assert calls[0].waited and calls[0].drained and calls[0].closed
+    assert len(calls[0].inputs) == 32
+    assert (
+        calls[0].input.parent == calls[0].output.parent == requests[0].target_png.parent
+    )
+    assert calls[0].killed and calls[0].waited and calls[0].closed
+    assert not calls[0].drained and calls[0].completed == [0]
+    assert requests[0].target_png.exists()
     assert not any(request.target_png.exists() for request in requests[1:])
+    assert [request.source.read_bytes() for request in requests] == original
+    assert all(request.source.stat().st_nlink == 1 for request in requests)
     assert not calls[0].input.exists() and not calls[0].output.exists()
 
 
@@ -633,9 +693,16 @@ def test_group_requests_reuses_info_and_separates_height_network_scale_and_gray(
 
 
 @pytest.mark.parametrize("model_id", ["realcugan", "waifu2x"])
-def test_ncnn_directory_stream_orders_and_validates_before_yield(tmp_path, model_id):
+@pytest.mark.parametrize("long_path", [False, True])
+def test_ncnn_directory_stream_orders_and_validates_before_yield(
+    tmp_path, model_id, long_path
+):
     prepare_native(tmp_path, model_id)
-    requests = directory_requests(tmp_path, model_id=model_id)
+    source_root = tmp_path
+    if long_path:
+        source_root = tmp_path / ("漫画" * 30) / ("深层" * 30) / ("路径" * 30)
+        source_root.mkdir(parents=True)
+    requests = directory_requests(source_root, model_id=model_id)
     calls = []
     engine = UpscaleEngine(
         tmp_path,
@@ -648,6 +715,8 @@ def test_ncnn_directory_stream_orders_and_validates_before_yield(tmp_path, model
             **kwargs,
         ),
     )
+    if engine.ncnn._directory_path(requests[0].target_png.parent) is None:
+        pytest.skip("当前卷不支持长目录的短文件名")
     results = engine.process_batch(requests, device="auto", control=control())
     first = next(results)
     assert first.result_path == requests[0].target_png
@@ -658,6 +727,51 @@ def test_ncnn_directory_stream_orders_and_validates_before_yield(tmp_path, model
     ]
     assert calls[0].waited and calls[0].closed
     assert not calls[0].input.exists() and not calls[0].output.exists()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_ncnn_long_directory_without_short_names_keeps_results_and_cancellation(
+    tmp_path, monkeypatch, cancel
+):
+    prepare_native(tmp_path)
+    requests = directory_requests(tmp_path)
+    original = [request.source.read_bytes() for request in requests]
+    calls = []
+    processes = []
+
+    def launch(command, **_kwargs):
+        source = Path(command[command.index("-i") + 1])
+        target = Path(command[command.index("-o") + 1])
+        calls.append((source, target))
+        with Image.open(source) as image:
+            image.resize((6, 10)).save(target)
+        process = FakeProcess()
+        processes.append(process)
+        return process
+
+    engine = UpscaleEngine(tmp_path, platform_check=lambda _: True, popen=launch)
+    monkeypatch.setattr(engine.ncnn, "_directory_path", lambda _: None)
+    task_control = control()
+    results = engine.process_batch(requests, device="cpu", control=task_control)
+    first = next(results)
+    assert first.result_path == requests[0].target_png
+    if cancel:
+        task_control.cancel()
+        with pytest.raises(TaskCancelled):
+            tuple(results)
+    else:
+        assert [result.result_path for result in results] == [
+            request.target_png for request in requests[1:]
+        ]
+    results.close()
+    assert len(calls) == (1 if cancel else 3)
+    assert all(process.waited and process.stdout.closed for process in processes)
+    for request in requests[: len(calls)]:
+        with Image.open(request.target_png) as image:
+            assert image.size == (6, 10)
+    assert not any(request.target_png.exists() for request in requests[len(calls) :])
+    assert [request.source.read_bytes() for request in requests] == original
+    assert all(not path.exists() for call in calls for path in call)
 
 
 @pytest.mark.parametrize("gray", [False, True])
@@ -706,14 +820,12 @@ def test_ncnn_directory_retries_cpu_only_for_auto_gpu_rejection(
         calls.append(tuple(command))
         output = Path(command[command.index("-o") + 1])
 
-        class Rejected:
-            stdout = io.StringIO("invalid gpu device\n")
-
+        class Rejected(FakeProcess):
             def wait(self):
                 assert output.is_dir()
-                return -1
+                return super().wait()
 
-        return Rejected()
+        return Rejected(-1, "invalid gpu device\n")
 
     engine = UpscaleEngine(
         tmp_path,
@@ -744,12 +856,13 @@ def test_ncnn_directory_retries_cpu_only_for_auto_gpu_rejection(
 @pytest.mark.parametrize(
     "failure", ["cancel", "close", "bad_png", "source_changed", "exit"]
 )
-def test_ncnn_directory_failure_drains_before_cleanup_without_unchecked_outputs(
+def test_ncnn_directory_failure_reaps_before_cleanup_without_unchecked_outputs(
     tmp_path,
     failure,
 ):
     prepare_native(tmp_path)
     requests = directory_requests(tmp_path)
+    original = [request.source.read_bytes() for request in requests]
     task_control = control()
     calls = []
 
@@ -791,10 +904,15 @@ def test_ncnn_directory_failure_drains_before_cleanup_without_unchecked_outputs(
                 next(results)
     finally:
         results.close()
-    assert calls[0].drained and calls[0].waited and calls[0].closed
+    assert calls[0].waited and calls[0].closed
+    assert calls[0].killed is (failure != "exit")
+    assert calls[0].drained is (failure == "exit")
     assert requests[0].target_png.exists()
     assert requests[1].target_png.exists() is (failure == "exit")
     assert requests[2].target_png.exists() is (failure == "exit")
+    if failure != "source_changed":
+        assert [request.source.read_bytes() for request in requests] == original
+    assert all(request.source.stat().st_nlink == 1 for request in requests)
     assert not calls[0].input.exists() and not calls[0].output.exists()
 
 
@@ -815,9 +933,9 @@ def test_ncnn_directory_existing_target_rejected_before_launch(tmp_path):
     assert not requests[0].target_png.exists()
 
 
-def test_janai_arbitrary_batch_keeps_cli_calls_bounded_to_four(tmp_path, physical_gpus):
+def test_janai_splits_requests_at_cli_batch_limit(tmp_path, physical_gpus):
     prepare_model(tmp_path, "mangajanai", 2)
-    requests = directory_requests(tmp_path, count=9, model_id="mangajanai")
+    requests = directory_requests(tmp_path, count=33, model_id="mangajanai")
     cli = FakeCli()
     engine = UpscaleEngine(
         tmp_path, cli_backend=cli, platform_check=lambda _model: True
@@ -832,7 +950,7 @@ def test_janai_arbitrary_batch_keeps_cli_calls_bounded_to_four(tmp_path, physica
     assert [result.result_path for result in results] == [
         request.target_png for request in requests
     ]
-    assert len(cli.weights) == 3
+    assert [len(batch) for batch in cli.inputs] == [32, 1]
 
 
 @pytest.mark.parametrize(
@@ -969,6 +1087,7 @@ def test_cli_reuses_owned_snapshot_without_decode_or_copy(
         2,
         info=decode_page(source).info,
         source_stamp=stamp(source),
+        owned_source=True,
     )
     backend = FakeCli()
     engine = UpscaleEngine(
@@ -987,11 +1106,12 @@ def test_cli_reuses_owned_snapshot_without_decode_or_copy(
     assert backend.inputs == [(source,)]
 
 
-def test_cli_copies_owned_snapshots_when_batch_stems_duplicate(
-    tmp_path, monkeypatch, physical_gpus
+@pytest.mark.parametrize("fallback", [False, True])
+def test_cli_stages_same_named_pages_only_for_current_batch(
+    tmp_path, monkeypatch, physical_gpus, fallback
 ):
     prepare_model(tmp_path, "mangajanai", 2)
-    sources = (tmp_path / "left" / "page.png", tmp_path / "right" / "page.png")
+    sources = tuple(tmp_path / name / "page.png" for name in ("left", "right", "loose"))
     requests = []
     for index, source in enumerate(sources):
         source.parent.mkdir()
@@ -1004,9 +1124,27 @@ def test_cli_copies_owned_snapshots_when_batch_stems_duplicate(
                 2,
                 info=decode_page(source).info,
                 source_stamp=stamp(source),
+                owned_source=index < 2,
             )
         )
-    backend = FakeCli()
+
+    class InspectCli(FakeCli):
+        def run(self, inputs, weight, **kwargs):
+            assert inputs[0] == sources[0]
+            assert len({path.stem for path in inputs}) == len(inputs)
+            for staging, source in zip(inputs[1:], sources[1:], strict=True):
+                assert staging != source and staging.read_bytes() == source.read_bytes()
+                assert staging.samefile(source) is not fallback
+            yield from super().run(inputs, weight, **kwargs)
+
+    if fallback:
+        import errno
+
+        def cross_volume(*args, **kwargs):
+            raise OSError(errno.EXDEV, "cross-device link")
+
+        monkeypatch.setattr("koma.core.upscale.engine.os.link", cross_volume)
+    backend = InspectCli()
     engine = UpscaleEngine(
         tmp_path, cli_backend=backend, platform_check=lambda _model: True
     )
@@ -1022,16 +1160,17 @@ def test_cli_copies_owned_snapshots_when_batch_stems_duplicate(
     )
 
     assert all(result.status == Status.SUCCEEDED for result in results)
-    staged = backend.inputs[0]
-    assert len(staged) == 2
-    assert all(path not in sources for path in staged)
-    assert len({path.stem for path in staged}) == 2
+    assert all(not path.exists() for path in backend.inputs[0][1:])
+    for index, request in enumerate(requests):
+        with Image.open(request.target_png) as output:
+            assert output.getpixel((0, 0)) == (20 + index, 40, 60)
+        assert request.source.stat().st_nlink == 1
 
 
 @pytest.mark.parametrize(
-    "failure", ["cancel", "error", "wrong_canvas", "late_error", "exit"]
+    "failure", ["cancel", "close", "error", "wrong_canvas", "late_error", "exit"]
 )
-def test_cli_waits_for_batch_and_never_publishes_unconsumed_pages(
+def test_cli_reaps_before_cleanup_and_never_publishes_unconsumed_pages(
     tmp_path, monkeypatch, physical_gpus, failure
 ):
     prepare_model(tmp_path, "mangajanai", 2)
@@ -1040,13 +1179,16 @@ def test_cli_waits_for_batch_and_never_publishes_unconsumed_pages(
         Image.new("RGB", (3, 5), (20, 40, 60)).save(source)
     executable = tmp_path / "mangajanai.exe"
     executable.write_bytes(b"test program")
-    waited = []
+    processes = []
+    original = [source.read_bytes() for source in sources]
     task_control = control()
 
-    class Process:
+    class Process(FakeProcess):
         def __init__(self, command, **_kwargs):
             output = Path(command[command.index("-o") + 1])
             inputs = [Path(value) for value in command[2 : command.index("-o")]]
+            assert output.parent == tmp_path
+            assert all(path.is_relative_to(tmp_path) for path in inputs)
             lines = []
             for index, source in enumerate(inputs):
                 target = output / (source.stem + ".png")
@@ -1059,13 +1201,15 @@ def test_cli_waits_for_batch_and_never_publishes_unconsumed_pages(
                     lines.append(f"save image: {target}\n")
             if failure == "late_error":
                 lines.append("ERROR GPU backend failed after encoding\n")
-            self.stdout = io.StringIO("".join(lines))
+            super().__init__(1 if failure == "exit" else 0, "".join(lines))
             self.output = output
+            self.inputs = inputs
+            processes.append(self)
 
         def wait(self):
             assert self.output.is_dir()
-            waited.append(True)
-            return 1 if failure == "exit" else 0
+            assert all(path.exists() for path in self.inputs)
+            return super().wait()
 
     monkeypatch.setattr(
         "koma.core.upscale.cli.directml_cli_device_id", lambda _device: 123
@@ -1098,6 +1242,8 @@ def test_cli_waits_for_batch_and_never_publishes_unconsumed_pages(
                 task_control.cancel()
                 with pytest.raises(TaskCancelled):
                     next(results)
+            elif failure == "close":
+                results.close()
             elif failure in {"late_error", "exit"}:
                 assert next(results).status == Status.SUCCEEDED
                 with pytest.raises(RuntimeError, match="MangaJaNaiCLI"):
@@ -1106,10 +1252,15 @@ def test_cli_waits_for_batch_and_never_publishes_unconsumed_pages(
                 assert next(results).status == Status.FAILED
     finally:
         results.close()
-    assert waited
+    (process,) = processes
+    assert process.waited and process.stdout.closed
+    assert process.killed is (failure in {"cancel", "close", "wrong_canvas"})
     assert requests[1].target_png.exists() is (failure in {"late_error", "exit"})
     assert requests[0].target_png.exists() is (failure != "wrong_canvas")
-    assert all(source.exists() for source in sources)
+    assert [source.read_bytes() for source in sources] == original
+    assert all(source.stat().st_nlink == 1 for source in sources)
+    assert not process.output.exists()
+    assert all(not path.exists() for path in process.inputs)
 
 
 def test_waifu_cpu_crash_reports_exit_code_without_publishing(tmp_path):
@@ -1121,9 +1272,9 @@ def test_waifu_cpu_crash_reports_exit_code_without_publishing(tmp_path):
     def runner(args, **kwargs):
         devices_used.append(args[args.index("-g") + 1])
         Path(args[args.index("-o") + 1]).write_bytes(b"partial PNG")
-        return SimpleNamespace(returncode=3221225477, stdout="", stderr="")
+        return FakeProcess(3221225477)
 
-    engine = make_engine(tmp_path, None, runner=runner)
+    engine = make_engine(tmp_path, None, popen=runner)
     result = engine.process(
         request.source,
         request.target_png,
@@ -1219,12 +1370,12 @@ def test_native_auto_without_gpu_uses_cpu(tmp_path, model_id):
     def runner(args, **kwargs):
         calls.append(args)
         Path(args[args.index("-o") + 1]).write_bytes(b"PNG fixture")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return FakeProcess()
 
     engine = UpscaleEngine(
         tmp_path,
         platform_check=lambda _model: True,
-        run_subprocess=runner,
+        popen=runner,
         vulkan_device_index=lambda: None,
     )
     provider = engine.upscale_ncnn(
@@ -1239,7 +1390,17 @@ def test_native_auto_without_gpu_uses_cpu(tmp_path, model_id):
     assert [args[args.index("-g") + 1] for args in calls] == ["-1"]
 
 
-def test_native_gpu_failure_is_not_retried_on_cpu(tmp_path):
+@pytest.mark.parametrize(
+    ("returncode", "diagnostic", "message"),
+    [
+        (1, "Vulkan out of memory", "Vulkan out of memory"),
+        (1, "x" * 8192 + "last diagnostic", "last diagnostic"),
+        (0, "", "没有写出结果 PNG"),
+    ],
+)
+def test_native_failure_is_not_retried_on_cpu(
+    tmp_path, returncode, diagnostic, message
+):
     model = catalog()["realcugan"]
     folder = tmp_path / model.id
     (folder / model.model_directory).mkdir(parents=True)
@@ -1248,15 +1409,15 @@ def test_native_gpu_failure_is_not_retried_on_cpu(tmp_path):
 
     def runner(args, **kwargs):
         calls.append(args)
-        return SimpleNamespace(returncode=1, stdout="", stderr="Vulkan out of memory")
+        return FakeProcess(returncode, diagnostic)
 
     engine = UpscaleEngine(
         tmp_path,
         platform_check=lambda _model: True,
-        run_subprocess=runner,
+        popen=runner,
         vulkan_device_index=lambda: 0,
     )
-    with pytest.raises(RuntimeError, match="Vulkan out of memory"):
+    with pytest.raises(RuntimeError, match=message) as raised:
         engine.upscale_ncnn(
             tmp_path / "in.png",
             tmp_path / "out.png",
@@ -1265,6 +1426,8 @@ def test_native_gpu_failure_is_not_retried_on_cpu(tmp_path):
             device="auto",
             control=control(),
         )
+    assert len(str(raised.value)) <= 1300
+    assert not (tmp_path / "out.png").exists()
     assert len(calls) == 1
     assert calls[0][calls[0].index("-g") + 1] == "0"
 
@@ -1330,16 +1493,14 @@ def test_native_auto_retries_cpu_on_gpu_rejection(tmp_path, model_id):
     def runner(args, **kwargs):
         calls.append(tuple(args))
         if args[args.index("-g") + 1] == "0":
-            return SimpleNamespace(
-                returncode=-1, stdout="", stderr="invalid gpu device\n"
-            )
+            return FakeProcess(-1, "invalid gpu device\n")
         Path(args[args.index("-o") + 1]).write_bytes(b"PNG fixture")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return FakeProcess()
 
     engine = UpscaleEngine(
         tmp_path,
         platform_check=lambda _model: True,
-        run_subprocess=runner,
+        popen=runner,
         vulkan_device_index=lambda: 0,
     )
     provider = engine.upscale_ncnn(
@@ -1386,13 +1547,13 @@ def test_manual_gpu_maps_same_hardware_to_different_backend_indices(
     def runner(args, **_kwargs):
         commands.append(tuple(args))
         Image.new("RGB", (16, 16)).save(args[args.index("-o") + 1])
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return FakeProcess()
 
     engine = UpscaleEngine(
         tmp_path,
         cli_backend=backend,
         platform_check=lambda _model: True,
-        run_subprocess=runner,
+        popen=runner,
         vulkan_device_index=lambda: None,
     )
     engine.prepare("mangajanai", scale=2, device=selected.id)
@@ -1475,7 +1636,7 @@ def test_manual_gpu_unavailable_never_uses_another_device(
         session_factory=lambda *args, **kwargs: sessions.append(args),
         available_providers=("CPUExecutionProvider",),
         platform_check=lambda _model: True,
-        run_subprocess=lambda *args, **kwargs: commands.append(args),
+        popen=lambda *args, **kwargs: commands.append(args),
         vulkan_device_index=lambda: 0,
         cli_backend=backend,
     )
@@ -1522,9 +1683,9 @@ def test_manual_native_gpu_failure_is_not_retried_on_cpu(
 
     def runner(args, **_kwargs):
         calls.append(tuple(args))
-        return SimpleNamespace(returncode=1, stdout="", stderr=error)
+        return FakeProcess(1, error)
 
-    engine = make_engine(tmp_path, None, runner=runner)
+    engine = make_engine(tmp_path, None, popen=runner)
     with pytest.raises(RuntimeError, match=error.strip()):
         engine.upscale_ncnn(
             tmp_path / "in.png",
@@ -1549,9 +1710,9 @@ def test_auto_native_uses_actual_gpu_index_after_non_gpu_icd(tmp_path, monkeypat
     def runner(args, **_kwargs):
         commands.append(tuple(args))
         Image.new("RGB", (2, 2)).save(args[args.index("-o") + 1])
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return FakeProcess()
 
-    engine = make_engine(tmp_path, None, runner=runner)
+    engine = make_engine(tmp_path, None, popen=runner)
     provider = engine.upscale_ncnn(
         tmp_path / "in.png",
         tmp_path / "out.png",
@@ -1751,7 +1912,7 @@ def test_cancelling_after_alpha_resize_never_writes_png(tmp_path, monkeypatch):
     assert source.read_bytes() == original
 
 
-def test_native_cancellation_waits_for_page_and_never_publishes_final_png(tmp_path):
+def test_native_cancellation_during_launch_reaps_before_removing_page_scratch(tmp_path):
     model = catalog()["realcugan"]
     folder = tmp_path / model.id
     (folder / model.model_directory).mkdir(parents=True)
@@ -1762,16 +1923,31 @@ def test_native_cancellation_waits_for_page_and_never_publishes_final_png(tmp_pa
     task_control = control()
     calls = []
 
+    class Process(FakeProcess):
+        def poll(self):
+            return self.returncode
+
+        def wait(self):
+            assert normalized.is_file() and partial.is_file()
+            return super().wait()
+
+    normalized = partial = None
+    original = source.read_bytes()
+
     def runner(args, **kwargs):
-        calls.append(args)
-        Image.new("RGB", (14, 22), (20, 40, 60)).save(args[args.index("-o") + 1])
+        nonlocal normalized, partial
+        normalized = Path(args[args.index("-i") + 1])
+        partial = Path(args[args.index("-o") + 1])
+        partial.write_bytes(b"unfinished PNG")
+        process = Process()
+        calls.append(process)
         task_control.cancel()
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return process
 
     engine = UpscaleEngine(
         tmp_path,
         platform_check=lambda _model: True,
-        run_subprocess=runner,
+        popen=runner,
         vulkan_device_index=lambda: 0,
     )
     with pytest.raises(TaskCancelled):
@@ -1783,10 +1959,75 @@ def test_native_cancellation_waits_for_page_and_never_publishes_final_png(tmp_pa
             device="auto",
             control=task_control,
         )
-    assert len(calls) == 1
+    (process,) = calls
+    assert process.killed and process.waited and process.stdout.closed
+    assert not normalized.exists() and not partial.exists()
     assert not target.exists()
-    with Image.open(source) as original:
-        assert original.size == (7, 11)
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("during_launch", [False, True])
+def test_running_cli_cancel_terminates_silent_child_even_before_registration(
+    tmp_path, during_launch
+):
+    task_control = control()
+    launch_ready = threading.Event()
+    release_launch = threading.Event()
+    read_ready = threading.Event()
+    processes, errors = [], []
+
+    def popen(command, **kwargs):
+        process = subprocess.Popen(command, **kwargs)
+        processes.append(process)
+        launch_ready.set()
+        # Popen 已创建进程，但尚未返回给 running_cli，取消钩子还未注册。
+        if during_launch and not release_launch.wait(3):
+            raise TimeoutError("未收到返回 Popen 的握手")
+        return process
+
+    def consume():
+        try:
+            with running_cli(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=tmp_path,
+                control=task_control,
+                popen=popen,
+            ) as process:
+                read_ready.set()
+                assert process.stdout is not None
+                assert process.stdout.read() == ""
+                task_control.checkpoint()
+        except BaseException as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=consume, daemon=True)
+    cancelling = threading.Thread(target=task_control.cancel, daemon=True)
+    worker.start()
+    try:
+        assert launch_ready.wait(3)
+        if not during_launch:
+            assert read_ready.wait(3)
+        assert processes[0].poll() is None
+        cancelling.start()
+        cancelling.join(3)
+        assert not cancelling.is_alive()  # 取消调用方不等待推理进程退出。
+        release_launch.set()
+        worker.join(3)
+        assert not worker.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], TaskCancelled)
+        assert read_ready.is_set() is (not during_launch)
+        assert processes[0].poll() is not None
+        assert processes[0].stdout.closed
+    finally:
+        release_launch.set()
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=3)
+        worker.join(3)
+        if cancelling.ident is not None:
+            cancelling.join(3)
+        assert not worker.is_alive() and not cancelling.is_alive()
 
 
 @pytest.mark.parametrize("existing", [False, True])

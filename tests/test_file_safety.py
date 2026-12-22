@@ -10,6 +10,7 @@ from koma.core.file_safety import (
     output_directory,
     output_name,
     probe_directory_publication,
+    publish_staged_contents,
     validate_prefix,
 )
 
@@ -148,6 +149,24 @@ def test_available_directory_propagates_invalid_parent_without_creating_output(
         available_directory(parent / "output", create=True)
     assert parent.read_bytes() == b"retained"
     assert set(tmp_path.iterdir()) == {parent}
+
+
+def test_publish_collision_restores_files_and_directories(tmp_path):
+    staged = tmp_path / "暂存"
+    (staged / "2").mkdir(parents=True)
+    (staged / "1.png").write_bytes(b"page")
+    (staged / "2/3.png").write_bytes(b"nested")
+    (staged / "10.png").write_bytes(b"new")
+    (tmp_path / "10.png").write_bytes(b"user")
+
+    with pytest.raises(FileExistsError):
+        publish_staged_contents(staged, tmp_path, check_owned=lambda: None)
+
+    assert {p.name for p in tmp_path.iterdir()} == {"暂存", "10.png"}
+    assert (tmp_path / "10.png").read_bytes() == b"user"
+    assert (staged / "1.png").read_bytes() == b"page"
+    assert (staged / "2/3.png").read_bytes() == b"nested"
+    assert (staged / "10.png").read_bytes() == b"new"
 
 
 def test_directory_publication_probe_accepts_windows_existing_target_denial(

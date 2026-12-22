@@ -1,6 +1,7 @@
 """JaNai GPU 调用固定 CLI；CPU ORT 与 NCNN 保留独立的安全页面入口。"""
 
 import contextlib
+import ctypes
 import os
 import subprocess
 import tempfile
@@ -24,10 +25,12 @@ from koma.core.results import Status
 from koma.core.task import TaskCancelled, TaskControl
 from koma.core.upscale.catalog import Model, Weight, catalog
 from koma.core.upscale.cli import (
+    CLI_BATCH_SIZE,
     CliBackend,
     CliResult,
     copy_png_metadata,
     native_path,
+    running_cli,
 )
 from koma.core.upscale.devices import gpu_devices, selected_device
 from koma.core.upscale.models import _ensure_plain_path
@@ -82,9 +85,17 @@ class PageRequest:
     scale: int
     network: str = ""
     info: PageInfo | None = None
-    # 仅由调用方自有的稳定快照填写；普通来源保持 None。
+    # 判型时的文件身份与路径所有权分开，只有独占副本可直接交给 CLI。
     source_stamp: SourceStamp | None = None
     denoise_level: int = -1
+    owned_source: bool = False
+
+    def batch_key(self) -> tuple[bool, str, int, str, str]:
+        assert self.info is not None
+        weight = catalog()[self.model_id].weight(
+            self.scale, self.info.input_size[1], self.network, self.denoise_level
+        )
+        return self.info.grayscale, self.model_id, self.scale, self.network, weight.id
 
 
 _CLI_INPUT_SUFFIXES = frozenset(
@@ -102,18 +113,7 @@ def group_page_requests(
         if info is None:
             info = decode_page(request.source).info
             request = replace(request, info=info)
-        model = catalog()[request.model_id]
-        weight = model.weight(
-            request.scale, info.input_size[1], request.network, request.denoise_level
-        )
-        key = (
-            info.grayscale,
-            request.model_id,
-            request.scale,
-            request.network,
-            weight.id,
-        )
-        groups.setdefault(key, []).append(request)
+        groups.setdefault(request.batch_key(), []).append(request)
     return tuple(tuple(group) for group in groups.values())
 
 
@@ -576,14 +576,12 @@ class NcnnBackend:
         model_root: Path,
         *,
         platform_check: Callable[[Model], bool] | None = None,
-        run_subprocess: Callable = subprocess.run,
         vulkan_device_index: Callable[[], int | None] = _default_vulkan_index,
         popen: Callable = subprocess.Popen,
     ) -> None:
         self.model_root = Path(model_root).absolute()
         self.popen = popen
         self.vulkan_device_index = vulkan_device_index
-        self.run_subprocess = run_subprocess
         self.platform_check = platform_check or (
             lambda model: model.supports_platform()
         )
@@ -662,100 +660,123 @@ class NcnnBackend:
         )
         control.checkpoint()
         while True:
+            detail = ""
             try:
-                result = self.run_subprocess(
-                    command,
-                    shell=False,
-                    cwd=package_root,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
+                with running_cli(
+                    command, cwd=package_root, control=control, popen=self.popen
+                ) as process:
+                    assert process.stdout is not None
+                    # 按固定大小读取，诊断只保留尾部；无换行或无输出也可取消。
+                    while chunk := process.stdout.read(4096):
+                        control.checkpoint()
+                        detail = (detail + chunk)[-1200:]
+                    returncode = process.wait()
+                    control.checkpoint()
             except OSError as error:
                 raise RuntimeError(f"无法启动固定 NCNN 运行组件：{error}") from error
-            control.checkpoint()
+            detail = detail.strip()
             # 显式 GPU 编号阻止上游在无兼容设备时自行进入不安全的 CPU 分支。
-            rejected_gpu = result.returncode != 0 and (
-                result.stderr or ""
-            ).strip().endswith("invalid gpu device")
+            rejected_gpu = returncode != 0 and detail.endswith("invalid gpu device")
             if device == "auto" and gpu_index >= 0 and rejected_gpu:
                 gpu_index = self._device(model, "cpu")
                 command[command.index("-g") + 1] = str(gpu_index)
                 continue
             break
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip()[-1200:]
+        if returncode != 0:
             raise RuntimeError(
-                f"{model.display_name} NCNN 退出码 {result.returncode}：{detail}"
+                f"{model.display_name} NCNN 退出码 {returncode}：{detail}"
             )
         if not Path(target_png).is_file() or Path(target_png).stat().st_size == 0:
             raise RuntimeError(f"{model.display_name} NCNN 没有写出结果 PNG")
         return "NCNN Vulkan" if gpu_index >= 0 else "NCNN CPU"
+
+    @staticmethod
+    def _directory_path(path: Path) -> Path | None:
+        """NCNN 拼接成员时使用斜杠，不能传入禁用斜杠转换的长路径前缀。"""
+        value = native_path(path)
+        if not value.startswith("\\\\?\\"):
+            return Path(value)
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(value, buffer, len(buffer))
+        if not 0 < length < len(buffer):
+            return None
+        value = buffer.value
+        value = (
+            "\\\\" + value[8:]
+            if value.startswith("\\\\?\\UNC\\")
+            else value.removeprefix("\\\\?\\")
+        )
+        return Path(value) if len(value) < 240 else None
 
     def run_directory(
         self,
         inputs: tuple[Path, ...],
         model: Model,
         *,
+        directory: Path,
         scale: int,
         device: str,
         control: TaskControl,
         denoise_level: int = -1,
     ) -> Iterator[CliResult]:
-        """只从完成行释放页面；取消/关闭先排空管道并等待自然退出。"""
-        with tempfile.TemporaryDirectory(prefix="koma-ncnn-output-") as directory:
-            output = Path(directory)
+        """逐页释放结果；取消或停止消费时终止当前子进程，不再处理剩余页。"""
+        with tempfile.TemporaryDirectory(
+            prefix="koma-ncnn-output-", dir=directory
+        ) as folder:
+            output = Path(folder)
+            incoming = self._directory_path(inputs[0].parent)
+            outgoing = self._directory_path(output)
+            if incoming is None or outgoing is None:
+                # 卷未启用短文件名时逐页调用；临时结果仍在原工作区，不另复制来源。
+                for index, source in enumerate(inputs):
+                    control.checkpoint()
+                    started = time.monotonic()
+                    target = output / source.name
+                    self.process(
+                        source,
+                        target,
+                        model,
+                        scale=scale,
+                        device=device,
+                        control=control,
+                        denoise_level=denoise_level,
+                    )
+                    yield CliResult(
+                        index, target, round((time.monotonic() - started) * 1000)
+                    )
+                return
             command, package_root, gpu_index = self._command(
-                inputs[0].parent, output, model, scale, device, denoise_level
+                incoming, outgoing, model, scale, device, denoise_level
             )
             command.append("-v")
             expected = {
-                os.path.normcase(native_path(output / path.name)): index
+                os.path.normcase(native_path(outgoing / path.name)): index
                 for index, path in enumerate(inputs)
             }
             while True:
                 control.checkpoint()
-                try:
-                    process = self.popen(
-                        command,
-                        shell=False,
-                        cwd=package_root,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        bufsize=1,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                except OSError as error:
-                    raise RuntimeError(
-                        f"无法启动固定 NCNN 运行组件：{error}"
-                    ) from error
-                pending: dict[int, CliResult] = {}
-                completed: set[int] = set()
-                cursor = 0
-                tail: deque[str] = deque(maxlen=20)
-                last_completed = time.monotonic()
-                stream = process.stdout
-                assert stream is not None
-                waited = False
-                try:
-                    for raw in stream:
+                with running_cli(
+                    command, cwd=package_root, control=control, popen=self.popen
+                ) as process:
+                    pending: dict[int, CliResult] = {}
+                    completed: set[int] = set()
+                    cursor = 0
+                    tail: deque[str] = deque(maxlen=20)
+                    last_completed = time.monotonic()
+                    assert process.stdout is not None
+                    for raw in process.stdout:
+                        control.checkpoint()
                         line = raw.strip()
                         tail.append(line)
-                        control.checkpoint()
                         if line.endswith(" done") and " -> " in line:
                             source_text, target_text = line[:-5].rsplit(" -> ", 1)
                             key = os.path.normcase(native_path(Path(target_text)))
                             index = expected.get(key)
                             if index is None or os.path.normcase(
                                 native_path(Path(source_text))
-                            ) != os.path.normcase(native_path(inputs[index])):
+                            ) != os.path.normcase(
+                                native_path(incoming / inputs[index].name)
+                            ):
                                 raise RuntimeError(f"NCNN 写出了未请求的文件：{line}")
                             if index in completed:
                                 raise RuntimeError(f"NCNN 重复完成页面：{line}")
@@ -768,19 +789,11 @@ class NcnnBackend:
                             )
                             last_completed = now
                         while cursor in pending:
+                            control.checkpoint()
                             yield pending.pop(cursor)
                             cursor += 1
                     returncode = process.wait()
-                    waited = True
                     control.checkpoint()
-                finally:
-                    try:
-                        for _raw in stream:
-                            pass
-                    finally:
-                        stream.close()
-                        if not waited:
-                            process.wait()
                 detail = "；".join(tail)[-1200:]
                 rejected_gpu = returncode != 0 and detail.endswith("invalid gpu device")
                 if (
@@ -800,6 +813,7 @@ class NcnnBackend:
                     raise RuntimeError(
                         f"{model.display_name} NCNN 没有完成请求的 PNG：{detail}"
                     )
+                control.checkpoint()
                 return
 
     def _device(self, model: Model, device: str) -> int:
@@ -829,7 +843,6 @@ class UpscaleEngine:
         session_factory: Callable | None = None,
         available_providers: tuple[str, ...] | None = None,
         platform_check: Callable[[Model], bool] | None = None,
-        run_subprocess: Callable = subprocess.run,
         vulkan_device_index: Callable[[], int | None] = _default_vulkan_index,
         cli_backend: CliBackend | None = None,
         popen: Callable = subprocess.Popen,
@@ -844,7 +857,6 @@ class UpscaleEngine:
         self.ncnn = NcnnBackend(
             self.models_root,
             vulkan_device_index=vulkan_device_index,
-            run_subprocess=run_subprocess,
             platform_check=platform_check,
             popen=popen,
         )
@@ -964,7 +976,7 @@ class UpscaleEngine:
         device: str,
         control: TaskControl,
     ) -> Iterator[PageResult]:
-        """按传入顺序返回结果；同权重 CLI 每次至多四页，限制安全取消等待。"""
+        """按传入顺序返回结果，同权重的 CLI 请求按批次上限拆分。"""
         if not requests:
             return
         requests = tuple(
@@ -1025,7 +1037,8 @@ class UpscaleEngine:
                 request.denoise_level,
             )
             end = index + 1
-            while end < len(requests):
+            limit = min(len(requests), index + CLI_BATCH_SIZE)
+            while end < limit:
                 other = requests[end]
                 if (other.model_id, other.scale, other.network) != (
                     request.model_id,
@@ -1045,29 +1058,29 @@ class UpscaleEngine:
                 ):
                     break
                 end += 1
-            for start in range(index, end, 4):
-                control.checkpoint()
-                yield from self._process_cli(
-                    requests[start : min(start + 4, end)],
-                    model,
-                    weight,
-                    selected,
-                    control,
-                    device=device,
-                )
+            yield from self._process_cli(
+                requests[index:end], model, weight, selected, control, device=device
+            )
+            control.checkpoint()
             index = end
 
     @staticmethod
-    def _can_use_cli_snapshot(request: PageRequest) -> bool:
+    def _can_use_cli_snapshot(request: PageRequest, model: Model) -> bool:
         info = request.info
+        suffix = request.source.suffix.lower()
         if (
             info is None
             or info.reason
-            or request.source.suffix.lower() not in _CLI_INPUT_SUFFIXES
+            or suffix not in _CLI_INPUT_SUFFIXES
+            or (model.runtime == "ncnn" and suffix != ".png")
         ):
             return False
         try:
             with Image.open(request.source) as image:
+                if model.runtime == "ncnn" and (
+                    image.format != "PNG" or image.mode != "RGB"
+                ):
+                    return False
                 return (
                     getattr(image, "n_frames", 1) == 1
                     and image.mode in {"1", "L", "P", "RGB"}
@@ -1079,6 +1092,28 @@ class UpscaleEngine:
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
             return False
 
+    @staticmethod
+    def _stage_input(
+        source: Path, target: Path, expected: SourceStamp, control: TaskControl
+    ) -> None:
+        """只在本批次的只读输入目录建链接，绝不用于结果或恢复副本。"""
+        # Windows 清理只读硬链接可能会一并去掉原文件的只读属性。
+        if os.name != "nt" or os.access(source, os.W_OK):
+            try:
+                os.link(source, target, follow_symlinks=False)
+            except FileExistsError:
+                raise
+            except (OSError, NotImplementedError):
+                pass  # 跨卷、文件系统不支持或没有建链权限。
+            else:
+                if stamp(target) != expected:
+                    raise RuntimeError(f"准备硬链接时来源发生变化：{source}")
+                return
+        with source.open("rb") as incoming, target.open("xb") as outgoing:
+            while chunk := incoming.read(1024 * 1024):
+                control.checkpoint()
+                outgoing.write(chunk)
+
     def _process_cli(
         self, requests, model, weight, selected, control, *, device="auto"
     ) -> Iterator[PageResult]:
@@ -1087,26 +1122,16 @@ class UpscaleEngine:
             _ensure_plain_path(path)
             if not self.onnx.platform_check(model):
                 raise RuntimeError(f"{model.display_name} 不支持当前运行平台")
-        with tempfile.TemporaryDirectory(prefix="koma-cli-input-") as directory:
+        for request in requests:
+            _ensure_plain_path(request.source)
+            _ensure_plain_path(request.target_png)
+        scratch = requests[0].target_png.parent
+        with tempfile.TemporaryDirectory(
+            prefix="koma-cli-input-", dir=scratch
+        ) as directory:
             root = Path(directory)
             inputs, metadata = [], []
-            for request in requests:
-                _ensure_plain_path(request.source)
-                _ensure_plain_path(request.target_png)
-            stems = tuple(os.path.normcase(request.source.stem) for request in requests)
-            unique_stems = len(set(stems)) == len(stems)
-            native_snapshots = tuple(
-                model.runtime == "onnx"
-                and request.source_stamp is not None
-                and self._can_use_cli_snapshot(request)
-                for request in requests
-            )
-            direct_inputs = tuple(
-                native and unique_stems for native in native_snapshots
-            )
-            used_stems = {
-                stems[index] for index, direct in enumerate(direct_inputs) if direct
-            }
+            used_stems: set[str] = set()
             for index, request in enumerate(requests):
                 control.checkpoint()
                 if os.path.lexists(request.target_png):
@@ -1118,12 +1143,9 @@ class UpscaleEngine:
                     raise RuntimeError(f"输入快照发生变化：{request.source}")
                 info = request.info
                 page = None
-                native_snapshot = native_snapshots[index]
-                if native_snapshot:
-                    if info is None:
-                        raise RuntimeError("独占快照缺少页面元信息")
+                native = self._can_use_cli_snapshot(request, model)
+                if native and request.source_stamp is not None:
                     has_alpha = False
-                    normalize = False
                 else:
                     page = decode_page(
                         request.source,
@@ -1141,42 +1163,28 @@ class UpscaleEngine:
                             f"页面在两遍读取间发生变化：{request.source}"
                         )
                     info = page.info
-                    with Image.open(request.source) as image:
-                        normalize = (
-                            model.runtime == "ncnn"
-                            or page.alpha is not None
-                            or image.getexif().get(274, 1) != 1
-                            or request.source.suffix.lower() not in _CLI_INPUT_SUFFIXES
-                        )
                     has_alpha = page.alpha is not None
                 assert info is not None
-                if direct_inputs[index]:
+                if (
+                    native
+                    and model.runtime == "onnx"
+                    and request.owned_source
+                    and os.path.normcase(request.source.stem) not in used_stems
+                ):
                     source = request.source
                 else:
                     stem = f"{index:04d}"
-                    if os.path.normcase(stem) in used_stems:
-                        stem = f"koma-{index:04d}"
-                        suffix = 0
-                        while os.path.normcase(stem) in used_stems:
-                            suffix += 1
-                            stem = f"koma-{index:04d}-{suffix}"
-                    used_stems.add(os.path.normcase(stem))
-                    source = (
-                        root
-                        / f"{stem}{'.png' if normalize else request.source.suffix.lower()}"
-                    )
-                    if normalize:
-                        assert page is not None
-                        Image.fromarray(page.pixels).save(source, format="PNG")
+                    while stem in used_stems:
+                        stem = "_" + stem
+                    if native:
+                        source = root / f"{stem}{request.source.suffix.lower()}"
+                        self._stage_input(request.source, source, before, control)
                     else:
-                        # 非独占来源和重名快照仍复制到批次内唯一的只读输入名。
-                        with (
-                            request.source.open("rb") as incoming,
-                            source.open("xb") as outgoing,
-                        ):
-                            while chunk := incoming.read(1024 * 1024):
-                                control.checkpoint()
-                                outgoing.write(chunk)
+                        assert page is not None
+                        source = root / f"{stem}.png"
+                        with source.open("xb") as output:
+                            Image.fromarray(page.pixels).save(output, format="PNG")
+                used_stems.add(os.path.normcase(source.stem))
                 if stamp(request.source) != before:
                     raise RuntimeError(f"准备 CLI 输入时来源发生变化：{request.source}")
                 inputs.append(source)
@@ -1186,13 +1194,20 @@ class UpscaleEngine:
                 self.ncnn.run_directory(
                     tuple(inputs),
                     model,
+                    directory=scratch,
                     scale=requests[0].scale,
                     denoise_level=weight.denoise_level,
                     device=device,
                     control=control,
                 )
                 if model.runtime == "ncnn"
-                else self.cli.run(tuple(inputs), path, device=selected, control=control)
+                else self.cli.run(
+                    tuple(inputs),
+                    path,
+                    directory=scratch,
+                    device=selected,
+                    control=control,
+                )
             )
             try:
                 for result in results:

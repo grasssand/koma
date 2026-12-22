@@ -1,4 +1,4 @@
-"""固定官方 MangaJaNaiCLI 的有界批处理；不下载、不强杀、不接管漫画文件。"""
+"""固定官方 MangaJaNaiCLI 的有界批处理；取消时终止独占子进程。"""
 
 import contextlib
 import json
@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from struct import pack, unpack
@@ -19,6 +19,8 @@ from koma.core.upscale.devices import Device, directml_cli_device_id
 from koma.core.upscale.models import _ensure_plain_path
 from koma.core.upscale.png import compatible_icc_profile
 from koma.utils import logger
+
+CLI_BATCH_SIZE = 32
 
 
 @dataclass(frozen=True)
@@ -40,8 +42,57 @@ def native_path(path: Path) -> str:
     return value
 
 
+@contextlib.contextmanager
+def running_cli(
+    command: list[str],
+    *,
+    cwd: Path,
+    control: TaskControl,
+    popen: Callable,
+) -> Generator[subprocess.Popen[str], None, None]:
+    """只终止本次子进程；等待及关闭管道在 worker 内完成，先退出再清理文件。"""
+    control.checkpoint()
+    process = popen(
+        command,
+        shell=False,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    stopped = False
+
+    def stop() -> None:
+        nonlocal stopped
+        if not stopped and process.poll() is None:
+            # poll 与 kill 之间可能自然退出，POSIX 会报告进程已不存在。
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            stopped = True
+
+    try:
+        with control.interrupt_on_cancel(stop):
+            control.checkpoint()
+            yield process
+    finally:
+        try:
+            stop()
+        finally:
+            try:
+                process.wait()
+            finally:
+                if process.stdout is not None:
+                    process.stdout.close()
+
+
 class CliBackend:
-    """每批最多四页；流式读取完成事件，退出消费后也等待本批自然结束。"""
+    """流式接收逐页结果；取消后终止 CLI，不再收集后续页面。"""
 
     def __init__(
         self,
@@ -126,16 +177,19 @@ class CliBackend:
         inputs: tuple[Path, ...],
         weight: Path,
         *,
+        directory: Path,
         device: Device,
         control: TaskControl,
     ) -> Iterator[CliResult]:
-        if not inputs or len(inputs) > 4:
-            raise ValueError("CLI 推理批次必须包含 1 到 4 页")
+        if not 1 <= len(inputs) <= CLI_BATCH_SIZE:
+            raise ValueError(f"CLI 推理批次必须包含 1 到 {CLI_BATCH_SIZE} 页")
         executable, identifier = self.prepare(device)
         _ensure_plain_path(weight)
         control.checkpoint()
-        with tempfile.TemporaryDirectory(prefix="koma-cli-output-") as directory:
-            root = Path(directory)
+        with tempfile.TemporaryDirectory(
+            prefix="koma-cli-output-", dir=directory
+        ) as folder:
+            root = Path(folder)
             command = [
                 native_path(executable),
                 "--no-config",
@@ -171,35 +225,24 @@ class CliBackend:
                 "--verbose",
             ]
             started = last_completed = time.monotonic()
-            process = self.popen(
-                command,
-                shell=False,
-                cwd=root,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            pending: dict[int, CliResult] = {}
-            cursor = 0
-            errors: deque[str] = deque(maxlen=20)
-            tail: deque[str] = deque(maxlen=20)
-            expected = {
-                os.path.normcase(str(root / f"{path.stem}.png")): index
-                for index, path in enumerate(inputs)
-            }
-            assert process.stdout is not None
-            stream = process.stdout
-            try:
-                for raw in stream:
+            # Windows 创建子进程时工作目录有长度限制。输入、输出及缓存均传绝对路径。
+            with running_cli(
+                command, cwd=executable.parent, control=control, popen=self.popen
+            ) as process:
+                pending: dict[int, CliResult] = {}
+                cursor = 0
+                errors: deque[str] = deque(maxlen=20)
+                tail: deque[str] = deque(maxlen=20)
+                expected = {
+                    os.path.normcase(native_path(root / f"{path.stem}.png")): index
+                    for index, path in enumerate(inputs)
+                }
+                assert process.stdout is not None
+                for raw in process.stdout:
+                    control.checkpoint()
                     line = raw.rstrip()
                     tail.append(line)
                     logger.debug("MangaJaNaiCLI：%s", line)
-                    control.checkpoint()
                     if line.startswith("ERROR "):
                         errors.append(line[6:])
                         for index, source in enumerate(inputs):
@@ -207,7 +250,7 @@ class CliBackend:
                                 pending[index] = CliResult(index, None, 0, line[6:])
                     elif line.startswith("save image: "):
                         path = Path(line.removeprefix("save image: "))
-                        key = os.path.normcase(str(path))
+                        key = os.path.normcase(native_path(path))
                         if key not in expected:
                             raise RuntimeError(
                                 f"MangaJaNaiCLI 写出了未请求的文件：{path}"
@@ -219,12 +262,13 @@ class CliBackend:
                         )
                         last_completed = now
                     while cursor in pending:
-                        result = pending.pop(cursor)
-                        yield result
+                        control.checkpoint()
+                        yield pending.pop(cursor)
                         cursor += 1
                 returncode = process.wait()
                 control.checkpoint()
                 for index in range(cursor, len(inputs)):
+                    control.checkpoint()
                     detail = "；".join(errors) or "MangaJaNaiCLI 没有写出请求的 PNG"
                     yield pending.pop(
                         index,
@@ -241,15 +285,6 @@ class CliBackend:
                     )
                 if errors:
                     raise RuntimeError("MangaJaNaiCLI 处理失败：" + "；".join(errors))
-            finally:
-                # 发布失败、取消及提前关闭生成器都必须先排空管道、等本批结束。
-                # 不 terminate/kill，也不能先删掉子进程仍在读写的临时目录。
-                try:
-                    for raw in stream:
-                        logger.debug("MangaJaNaiCLI：%s", raw.rstrip())
-                finally:
-                    stream.close()
-                    process.wait()
 
 
 def copy_png_metadata(

@@ -85,6 +85,7 @@ class OperationService:
         self.control = control
         self.emit = emit
         self.processor = ImageProcessor(self.config.scanner)
+        self.workflow_mode = False
         self.node_id: str | None = None
         self.describe_path: Callable[[Path], str] = str
 
@@ -123,6 +124,7 @@ class OperationService:
                 control=self.control,
                 emit=self.emit,
                 report_dir=report_dir,
+                owned_source=self.workflow_mode,
             )
         )
 
@@ -499,7 +501,7 @@ class OperationService:
                 self._progress,
                 report_dir=report_dir,
                 control=self.control,
-                export_report=not getattr(self, "workflow_mode", False),
+                export_report=not self.workflow_mode,
             )
             reports = tuple(converter.report_paths)
         except ConversionReportError as error:

@@ -28,7 +28,7 @@ from koma.core.file_safety import (
     publish_directory_no_replace,
 )
 from koma.core.operation_models import UpscaleOptions, validate_options
-from koma.core.results import Status
+from koma.core.results import Status, format_space_shortage
 from koma.core.task import Issue, OperationResult, TaskCancelled, TaskControl, TaskEvent
 from koma.core.upscale.catalog import catalog
 from koma.core.upscale.cli import CliBackend
@@ -336,9 +336,10 @@ class PreviewSession:
                     else Path()
                 )
                 self.root.mkdir(parents=True, exist_ok=True)
-                for name, directory in archive_members(
+                entries, _ = archive_members(
                     path, self.root, self._handler, control, stream
-                ):
+                )
+                for name, directory in entries:
                     member = Path(name)
                     if not directory and member.suffix.casefold() in self._images:
                         pages.append(
@@ -656,6 +657,7 @@ class PreviewSession:
                         info,
                         source_stamp=self._original_stamps[rows[index].page_id],
                         denoise_level=level,
+                        owned_source=True,
                     )
                 indices_by_target = {
                     page_request.target_png: index
@@ -855,10 +857,13 @@ def export_preview(
             for page in pages
             if page.result_path is not None
         }
-        if shutil.disk_usage(parent).free < sum(
-            path.stat().st_size for path in sources.values()
-        ):
-            raise OSError(f"保存位置空间不足：{parent}")
+        required = sum(path.stat().st_size for path in sources.values())
+        free = shutil.disk_usage(parent).free
+        if free < required:
+            raise OSError(
+                f"保存位置空间不足，{format_space_shortage(required, free)}"
+                f"（{parent.as_posix()}）"
+            )
         with tempfile.TemporaryDirectory(
             prefix=".koma-preview-export-", dir=parent
         ) as work:

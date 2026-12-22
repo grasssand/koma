@@ -61,6 +61,26 @@ def test_retry_wait_is_interruptible():
         control.wait_retry(60)
 
 
+@pytest.mark.parametrize("already_cancelled", [False, True])
+def test_cancel_interrupts_only_active_operations(already_cancelled):
+    control = TaskControl("task", lambda _: None)
+    stopped = threading.Event()
+    released = threading.Event()
+    with control.interrupt_on_cancel(released.set):
+        pass
+    if already_cancelled:
+        control.cancel()
+    with control.interrupt_on_cancel(stopped.set):
+        if not already_cancelled:
+            control.cancel()
+        assert stopped.is_set() and not released.is_set()
+        with pytest.raises(TaskCancelled):
+            control.checkpoint()
+    stopped.clear()
+    control.cancel()
+    assert not stopped.is_set() and not released.is_set()
+
+
 def test_commit_arbitrates_cancel_without_late_exception():
     control = TaskControl("task", lambda _: None)
     with control.commit_section():

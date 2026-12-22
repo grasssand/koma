@@ -91,6 +91,7 @@ class TaskControl:
         self._request: ReviewRequest | None = None
         self._answer: ReviewDecision | None = None
         self._committing = 0
+        self._cancel_handlers: set[Callable[[], None]] = set()
         self.results: list[OperationResult] = []
         self._review_ids: set[str] = set()
 
@@ -98,11 +99,13 @@ class TaskControl:
         with self._condition:
             self._cancel.set()
             self._condition.notify_all()
+            for handler in self._cancel_handlers:
+                handler()
 
     def checkpoint(self) -> None:
         with self._condition:
             if self._cancel.is_set() and not self._committing:
-                raise TaskCancelled("已取消，当前文件已安全结束")
+                raise TaskCancelled("已取消")
 
     def wait_retry(self, seconds: float) -> None:
         if self._cancel.wait(seconds):
@@ -157,6 +160,21 @@ class TaskControl:
                 raise ValueError("审核包含未知候选 ID")
             self._answer = decision
             self._condition.notify_all()
+
+    @contextmanager
+    def interrupt_on_cancel(
+        self, handler: Callable[[], None]
+    ) -> Generator[None, None, None]:
+        """注册不等待的中断动作；注销后不会再调用，注册前已取消则立即触发。"""
+        try:
+            with self._condition:
+                self._cancel_handlers.add(handler)
+                if self._cancel.is_set():
+                    handler()
+            yield
+        finally:
+            with self._condition:
+                self._cancel_handlers.discard(handler)
 
     @contextmanager
     def commit_section(self) -> Generator[None, None, None]:

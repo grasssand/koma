@@ -4,11 +4,14 @@ import ctypes
 import errno
 import os
 import re
+import stat
 import sys
 import tempfile
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
+
+from natsort import natsorted
 
 
 def validate_prefix(prefix: str) -> None:
@@ -119,6 +122,56 @@ def publish_directory_no_replace(source: Path, target: Path) -> None:
         if error in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
             raise OSError(error, "此文件系统不支持目录无覆盖原子发布", str(target))
         raise OSError(error, os.strerror(error), str(target))
+
+
+def publish_staged_contents(
+    staged: Path, target: Path, *, check_owned: Callable[[], None]
+) -> None:
+    """向已独占的输出目录发布顶层条目；失败只撤回本次移动且未被替换的条目。"""
+    check_owned()
+    if any(p.is_symlink() or p.is_junction() for p in (staged, *staged.parents)):
+        raise ValueError(f"待发布目录不能经过链接：{staged}")
+    root = staged.stat()
+    moved: list[tuple[Path, Path, os.stat_result]] = []
+
+    def check_roots() -> None:
+        check_owned()
+        if not os.path.samestat(root, staged.lstat()):
+            raise RuntimeError(f"待发布目录已被替换：{staged}")
+
+    def move(source: Path, destination: Path, info: os.stat_result) -> None:
+        if stat.S_ISDIR(info.st_mode):
+            publish_directory_no_replace(source, destination)
+        else:
+            move_no_replace(source, destination)
+
+    try:
+        for source in natsorted(staged.iterdir(), key=lambda item: item.name):
+            check_roots()
+            info = source.lstat()
+            if source.is_junction() or not (
+                stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
+            ):
+                raise ValueError(f"不能发布链接或特殊文件：{source}")
+            destination = target / source.name
+            move(source, destination, info)
+            moved.append((source, destination, info))
+        check_roots()
+    except BaseException as error:
+        failures = []
+        for source, destination, info in reversed(moved):
+            try:
+                check_roots()
+                if not os.path.samestat(info, destination.lstat()):
+                    raise RuntimeError(f"已发布条目被替换：{destination}")
+                move(destination, source, info)
+            except (OSError, ValueError, RuntimeError) as rollback_error:
+                failures.append(f"{destination}：{rollback_error}")
+        if failures:
+            raise RuntimeError(
+                f"发布失败：{error}，部分结果未能撤回：{'；'.join(failures)}"
+            ) from error
+        raise
 
 
 def probe_directory_publication(parent: Path) -> None:
