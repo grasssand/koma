@@ -1,5 +1,6 @@
 """按单元执行局部节点，在查重和装订边界汇合；全部成功后才交给运行器发布。"""
 
+import stat
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -17,10 +18,15 @@ from koma.core.task import (
     TaskControl,
     TaskEvent,
 )
+from koma.core.upscale.cli import CLI_BATCH_SIZE
 from koma.core.workflow.input import InputLoader
 from koma.core.workflow.model import Dataset, WorkflowDefinition, WorkflowNode
 from koma.core.workflow.nodes import NodeExecutor
-from koma.core.workflow.storage import ensure_space
+from koma.core.workflow.storage import (
+    UPSCALE_WINDOW_BYTES,
+    UPSCALE_WINDOW_UNITS,
+    ensure_space,
+)
 
 
 class NodeExecutionError(Exception):
@@ -241,7 +247,9 @@ class WorkflowExecution:
             )
         delete_owned_path(old_root, self.work)
 
-    def _split(self, dataset: Dataset) -> Iterator[tuple[Dataset, NodeExecutor]]:
+    def _split(
+        self, dataset: Dataset, *, pack_root: bool | None = None
+    ) -> Iterator[tuple[Dataset, NodeExecutor]]:
         """屏障后按顶层目录分单元，根散图为一个单元；仅移动本次副本。"""
         children = natsorted(dataset.root.iterdir(), key=lambda item: item.name)
         directories = [path for path in children if path.is_dir()]
@@ -249,13 +257,15 @@ class WorkflowExecution:
         selections = [[path] for path in directories]
         if loose or not selections:
             selections.insert(0, loose)
-        root_has_content_descendants = any(
+        root_has_content_descendants = pack_root is None and any(
             path.is_file() for folder in directories for path in folder.rglob("*")
         )
         for selection in selections:
             self.control.checkpoint()
             executor = self._executor()
-            executor.pack_root = not root_has_content_descendants
+            executor.pack_root = (
+                not root_has_content_descendants if pack_root is None else pack_root
+            )
             target = executor.run_dir / ".work" / "input" / dataset.root.name
             self._mkdir(target)
             selected = [path.relative_to(dataset.root).as_posix() for path in selection]
@@ -283,12 +293,88 @@ class WorkflowExecution:
             )
         delete_owned_path(dataset.root, self.work)
 
+    def _local_nodes(
+        self,
+        pending: Iterator[tuple[Dataset, NodeExecutor]],
+        nodes: list[WorkflowNode],
+    ) -> Iterator[tuple[Dataset, NodeExecutor]]:
+        """保持每本的节点顺序，仅在高清放大前合并相邻漫画。"""
+        for node in nodes:
+            pending = (
+                self._upscale_batches(pending, node)
+                if node.kind == "upscale"
+                else self._local_node(pending, node)
+            )
+        yield from pending
+
+    def _local_node(
+        self,
+        pending: Iterator[tuple[Dataset, NodeExecutor]],
+        node: WorkflowNode,
+    ) -> Iterator[tuple[Dataset, NodeExecutor]]:
+        for dataset, executor in pending:
+            yield self._execute(executor, node, dataset), executor
+
+    def _upscale_batches(
+        self,
+        pending: Iterator[tuple[Dataset, NodeExecutor]],
+        node: WorkflowNode,
+    ) -> Iterator[tuple[Dataset, NodeExecutor]]:
+        """凑够一批就处理，不为凑批提前展开整个漫画库。"""
+        group: list[tuple[Dataset, NodeExecutor]] = []
+        pages = size = 0
+        images = self.config.extensions.all_supported_img
+        for dataset, executor in pending:
+            self.control.checkpoint()
+            for relative in dataset.origins:
+                self.control.checkpoint()
+                path = dataset.root / relative
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode):
+                    size += info.st_size
+                    pages += path.suffix.lower() in images
+            group.append((dataset, executor))
+            if (
+                pages >= CLI_BATCH_SIZE
+                or len(group) >= UPSCALE_WINDOW_UNITS
+                or size >= UPSCALE_WINDOW_BYTES
+            ):
+                yield from self._upscale_group(group, node)
+                group.clear()
+                pages = size = 0
+        if group:
+            yield from self._upscale_group(group, node)
+
+    def _upscale_group(
+        self, group: list[tuple[Dataset, NodeExecutor]], node: WorkflowNode
+    ) -> Iterator[tuple[Dataset, NodeExecutor]]:
+        if len(group) == 1:
+            dataset, executor = group[0]
+            yield self._execute(executor, node, dataset), executor
+            return
+        template, previous = group[0]
+        executor = self._executor()
+        executor.pack_root = previous.pack_root
+        root = executor.run_dir / ".work" / "input" / template.root.name
+        self._mkdir(root)
+        merged = replace(
+            template,
+            root=root,
+            origins={".": template.origins["."]},
+            source_sizes=self.source_sizes,
+            archive_origins={},
+        )
+        for dataset, _previous in group:
+            self._merge(merged, dataset, None)
+        following = self._execute(executor, node, merged)
+        yield from self._split(following, pack_root=executor.pack_root)
+
     def run(
         self, definition: WorkflowDefinition, source: Path, manifest: list
     ) -> Dataset:
         input_node = definition.nodes[0]
         output_node = definition.nodes[-1]
-        self._state(input_node, "running", "建立输入单元和空间计划")
+        self._state(input_node, "running", "正在检查空间……")
         loader = InputLoader(
             source,
             manifest,
@@ -299,7 +385,12 @@ class WorkflowExecution:
             self.emit,
         )
         ensure_space(
-            self.work, loader.estimated_peak, self.control, self.emit, input_node.id
+            self.work,
+            loader.estimate_space(definition.nodes),
+            self.control,
+            self.emit,
+            input_node.id,
+            announce=True,
         )
         root_has_content_descendants = any(
             entry.relative != "."
@@ -333,7 +424,7 @@ class WorkflowExecution:
                 executor = self._executor()
                 executor.pack_root = not root_has_content_descendants
                 target = executor.run_dir / ".work" / "input" / source.name
-                self._state(input_node, "running", "装入下一个输入单元")
+                self._state(input_node, "running", "正在读取下一组漫画……")
                 try:
                     dataset = loader.materialize(unit, target)
                 finally:
@@ -357,20 +448,20 @@ class WorkflowExecution:
             )
             segment = nodes[:barrier_index]
             aggregate = None
-            for dataset, executor in pending:
-                for node in segment:
-                    if node.kind == "output" and aggregate is not None:
+            outputs = output_node in segment
+            local = segment[:-1] if outputs else segment
+            for dataset, executor in self._local_nodes(pending, local):
+                if outputs:
+                    if aggregate is not None:
                         executor.reserved_output_paths = {
                             path.relative_to(aggregate.root).as_posix().casefold()
                             for path in aggregate.root.rglob("*")
                             if path.is_file()
                         }
-                    dataset = self._execute(executor, node, dataset)
+                    dataset = self._execute(executor, output_node, dataset)
                 if aggregate is None:
                     aggregate = self._aggregate(dataset)
-                self._merge(
-                    aggregate, dataset, output_node if output_node in segment else None
-                )
+                self._merge(aggregate, dataset, output_node if outputs else None)
             if aggregate is None:
                 raise ValueError("输入未产生可处理的数据集")
             for node in segment:

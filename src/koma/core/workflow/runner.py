@@ -26,7 +26,7 @@ from koma.core.file_safety import (
     move_no_replace,
     output_directory,
     probe_directory_publication,
-    publish_directory_no_replace,
+    publish_staged_contents,
     validate_prefix,
 )
 from koma.core.operation_models import (
@@ -109,7 +109,6 @@ def _manifest(root: Path, control: TaskControl | None = None) -> list[SourceEntr
 class WorkflowRunner:
     def __init__(self, config: GlobalConfig):
         self.config = config
-        self._owned: dict[Path, tuple[int, int]] = {}
 
     def validate(self, definition: WorkflowDefinition) -> list[ValidationIssue]:
         return self._validate(definition, copy.deepcopy(self.config))
@@ -416,12 +415,6 @@ class WorkflowRunner:
             # 预检会话不带入节点；lease 则一直持有到工作流终态。
             engine.release()
 
-    def _assert_owned(self, run_dir: Path) -> None:
-        _no_links(run_dir)
-        value = run_dir.stat()
-        if self._owned.get(run_dir) != (value.st_dev, value.st_ino):
-            raise RuntimeError(f"运行目录所有权已变化，停止写入/发布: {run_dir}")
-
     def _report_rows(
         self,
         dataset: Dataset | None,
@@ -585,7 +578,7 @@ class WorkflowRunner:
         source = Path(definition.nodes[0].params.get("path") or ".")
         source = source.expanduser().absolute()
         output_dir = output_node.params.get("output_dir")
-        run_dir = (
+        output_root = (
             Path(output_dir).expanduser().absolute()
             if output_dir
             else output_directory(
@@ -593,7 +586,7 @@ class WorkflowRunner:
             )
         )
         report_name = f"workflow_report_{int(time.time())}_{run_id[:8]}.csv"
-        report_path = run_dir / report_name
+        report_path = output_root / report_name
         validation = self._validate(definition, config)
         if validation:
             return RunResult(
@@ -628,8 +621,9 @@ class WorkflowRunner:
 
         manifest: list[SourceEntry] = []
         initial_sizes: dict[str, int] = {}
+        run_dir = None
         work = None
-        created_run_dir = False
+        owned: dict[Path, tuple[int, int]] = {}
         dataset = None
         results = {}
         problems = []
@@ -650,46 +644,53 @@ class WorkflowRunner:
                 )
             )
 
+        def remember(path: Path) -> None:
+            _no_links(path)
+            owned[path] = _stamp(path)[:2]
+
+        def assert_owned() -> None:
+            _no_links(output_root)
+            for path, identity in owned.items():
+                if _stamp(path)[:2] != identity:
+                    raise RuntimeError(f"运行路径所有权已变化，停止写入/发布: {path}")
+
         def stage_report(rows: list[ConversionResult]) -> Path:
             staged = run_dir / f".workflow-report-{uuid.uuid4().hex}"
-            self._assert_owned(run_dir)
-            _no_links(staged)
+            assert_owned()
+            if os.path.lexists(staged):
+                raise FileExistsError(f"临时报告已存在，未覆盖: {staged}")
             write_report(staged, rows)
-            self._assert_owned(run_dir)
+            assert_owned()
+            remember(staged)
             return staged
 
         def publish_report(staged: Path) -> None:
-            self._assert_owned(run_dir)
-            _no_links(staged)
-            self._assert_owned(report_path.parent)
+            assert_owned()
             _no_links(report_path)
             move_no_replace(staged, report_path)
+            del owned[staged]
 
         try:
             control.checkpoint()
             source = source.resolve(strict=True)
             if not output_dir:
-                run_dir = output_directory(
+                output_root = output_directory(
                     f"工作流-{definition.name.strip()}", source, unique=False
                 )
-            _no_links(run_dir)
-            run_dir = run_dir.resolve(strict=False)
-            parent = run_dir.parent
-            parent.mkdir(parents=True, exist_ok=True)
-            _no_links(parent)
-            probe_directory_publication(parent)
-            if run_dir.is_relative_to(source):
+            _no_links(output_root)
+            output_root = output_root.resolve(strict=False)
+            if output_root.is_relative_to(source):
                 raise ValueError("运行目录不能位于输入目录内")
-            output_root = available_directory(run_dir)
-            # 独占暂存根从创建起保持原路径，避免最终整体改名时被 Windows 占用。
-            run_dir = parent / f".koma-workflow-{run_id}"
+            output_root = available_directory(output_root, create=True)
+            remember(output_root)
+            run_dir = output_root / f".koma-workflow-{run_id}"
             run_dir.mkdir()
-            identity = run_dir.stat()
-            self._owned[run_dir] = (identity.st_dev, identity.st_ino)
-            created_run_dir = True
+            remember(run_dir)
             report_path = run_dir / report_name
             work = run_dir / ".work"
             work.mkdir()
+            remember(work)
+            probe_directory_publication(run_dir)
 
             manifest = _manifest(source, control)
             initial_sizes.update(
@@ -715,7 +716,7 @@ class WorkflowRunner:
                 run_dir,
                 control,
                 emit,
-                lambda: self._assert_owned(run_dir),
+                assert_owned,
                 results,
                 initial_sizes,
                 converted_sources,
@@ -755,38 +756,34 @@ class WorkflowRunner:
             report_stage = stage_report(report_rows)
             staged_report = report_stage
             control.checkpoint()
-            self._assert_owned(run_dir)
             with control.commit_section():
-                self._assert_owned(run_dir)
+                assert_owned()
                 if any(
                     child not in (work, report_stage) for child in run_dir.iterdir()
                 ):
                     raise FileExistsError(
                         f"运行目录出现额外内容，未发布或移动: {run_dir}"
                     )
-                # 只原子发布已完成的数据集；暂存根不移动，失败副本仍在独占目录内。
                 for attempt in range(4):
-                    self._assert_owned(run_dir)
-                    _no_links(dataset.root)
-                    _no_links(output_root)
+                    assert_owned()
+                    if any(child != run_dir for child in output_root.iterdir()):
+                        raise FileExistsError(
+                            f"输出目录出现额外内容，未发布或移动: {output_root}"
+                        )
                     try:
-                        publish_directory_no_replace(dataset.root, output_root)
+                        publish_staged_contents(
+                            dataset.root, output_root, check_owned=assert_owned
+                        )
                         break
                     except PermissionError as error:
                         if getattr(error, "winerror", None) not in {5, 32, 33}:
                             raise
-                        if output_root.exists():
-                            raise FileExistsError(
-                                f"发布目标已存在，未覆盖: {output_root}"
-                            ) from error
                         if attempt == 3:
                             raise RuntimeError(
                                 f"Windows 拒绝发布结果（目录或其中的文件被占用，或权限不足）。"
                                 f"未覆盖任何目录；处理后的副本保留在 {dataset.root}。原始错误: {error}"
                             ) from error
                         control.wait_retry(1.0 * 2**attempt)
-                identity = output_root.stat()
-                self._owned[output_root] = (identity.st_dev, identity.st_ino)
                 committed = True
                 report_path = output_root / report_name
                 try:
@@ -823,11 +820,6 @@ class WorkflowRunner:
                     problems.append(
                         Issue(None, "结果已经提交；晚到的取消不会撤销已发布结果")
                     )
-                try:
-                    delete_owned_path(work, run_dir)
-                except OSError as error:
-                    problems.append(Issue(str(work), f"清理临时工作区失败: {error}"))
-                    status = "partial"
                 emit_state(current, "succeeded", "结果与 CSV 报告已安全发布")
         except NodeExecutionError as error:
             status = error.result.status
@@ -844,12 +836,10 @@ class WorkflowRunner:
         finally:
             resources.close()
 
-        all_source_sizes = dict(initial_sizes)
-        if dataset is not None:
-            all_source_sizes.update(dataset.source_sizes)
-        if created_run_dir and run_dir.exists():
+        cancelled = status == "cancelled" and not committed
+        if not cancelled and run_dir in owned:
             try:
-                self._assert_owned(run_dir)
+                assert_owned()
                 _no_links(report_path)
                 if staged_report is not None and staged_report.exists():
                     _no_links(staged_report)
@@ -861,6 +851,7 @@ class WorkflowRunner:
                         publish_report(staged_report)
                     else:
                         staged_report.unlink()
+                        del owned[staged_report]
                     staged_report = None
                 if not report_path.is_file():
                     if committed and report_rows is not None:
@@ -872,11 +863,11 @@ class WorkflowRunner:
                             else issue.message
                             for issue in problems
                         )
-                        if status == "cancelled" and not message:
-                            message = "任务已取消，未发布输出"
+                        if dataset is not None:
+                            initial_sizes.update(dataset.source_sizes)
                         rows = self._report_rows(
                             None,
-                            all_source_sizes,
+                            initial_sizes,
                             run_dir,
                             work or run_dir,
                             control,
@@ -897,28 +888,35 @@ class WorkflowRunner:
 
         if staged_report is not None and staged_report.exists():
             try:
-                self._assert_owned(run_dir)
-                _no_links(staged_report)
+                assert_owned()
                 staged_report.unlink()
+                del owned[staged_report]
             except (OSError, ValueError, RuntimeError) as error:
                 problems.append(
                     Issue(str(staged_report), f"清理临时 CSV 报告失败: {error}")
                 )
                 if committed:
                     status = "partial"
-        if committed and work is not None and not work.exists():
+        if (committed or cancelled) and run_dir in owned:
             try:
-                self._assert_owned(run_dir)
+                assert_owned()
+                delete_owned_path(work, run_dir)
+                del owned[work]
+                assert_owned()
                 run_dir.rmdir()
-                self._owned.pop(run_dir, None)
+                del owned[run_dir]
+                if cancelled:
+                    assert_owned()
+                    if not any(output_root.iterdir()):
+                        output_root.rmdir()
             except (OSError, ValueError, RuntimeError) as error:
                 problems.append(Issue(str(run_dir), f"清理暂存目录失败: {error}"))
-                status = "partial"
+                if committed:
+                    status = "partial"
         recovery_path = None
-        if work is not None and work.is_dir():
+        if work in owned:
             try:
-                self._assert_owned(run_dir)
-                _no_links(work)
+                assert_owned()
                 recovery_path = work
             except (OSError, ValueError, RuntimeError):
                 recovery_path = None

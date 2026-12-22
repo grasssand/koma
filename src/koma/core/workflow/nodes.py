@@ -753,13 +753,6 @@ class NodeExecutor:
         paths = _inventory(dataset.root)
         files = {path for path in paths if path.is_file()}
         target = self._target(node, dataset)
-        ensure_space(
-            target,
-            tree_size(dataset.root, self.control),
-            self.control,
-            self.emit,
-            node.id,
-        )
         # 白名单准入只属于输入节点；不能用中间节点重新过滤已接纳元数据。
         service = copy.copy(self.service)
         service.config = replace(

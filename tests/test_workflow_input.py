@@ -110,7 +110,14 @@ def test_units_are_lazy_and_preserve_source_relative_structure(input_case, monke
     assert opened == []
     units = {unit.relative: unit for unit in loader.units}
     assert set(units) == {".", "Chapter", "book.zip"}
-    assert loader.estimated_peak == len(b"chapter")
+    initial_size = sum(
+        path.stat().st_size for path in case.source.rglob("*") if path.is_file()
+    )
+    assert loader.estimate_space([]) == initial_size
+    upscale = new_node("upscale", case.config)
+    upscale.params["scale"] = 4
+    assert loader.estimate_space([loader.node, upscale]) == 19 * initial_size
+    assert opened == []
 
     loose = loader.materialize(units["."], case.target())
     assert opened == []
@@ -129,6 +136,72 @@ def test_units_are_lazy_and_preserve_source_relative_structure(input_case, monke
     assert (book.root / "book (zip)/3.webp").read_bytes() == b"book"
     assert not book.include_archives
     assert not (book.root / "book (zip)/pages").exists()
+
+
+@pytest.mark.parametrize(
+    ("scales", "required"),
+    [([2], 2320), ([4], 7520), ([2, 4], 37600)],
+)
+def test_estimate_reserves_accumulated_library_and_bounded_upscale_window(
+    input_case, monkeypatch, scales, required
+):
+    case = input_case
+    for number in range(40):
+        _write(case.source, f"{number:02}/1.png", b"0123456789")
+    _write(case.source, "ignored.bin", b"ignored" * 100)
+    loader = case.loader()
+    nodes = [loader.node]
+    for scale in scales:
+        node = new_node("upscale", case.config)
+        node.params["scale"] = scale
+        nodes.append(node)
+    assert loader.estimate_space(nodes) == required
+    # 每一本都放得下，仍必须在启动时发现整库累计结果放不下。
+    monkeypatch.setattr(
+        storage.shutil,
+        "disk_usage",
+        lambda path: SimpleNamespace(free=64 * 1024 * 1024 + required - 1),
+    )
+    with pytest.raises(OSError) as error:
+        storage.ensure_space(case.work, required, case.control, case.events.append)
+    assert error.value.errno == errno.ENOSPC
+    assert not list(case.work.iterdir())
+    assert (case.source / "00/1.png").read_bytes() == b"0123456789"
+
+
+def test_estimate_accounts_for_node_order_binding_and_package_verification(input_case):
+    case = input_case
+    _write(case.source, "A/1.png", b"a" * 100)
+    _write(case.source, "B/1.png", b"b" * 100)
+    _write(case.source, "A/ComicInfo.xml", b"metadata")
+    loader = case.loader()
+    upscale = new_node("upscale", case.config)
+    upscale.params["scale"] = 2
+    bind = new_node("bind", case.config)
+    output = new_node("output", case.config)
+    output.params["archive_mode"] = "pack"
+    assert loader.estimate_space([bind, upscale]) == 1200 + 2 * len(b"metadata")
+    assert loader.estimate_space([upscale, bind]) == 2000 + 2 * len(b"metadata")
+    overhead = sum(
+        256 + 4 * len(entry.relative.encode("utf-8"))
+        for entry in _manifest(case.source)
+    )
+    assert loader.estimate_space([upscale, bind, output]) == (
+        3000 + 3 * len(b"metadata") + overhead
+    )
+
+
+def test_estimate_limits_window_by_input_bytes_without_splitting_books(
+    input_case, monkeypatch
+):
+    case = input_case
+    for name in ("A", "B", "C"):
+        _write(case.source, f"{name}/1.png", b"0123456789")
+    monkeypatch.setattr(input_module, "UPSCALE_WINDOW_BYTES", 15)
+    loader = case.loader()
+    upscale = new_node("upscale", case.config)
+    upscale.params["scale"] = 2
+    assert loader.estimate_space([upscale]) == 150 + 20
 
 
 @pytest.mark.parametrize("preserve_whitelist", [False, True])
@@ -548,7 +621,7 @@ def test_space_guard_uses_existing_ancestor_and_64_mib_reserve(tmp_path, monkeyp
     monkeypatch.setattr(storage.shutil, "disk_usage", usage)
     target = tmp_path / "missing" / "another" / "file"
     with pytest.raises(OSError) as error:
-        storage.ensure_space(target, 100, control, events.append, "node")
+        storage.ensure_space(target, 100, control, events.append, "node", announce=True)
     assert error.value.errno == errno.ENOSPC
     usage.assert_called_once_with(tmp_path)
     assert events[0].node_id == "node"
@@ -556,6 +629,11 @@ def test_space_guard_uses_existing_ancestor_and_64_mib_reserve(tmp_path, monkeyp
     assert events[0].payload["reserve"] == reserve
     usage.return_value.free = reserve + 100
     storage.ensure_space(target, 100, control, events.append)
+    usage.return_value.free -= 1
+    with pytest.raises(OSError) as error:
+        storage.ensure_space(target, 100, control, events.append)
+    assert error.value.errno == errno.ENOSPC
+    assert len(events) == 1
     assert not target.parent.exists()
 
 

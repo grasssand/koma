@@ -11,6 +11,8 @@ from koma.core.results import format_size, format_space_shortage
 from koma.core.task import TaskControl, TaskEvent
 
 _RESERVE = 64 * 1024 * 1024
+UPSCALE_WINDOW_UNITS = 32
+UPSCALE_WINDOW_BYTES = 8 * 1024**3
 
 
 def ensure_space(
@@ -19,6 +21,8 @@ def ensure_space(
     control: TaskControl,
     emit: Callable[[TaskEvent], None],
     node_id: str | None = None,
+    *,
+    announce: bool = False,
 ) -> None:
     """检查目标所在卷，保留 64 MiB；不存在的目标使用最近现存祖先。"""
     control.checkpoint()
@@ -33,21 +37,23 @@ def ensure_space(
         ancestor = ancestor.parent
     free = shutil.disk_usage(ancestor).free
     total = required + _RESERVE
-    emit(
-        TaskEvent(
-            control.task_id,
-            node_id,
-            "log",
-            f"工作空间估算: 新增 {format_size(required)}，保留 {format_size(_RESERVE)}，"
-            f"目标卷可用 {format_size(free)} ({ancestor.as_posix()})",
-            payload={
-                "path": str(target),
-                "required": required,
-                "reserve": _RESERVE,
-                "free": free,
-            },
+    if announce:
+        emit(
+            TaskEvent(
+                control.task_id,
+                node_id,
+                "log",
+                f"正在检查空间…预计需要 {format_size(required)}，"
+                f"可用 {format_size(free)}，另留 {format_size(_RESERVE)} 安全余量"
+                f"（{ancestor.as_posix()}）",
+                payload={
+                    "path": str(target),
+                    "required": required,
+                    "reserve": _RESERVE,
+                    "free": free,
+                },
+            )
         )
-    )
     control.checkpoint()
     if free < total:
         raise OSError(

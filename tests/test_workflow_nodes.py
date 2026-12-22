@@ -1,6 +1,7 @@
 """工作流节点的源映射、选择保留及中间产物边界。"""
 
 import zipfile
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -920,6 +921,32 @@ def test_upscale_incomplete_results_keep_old_dataset_and_recovery_copy(
     assert (root / "1.jpg").read_bytes() == b"original"
     assert (root / "2.jpg").read_bytes() == b"second"
     assert created[0].read_bytes() == b"recovery"
+
+
+@pytest.mark.parametrize("enough_space", [False, True])
+def test_workflow_upscale_checks_pending_copies_without_whole_book_precheck(
+    node_environment, global_config, monkeypatch, enough_space
+):
+    executor, root, dataset, _ = node_environment
+    # 损坏图片应原样保留并报告警告；不需要模型或推理环境。
+    source = root / "1.png"
+    source.write_bytes(b"broken image")
+    original_bytes = source.read_bytes()
+    original = dataset()
+    free = 1024 * 1024 + len(original_bytes) - (not enough_space)
+    monkeypatch.setattr(
+        "koma.core.upscale.processor.shutil.disk_usage",
+        lambda path: SimpleNamespace(free=free),
+    )
+    output, result = executor.execute(new_node("upscale", global_config), original)
+    assert source.read_bytes() == original_bytes
+    if enough_space:
+        assert result.status == "succeeded", result.issues
+        assert (output.root / "1.png").read_bytes() == original_bytes
+    else:
+        assert output is original and result.status == "failed"
+        assert result.issues
+        assert not list((executor.run_dir / ".work").rglob("publish/1.png"))
 
 
 def test_upscale_png_collision_fails_before_inference(

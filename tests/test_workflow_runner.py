@@ -17,6 +17,7 @@ from uuid import UUID
 import pytest
 from PIL import Image
 
+from koma.core import file_safety
 from koma.core.archive import ArchiveHandler
 from koma.core.command_generator import CommandGenerator
 from koma.core.converter import Converter
@@ -121,6 +122,7 @@ def _assert_recovery(result):
     assert result.recovery_path is not None
     assert result.recovery_path.is_dir()
     assert result.recovery_path == result.report_path.parent / ".work"
+    assert result.report_path.parent.name == f".koma-workflow-{result.run_id}"
 
 
 @pytest.fixture
@@ -198,6 +200,7 @@ def test_clean_rename_convert_preserves_sources_metadata_and_report_boundaries(
     assert not list(run_dir.rglob("*.json"))
     assert not (run_dir / ".work").exists()
     assert result.output_path == run_dir
+    assert not list(run_dir.glob(".koma-workflow-*"))
     assert not list(run_dir.parent.glob(".koma-workflow-*"))
 
 
@@ -438,16 +441,24 @@ def test_copy_failure_never_publishes_partial_dataset(
     else:
         assert _snapshot(case.source) == before
     _assert_recovery(result)
+    assert result.report_path.parent.parent.parent == case.output
+    assert not list(case.output.glob(".koma-workflow-*"))
 
 
-def test_disk_space_preflight_stops_before_source_copy(workflow_case, monkeypatch):
+@pytest.mark.parametrize("upscale", [False, True])
+def test_disk_space_preflight_stops_before_source_copy(
+    workflow_case, workflow_upscale_backend, monkeypatch, upscale
+):
+    from koma.core.workflow.input import InputLoader
+
     case = workflow_case
     _write(case.source, "page.png")
     before = _snapshot(case.source)
+    monkeypatch.setattr(InputLoader, "estimate_space", lambda _loader, _nodes: 1024**3)
     monkeypatch.setattr(
         runner_module.shutil,
         "disk_usage",
-        lambda _path: shutil._ntuple_diskusage(1024, 1024, 0),
+        lambda _path: shutil._ntuple_diskusage(2 * 1024**3, 1024**3, 128 * 1024**2),
     )
     original_open = Path.open
     opened = []
@@ -459,7 +470,7 @@ def test_disk_space_preflight_stops_before_source_copy(workflow_case, monkeypatc
 
     monkeypatch.setattr(Path, "open", open_file)
 
-    result, _ = _run(case, _definition(case))
+    result, _ = _run(case, _definition(case, *(["upscale"] if upscale else [])))
     source_reads = [path for path in opened if path.is_relative_to(case.source)]
 
     _assert_no_publication(case, result, before)
@@ -539,7 +550,7 @@ def test_scan_clean_automatically_removes_all_candidates_without_review(workflow
     assert _snapshot(case.source) == before
 
 
-def test_cancel_after_analysis_before_automatic_cleanup_keeps_working_copy(
+def test_cancel_after_analysis_before_automatic_cleanup_preserves_external_file(
     workflow_case,
 ):
     case = workflow_case
@@ -547,18 +558,23 @@ def test_cancel_after_analysis_before_automatic_cleanup_keeps_working_copy(
     _write(case.source, "junk.url")
     before = _snapshot(case.source)
 
+    definition = _definition(case, "scan_clean")
+    destination = Path(definition.nodes[-1].params["output_dir"])
+    external = destination / "keep.txt"
+
     def cancel_after_analysis(event, control):
         if event.kind == "progress" and event.message == "候选分析完成":
+            external.write_bytes(b"external")
             control.cancel()
 
-    result, events = _run(case, _definition(case, "scan_clean"), cancel_after_analysis)
+    result, events = _run(case, definition, cancel_after_analysis)
 
     assert not any(event.kind == "review" for event in events)
     assert result.status == "cancelled"
     _assert_no_publication(case, result, before)
-    _assert_recovery(result)
-    assert list(result.recovery_path.rglob("page.png"))
-    assert not list(result.recovery_path.rglob("junk.url"))
+    assert result.recovery_path is None
+    assert list(destination.iterdir()) == [external]
+    assert external.read_bytes() == b"external"
 
 
 @pytest.mark.parametrize("pack_format", ["zip", "cbz"])
@@ -819,41 +835,40 @@ def test_cancellation_after_report_staging_before_commit_has_no_result(
     def write_then_cancel(path, rows):
         result = write_report(path, rows)
         if Path(path).name.startswith(".workflow-report-"):
-            cancelled.append(True)
+            cancelled.append(Path(path))
             control.cancel()
         return result
 
     monkeypatch.setattr(runner_module, "write_report", write_then_cancel)
-    result = case.runner.run(_definition(case), control=control, emit=lambda _e: None)
+    definition = _definition(case)
+    destination = Path(definition.nodes[-1].params["output_dir"])
+    result = case.runner.run(definition, control=control, emit=lambda _e: None)
 
-    assert cancelled
+    assert len(cancelled) == 1
+    assert cancelled[0].parent == destination / f".koma-workflow-{result.run_id}"
     assert result.status == "cancelled"
     _assert_no_publication(case, result, before)
-    _assert_recovery(result)
-    assert result.report_path.is_file()
-    with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    assert [row["状态"] for row in rows] == [Status.CANCELLED.value]
+    assert result.recovery_path is None
+    assert not result.report_path.exists()
+    assert not destination.exists()
+    assert not list(case.output.glob(".koma-workflow-*"))
 
 
 def test_late_cancel_after_real_publication_keeps_success(workflow_case, monkeypatch):
     case = workflow_case
     _write(case.source, "1.png", b"committed")
     before = _snapshot(case.source)
-    publish = runner_module.publish_directory_no_replace
+    publish = runner_module.publish_staged_contents
     control = TaskControl("cancel-after-commit", lambda _event: None)
     committed = []
 
-    def publish_then_cancel(source, target):
-        publish(source, target)
-        if Path(target).name.startswith("(工作流-"):
-            assert (Path(target) / "1.png").read_bytes() == b"committed"
-            committed.append(Path(target))
-            control.cancel()
+    def publish_then_cancel(source, target, *, check_owned):
+        publish(source, target, check_owned=check_owned)
+        assert (target / "1.png").read_bytes() == b"committed"
+        committed.append(target)
+        control.cancel()
 
-    monkeypatch.setattr(
-        runner_module, "publish_directory_no_replace", publish_then_cancel
-    )
+    monkeypatch.setattr(runner_module, "publish_staged_contents", publish_then_cancel)
 
     result = case.runner.run(_definition(case), control=control, emit=lambda _e: None)
 
@@ -867,19 +882,21 @@ def test_late_cancel_after_real_publication_keeps_success(workflow_case, monkeyp
 def test_preexisting_empty_result_is_not_replaced_or_merged(workflow_case, monkeypatch):
     case = workflow_case
     _write(case.source, "1.png")
+    _write(case.source, "chapter/2.png")
     before = _snapshot(case.source)
-    publish = runner_module.publish_directory_no_replace
+    publish = file_safety.publish_directory_no_replace
     occupied = []
 
     def occupy_before_publication(source, target):
         target = Path(target)
-        if target.name.startswith("(工作流-"):
+        if target.name == "chapter":
+            assert (target.parent / "1.png").is_file()
             target.mkdir()
             occupied.append((target, target.stat().st_ino))
         publish(source, target)
 
     monkeypatch.setattr(
-        runner_module, "publish_directory_no_replace", occupy_before_publication
+        file_safety, "publish_directory_no_replace", occupy_before_publication
     )
 
     result, _ = _run(case, _definition(case))
@@ -890,6 +907,7 @@ def test_preexisting_empty_result_is_not_replaced_or_merged(workflow_case, monke
     target, inode = occupied[0]
     assert target.stat().st_ino == inode
     assert list(target.iterdir()) == []
+    assert not (target.parent / "1.png").exists()
     assert _snapshot(case.source) == before
     _assert_recovery(result)
     assert list(result.recovery_path.rglob("1.png"))
@@ -1099,15 +1117,17 @@ def test_uncommitted_archive_report_keeps_unicode_member_details(
     result, _ = _run(case, definition)
 
     _assert_no_publication(case, result, before)
-    _assert_recovery(result)
     if outcome == "cancelled":
         assert result.status == "cancelled"
+        assert result.recovery_path is None
+        assert not Path(definition.nodes[-1].params["output_dir"]).exists()
+        return
+    _assert_recovery(result)
     with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert [row["源文件"] for row in rows] == [f"{archive.as_posix()}!/{member}"]
-    expected_status = Status.CANCELLED if outcome == "cancelled" else Status.FAILED
     assert all(
-        row["状态"] == expected_status.value and row["新文件"] == "" for row in rows
+        row["状态"] == Status.FAILED.value and row["新文件"] == "" for row in rows
     )
 
 
@@ -1128,17 +1148,16 @@ def test_working_input_copy_has_distinct_file_identity(workflow_case, monkeypatc
     case = workflow_case
     original = _write(case.source, "page.png", b"independent bytes")
     before = _snapshot(case.source)
-    publish = runner_module.publish_directory_no_replace
+    publish = runner_module.publish_staged_contents
     identities = []
 
-    def inspect_copy(source, target):
-        if Path(target).name.startswith("(工作流-"):
-            copied = Path(source) / "page.png"
-            identities.append((copied.stat().st_dev, copied.stat().st_ino))
-            assert not copied.samefile(original)
-        publish(source, target)
+    def inspect_copy(source, target, *, check_owned):
+        copied = source / "page.png"
+        identities.append((copied.stat().st_dev, copied.stat().st_ino))
+        assert not copied.samefile(original)
+        publish(source, target, check_owned=check_owned)
 
-    monkeypatch.setattr(runner_module, "publish_directory_no_replace", inspect_copy)
+    monkeypatch.setattr(runner_module, "publish_staged_contents", inspect_copy)
 
     result, _ = _run(case, _definition(case))
 
@@ -1399,8 +1418,12 @@ def test_output_archive_failure_preserves_working_tree_and_source(
     result, _ = _run(case, definition)
 
     _assert_no_publication(case, result, before)
-    _assert_recovery(result)
     assert result.status == ("cancelled" if failure == "cancel" else "failed")
+    if failure == "cancel":
+        assert result.recovery_path is None
+        assert not Path(definition.nodes[-1].params["output_dir"]).exists()
+        return
+    _assert_recovery(result)
     assert any(
         path.read_bytes() == b"page" for path in result.recovery_path.rglob("000.jpg")
     )
@@ -1413,16 +1436,16 @@ def test_archive_output_never_replaces_existing_result(workflow_case, monkeypatc
     definition = _definition(case)
     definition.nodes[-1].params["archive_mode"] = "pack"
     occupied = []
-    publish = runner_module.publish_directory_no_replace
+    publish = file_safety.publish_directory_no_replace
 
     def occupy_result(source, target):
-        if target.name.startswith("(工作流-"):
+        if target.name == "a":
             target.mkdir()
             (target / "keep.txt").write_bytes(b"existing")
             occupied.append(target)
         publish(source, target)
 
-    monkeypatch.setattr(runner_module, "publish_directory_no_replace", occupy_result)
+    monkeypatch.setattr(file_safety, "publish_directory_no_replace", occupy_result)
     result, _ = _run(case, definition)
 
     assert result.status == "failed"
@@ -1747,7 +1770,7 @@ def test_windows_open_staging_root_does_not_block_result_publication(
     close_handle.restype = wintypes.BOOL
     handles = []
     write_report = runner_module.write_report
-    publish = runner_module.publish_directory_no_replace
+    publish = runner_module.publish_staged_contents
 
     def write_and_hold_root(path, rows):
         result = write_report(path, rows)
@@ -1758,15 +1781,15 @@ def test_windows_open_staging_root_does_not_block_result_publication(
         handles.append(handle)
         return result
 
-    def publish_and_release_root(source, target):
-        publish(source, target)
-        if Path(target) == destination:
+    def publish_and_release_root(source, target, *, check_owned):
+        publish(source, target, check_owned=check_owned)
+        if target == destination:
             while handles:
                 assert close_handle(handles.pop())
 
     monkeypatch.setattr(runner_module, "write_report", write_and_hold_root)
     monkeypatch.setattr(
-        runner_module, "publish_directory_no_replace", publish_and_release_root
+        runner_module, "publish_staged_contents", publish_and_release_root
     )
     try:
         result, _ = _run(case, definition)
@@ -1795,7 +1818,7 @@ def test_external_file_in_reserved_output_is_not_moved_or_overwritten(
     def add_external_file(path, rows):
         write_report(path, rows)
         if not added:
-            external = Path(path).parent / "keep.txt"
+            external = Path(path).parent.parent / "keep.txt"
             external.write_bytes(b"external")
             added.append(external)
 
@@ -1805,7 +1828,7 @@ def test_external_file_in_reserved_output_is_not_moved_or_overwritten(
     assert result.status == "failed"
     assert result.output_path is None
     assert added[0].read_bytes() == b"external"
-    assert added[0].parent == result.report_path.parent
+    assert added[0].parent == result.report_path.parent.parent
     _assert_recovery(result)
     assert next(result.recovery_path.rglob("1.png")).read_bytes() == b"page"
     assert _snapshot(case.source) == before
@@ -1819,20 +1842,19 @@ def test_windows_publish_access_denied_keeps_copy_or_publishes_after_release(
     case = workflow_case
     _write(case.source, "1.png", b"recoverable")
     before = _snapshot(case.source)
-    publish = runner_module.publish_directory_no_replace
+    publish = runner_module.publish_staged_contents
     attempts = []
     waits = []
 
-    def blocked(source, target):
-        if Path(target).name.startswith("(工作流-"):
-            attempts.append(Path(source))
-            if persistent or len(attempts) == 1:
-                error = PermissionError(13, "拒绝访问")
-                error.winerror = winerror
-                raise error
-        publish(source, target)
+    def blocked(source, target, *, check_owned):
+        attempts.append(source)
+        if persistent or len(attempts) == 1:
+            error = PermissionError(13, "拒绝访问")
+            error.winerror = winerror
+            raise error
+        publish(source, target, check_owned=check_owned)
 
-    monkeypatch.setattr(runner_module, "publish_directory_no_replace", blocked)
+    monkeypatch.setattr(runner_module, "publish_staged_contents", blocked)
     monkeypatch.setattr(
         TaskControl, "wait_retry", lambda self, delay: waits.append(delay)
     )
@@ -1859,15 +1881,12 @@ def test_publication_permission_errors_without_windows_lock_code_are_not_retried
 ):
     case = workflow_case
     _write(case.source, "1.png")
-    publish = runner_module.publish_directory_no_replace
     waits = []
 
-    def denied(source, target):
-        if Path(target).name.startswith("(工作流-"):
-            raise PermissionError(13, "权限不足")
-        publish(source, target)
+    def denied(source, target, *, check_owned):
+        raise PermissionError(13, "权限不足")
 
-    monkeypatch.setattr(runner_module, "publish_directory_no_replace", denied)
+    monkeypatch.setattr(runner_module, "publish_staged_contents", denied)
     monkeypatch.setattr(
         TaskControl, "wait_retry", lambda self, delay: waits.append(delay)
     )
@@ -2088,6 +2107,7 @@ def workflow_upscale_backend(monkeypatch):
         networks=[],
         levels=[],
         prepared_levels=[],
+        batches=[],
     )
 
     @contextmanager
@@ -2141,6 +2161,9 @@ def workflow_upscale_backend(monkeypatch):
         )
 
     def process_batch(engine, requests, *, device, control):
+        calls.batches.append(
+            tuple((request.source, request.target_png) for request in requests)
+        )
         for request in requests:
             calls.levels.append((request.model_id, request.denoise_level))
             yield engine.process(
@@ -2356,6 +2379,192 @@ def test_upscale_archive_members_survive_convert_rename_bind_and_packing(
     assert not workflow_upscale_backend.active
 
 
+@pytest.mark.parametrize("global_barriers", [False, True])
+def test_upscale_shared_batch_preserves_mixed_books_through_later_nodes(
+    workflow_case, workflow_upscale_backend, global_barriers
+):
+    case = workflow_case
+    pages = []
+    for index in range(4):
+        stream = io.BytesIO()
+        Image.new("RGB", (8, 8), (index + 1, 17, 29)).save(stream, format="PNG")
+        pages.append(stream.getvalue())
+    loose = _write(case.source, "cover.png", pages[0])
+    ordinary = _write(case.source, "chapter/nested/01.png", pages[1])
+    metadata = _write(case.source, "chapter/ComicInfo.XML", b"directory metadata")
+    zipped = _zip(
+        case.source,
+        "zipbook.zip",
+        {"pages/01.png": pages[2], "readme.txt": b"archive metadata"},
+    )
+    cbz = _zip(case.source, "cbzbook.cbz", {"pages/01.png": pages[3]})
+    before = _snapshot(case.source)
+    definition = _definition(
+        case,
+        "rename",
+        *(["upscale", "dedupe", "bind"] if global_barriers else []),
+        "upscale",
+        "rename",
+        *([] if global_barriers else ["convert"]),
+    )
+    definition.nodes[0].params["include_archives"] = True
+    definition.nodes[-1].params["archive_mode"] = "pack"
+
+    result, _ = _run(case, definition)
+
+    assert result.status == "succeeded", result.issues
+    assert [len(batch) for batch in workflow_upscale_backend.batches] == (
+        [4, 4] if global_barriers else [4]
+    )
+    if not global_barriers:
+        sources = [source for source, _ in workflow_upscale_backend.batches[0]]
+        common_root = Path(os.path.commonpath(sources))
+        assert {source.relative_to(common_root).as_posix() for source in sources} == {
+            "cover.png",
+            "chapter/nested/000.png",
+            "zipbook (zip)/pages/000.png",
+            "cbzbook (cbz)/000.png",
+        }
+    assert result.report_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        assert len(reader.fieldnames) == 7
+        rows = {row["源文件"]: row for row in reader}
+    page_sources = [
+        loose.as_posix(),
+        ordinary.as_posix(),
+        f"{zipped.as_posix()}!/pages/01.png",
+        f"{cbz.as_posix()}!/pages/01.png",
+    ]
+    carried = {
+        metadata.as_posix(): b"directory metadata",
+        f"{zipped.as_posix()}!/readme.txt": b"archive metadata",
+    }
+    assert set(rows) == set(page_sources) | set(carried)
+    destinations = []
+    for index, source in enumerate(page_sources):
+        row = rows[source]
+        destinations.append(row["新文件"])
+        if "!/" in row["新文件"]:
+            output_archive, member = row["新文件"].split("!/", 1)
+            content = _zip_members(Path(output_archive))[member]
+        else:
+            content = Path(row["新文件"]).read_bytes()
+        if not global_barriers:
+            assert content.startswith(b"encoded:")
+            content = content.removeprefix(b"encoded:")
+        with Image.open(io.BytesIO(content)) as image:
+            assert image.size == ((32, 32) if global_barriers else (16, 16))
+            assert image.getpixel((0, 0)) == (index + 1, 17, 29)
+        assert (
+            row["状态"]
+            == (Status.SUCCEEDED if global_barriers else Status.SIZE_INCREASED).value
+        )
+    assert len(set(destinations)) == 4
+    if not global_barriers:
+        assert destinations == [
+            (result.output_path / "cover.webp").as_posix(),
+            f"{(result.output_path / 'chapter/nested.zip').as_posix()}!/000.webp",
+            f"{(result.output_path / 'zipbook.zip').as_posix()}!/pages/000.webp",
+            f"{(result.output_path / 'cbzbook.zip').as_posix()}!/000.webp",
+        ]
+        assert not (result.output_path / f"{case.source.name}.zip").exists()
+    for source, expected in carried.items():
+        row = rows[source]
+        assert row["状态"] == Status.COPIED.value
+        if "!/" in row["新文件"]:
+            output_archive, member = row["新文件"].split("!/", 1)
+            assert _zip_members(Path(output_archive))[member] == expected
+        else:
+            assert Path(row["新文件"]).read_bytes() == expected
+    upscale_node = next(node for node in definition.nodes if node.kind == "upscale")
+    upscale = result.node_results[upscale_node.id]
+    assert {
+        page.file for page in upscale.conversion_results if page.action == "upscale"
+    } == {
+        str(loose),
+        str(ordinary),
+        f"{zipped}!/pages/01.png",
+        f"{cbz}!/pages/01.png",
+    }
+    assert list(result.output_path.rglob("*.csv")) == [result.report_path]
+    assert not list(case.output.rglob(".koma-workflow-*"))
+    assert _snapshot(case.source) == before
+    assert not workflow_upscale_backend.active
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "book_count", "byte_window"),
+    [(2, 5, False), (64, 33, False), (32, 5, True)],
+)
+def test_upscale_window_finishes_output_before_loading_next_books(
+    workflow_case,
+    workflow_upscale_backend,
+    monkeypatch,
+    batch_size,
+    book_count,
+    byte_window,
+):
+    from koma.core.workflow import execution
+    from koma.core.workflow.input import InputLoader
+    from koma.core.workflow.storage import UPSCALE_WINDOW_UNITS
+
+    case = workflow_case
+    for index in range(book_count):
+        if index % 2:
+            _zip(case.source, f"book{index}.cbz", {"01.png": _rgb_page_bytes()})
+        else:
+            _write(case.source, f"book{index}/01.png", _rgb_page_bytes())
+    before = _snapshot(case.source)
+    definition = _definition(case, "rename", "upscale", "rename")
+    definition.nodes[0].params["include_archives"] = True
+    definition.nodes[-1].params["archive_mode"] = "pack"
+    # 凑页阈值大于单元窗口时，仍须先完成这一窗，CLI 也不能超过 32 页。
+    monkeypatch.setattr(execution, "CLI_BATCH_SIZE", batch_size)
+    window = min(batch_size, UPSCALE_WINDOW_UNITS)
+    if byte_window:
+        monkeypatch.setattr(
+            execution, "UPSCALE_WINDOW_BYTES", 2 * len(_rgb_page_bytes())
+        )
+        window = 2
+    materialize = InputLoader.materialize
+    loaded = []
+
+    def inspect(loader, unit, target):
+        if loaded and len(loaded) % window == 0:
+            work = target.parents[4]
+            for previous in loaded[-window:]:
+                name = Path(previous).stem
+                prepared = list(work.rglob(f"{name}.zip"))
+                assert len(prepared) == 1
+                members = _zip_members(prepared[0])
+                assert set(members) == {"000.png"}
+                with Image.open(io.BytesIO(members["000.png"])) as image:
+                    assert image.size == (16, 16)
+                directory = f"{name} (cbz)" if previous.endswith(".cbz") else name
+                assert not list(work.rglob(f"{directory}/*.png"))
+            assert sum(map(len, workflow_upscale_backend.batches)) == len(loaded)
+        dataset = materialize(loader, unit, target)
+        loaded.append(unit.relative)
+        return dataset
+
+    monkeypatch.setattr(InputLoader, "materialize", inspect)
+    result, _ = _run(case, definition)
+
+    assert result.status == "succeeded", result.issues
+    assert len(loaded) == book_count
+    expected_sizes = [window] * (book_count // window)
+    if book_count % window:
+        expected_sizes.append(book_count % window)
+    assert [len(batch) for batch in workflow_upscale_backend.batches] == expected_sizes
+    assert all(len(batch) <= 32 for batch in workflow_upscale_backend.batches)
+    for index in range(book_count):
+        assert set(_zip_members(result.output_path / f"book{index}.zip")) == {"000.png"}
+    assert list(result.output_path.rglob("*.csv")) == [result.report_path]
+    assert not list(case.output.rglob(".koma-workflow-*"))
+    assert _snapshot(case.source) == before
+
+
 def test_upscale_copies_none_pages_and_retains_unsupported_warning(
     workflow_case, workflow_upscale_backend
 ):
@@ -2376,13 +2585,16 @@ def test_upscale_copies_none_pages_and_retains_unsupported_warning(
     assert not workflow_upscale_backend.processed
 
 
-@pytest.mark.parametrize("cancel_after_publication", [False, True])
-def test_upscale_cancellation_keeps_original_archive_identity_in_node_results(
-    workflow_case, workflow_upscale_backend, monkeypatch, cancel_after_publication
+@pytest.mark.parametrize(
+    "outcome", ["cancel_during_batch", "cancel_after_node", "failure"]
+)
+def test_upscale_interruption_keeps_original_identity_and_never_publishes_shared_batch(
+    workflow_case, workflow_upscale_backend, monkeypatch, outcome
 ):
+    from koma.core.upscale.engine import UpscaleEngine
     from koma.core.workflow.nodes import NodeExecutor
 
-    if cancel_after_publication:
+    if outcome == "cancel_after_node":
         record_result = NodeExecutor._node_result
 
         def cancel_after_result(executor, result):
@@ -2393,6 +2605,8 @@ def test_upscale_cancellation_keeps_original_archive_identity_in_node_results(
         monkeypatch.setattr(NodeExecutor, "_node_result", cancel_after_result)
 
     case = workflow_case
+    loose = _write(case.source, "cover.png", _rgb_page_bytes())
+    ordinary = _write(case.source, "a/01.png", _rgb_page_bytes())
     archive = _zip(
         case.source,
         "book.cbz",
@@ -2404,30 +2618,67 @@ def test_upscale_cancellation_keeps_original_archive_identity_in_node_results(
     before = _snapshot(case.source)
     definition = _definition(case, "upscale")
     definition.nodes[0].params["include_archives"] = True
+    expected_sources = {
+        str(loose),
+        str(ordinary),
+        f"{archive}!/01.png",
+        f"{archive}!/02.png",
+    }
+    if outcome == "failure":
+        process = UpscaleEngine.process
+
+        def fail_last(engine, *args, **kwargs):
+            if len(workflow_upscale_backend.processed) == 3:
+                raise OSError(errno.ENOSPC, "injected shared batch failure")
+            return process(engine, *args, **kwargs)
+
+        monkeypatch.setattr(UpscaleEngine, "process", fail_last)
+
+    received = 0
 
     def cancel(event, control):
-        if not cancel_after_publication and event.kind == "upscale_page":
-            control.cancel()
+        nonlocal received
+        if event.kind == "upscale_page":
+            received += 1
+            if outcome == "cancel_during_batch" and received == 3:
+                control.cancel()
 
     result, _ = _run(case, definition, cancel)
-    assert result.status == "cancelled" and result.output_path is None
-    _assert_recovery(result)
+    expected_status = "failed" if outcome == "failure" else "cancelled"
+    assert result.status == expected_status and result.output_path is None
+    if outcome == "failure":
+        _assert_recovery(result)
+        assert list(result.recovery_path.rglob("*.png"))
+    else:
+        assert result.recovery_path is None
+        assert not list(case.output.rglob(".work"))
+        assert not Path(definition.nodes[-1].params["output_dir"]).exists()
     assert _snapshot(case.source) == before
+    assert [len(batch) for batch in workflow_upscale_backend.batches] == [4]
     upscale = result.node_results[definition.nodes[1].id]
-    assert upscale.status == "cancelled" and upscale.conversion_results
-    assert all(
-        str(page.file).startswith(f"{archive}!/") for page in upscale.conversion_results
-    )
-    assert upscale.conversion_results[0].action == "upscale"
-    if cancel_after_publication:
-        assert upscale.path_changes
-        assert all(
-            change.old_path == archive and change.source_member in {"01.png", "02.png"}
-            for change in upscale.path_changes
-        )
+    assert upscale.status == expected_status and upscale.conversion_results
+    reported_sources = {str(page.file) for page in upscale.conversion_results}
+    assert reported_sources <= expected_sources
+    assert str(ordinary) in reported_sources
+    assert any(source.startswith(f"{archive}!/") for source in reported_sources)
+    assert all(page.action == "upscale" for page in upscale.conversion_results)
+    if outcome == "cancel_after_node":
+        assert reported_sources == expected_sources
+        assert {
+            (change.old_path, change.source_member) for change in upscale.path_changes
+        } == {(loose, None), (ordinary, None), (archive, "01.png"), (archive, "02.png")}
     else:
         assert not upscale.path_changes
         assert all(page.output_path is None for page in upscale.conversion_results)
+    if outcome == "failure":
+        with result.report_path.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        assert {row["源文件"] for row in rows} == {
+            source.replace("\\", "/") for source in expected_sources
+        }
+        assert all(not row["新文件"] for row in rows)
+    else:
+        assert not result.report_path.exists()
     assert not workflow_upscale_backend.active
 
 

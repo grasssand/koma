@@ -7,6 +7,7 @@ import stat
 import subprocess
 import tempfile
 import zipfile
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -16,8 +17,14 @@ from koma.core.archive import ArchiveHandler
 from koma.core.cleanup import require_owned_path
 from koma.core.file_safety import move_no_replace
 from koma.core.task import TaskControl, TaskEvent
+from koma.core.upscale.cli import CLI_BATCH_SIZE
+from koma.core.upscale.processor import OUTPUT_SIZE_FACTORS
 from koma.core.workflow.model import Dataset, Origin, WorkflowNode
-from koma.core.workflow.storage import ensure_space
+from koma.core.workflow.storage import (
+    UPSCALE_WINDOW_BYTES,
+    UPSCALE_WINDOW_UNITS,
+    ensure_space,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -231,27 +238,88 @@ class InputLoader:
         ]
         if not self.units:
             self.units = [InputUnit(".", ())]
-        # 启动时不打开任何归档；这是已知新增字节，不冒充归档展开上限。
-        self.estimated_peak = max(
-            (
-                sum(
-                    entry.stamp[2]
-                    for entry in unit.entries
-                    if not entry.directory
-                    and self._admit(PurePosixPath(entry.relative))
-                )
-                for unit in self.units
-            ),
-            default=0,
-        )
 
-        if self.include_archives and any(
-            not entry.directory and self._is_archive(PurePosixPath(entry.relative))
-            for entry in manifest
-        ):
-            self._log(
-                "初始工作空间仅估算已知图片和白名单文件的大小，归档展开大小将在各单元加载时检查"
-            )
+    def estimate_space(self, nodes: list[WorkflowNode]) -> int:
+        """估算累计结果加最大临时副本；不读取图片或归档内容。
+
+        归档仅以压缩文件大小作为输入参考，不是展开上限；加载时另按声明
+        大小检查。高清系数逐节点相乘，转换沿用两倍体积预算，清理/查重不
+        预先假定能省空间。已完成节点及时回收，不累计所有历史副本。
+        """
+        # 每项为图片字节、携带字节、已知图片数；归档内容未知，不猜页数。
+        units: list[tuple[int, int, int]] = []
+        for unit in self.units:
+            images = carried = pages = 0
+            for entry in unit.entries:
+                self.control.checkpoint()
+                if entry.directory:
+                    continue
+                path = PurePosixPath(entry.relative)
+                if self._is_archive(path):
+                    if self.include_archives:
+                        images += entry.stamp[2]
+                elif self._admit(path):
+                    if path.suffix.lower() in self._images:
+                        images += entry.stamp[2]
+                        pages += 1
+                    else:
+                        carried += entry.stamp[2]
+            units.append((images, carried, pages))
+
+        extra = 0
+        for node in nodes:
+            self.control.checkpoint()
+            if node.kind not in {"upscale", "convert", "bind", "output"} or (
+                node.kind == "output" and node.params["archive_mode"] != "pack"
+            ):
+                continue
+            sizes = [images + carried for images, carried, _ in units]
+            if node.kind == "upscale":
+                # 覆盖所有可能的相邻窗口：归档实际页数可能让收批位置提前。
+                # 最后一单元可以越过界限，大单本不再拆分。
+                window: deque[tuple[int, int]] = deque()
+                window_bytes = window_pages = 0
+                for size, (_, _, pages) in zip(sizes, units, strict=True):
+                    window.append((size, pages))
+                    window_bytes += size
+                    window_pages += pages
+                    while (
+                        len(window) > UPSCALE_WINDOW_UNITS
+                        or window_pages - pages >= CLI_BATCH_SIZE
+                        or window_bytes - size >= UPSCALE_WINDOW_BYTES
+                    ):
+                        old_size, old_pages = window.popleft()
+                        window_bytes -= old_size
+                        window_pages -= old_pages
+                    extra = max(extra, window_bytes)
+                factor = OUTPUT_SIZE_FACTORS[node.params["scale"]]
+                units = [
+                    (images * factor, carried, pages)
+                    for images, carried, pages in units
+                ]
+            elif node.kind == "convert":
+                extra = max(extra, max(sizes, default=0))
+                units = [
+                    (2 * images, carried, pages) for images, carried, pages in units
+                ]
+            elif node.kind == "bind":
+                # 装订要等全库齐备，新合集与旧副本同时存在。
+                extra = max(extra, sum(sizes))
+                units = [
+                    (
+                        sum(images for images, _, _ in units),
+                        sum(carried for _, carried, _ in units),
+                        sum(pages for _, _, pages in units),
+                    )
+                ]
+            elif node.kind == "output" and node.params["archive_mode"] == "pack":
+                # 打包后逐包复验：原内容之外，还需要新包和解压校验副本。
+                overhead = sum(
+                    256 + 4 * len(entry.relative.encode("utf-8"))
+                    for entry in self._entries.values()
+                )
+                extra = max(extra, 2 * max(sizes, default=0) + overhead)
+        return sum(images + carried for images, carried, _ in units) + extra
 
     def _log(self, message: str) -> None:
         self.emit(TaskEvent(self.control.task_id, self.node.id, "log", message))
