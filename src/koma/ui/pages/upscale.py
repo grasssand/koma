@@ -39,7 +39,7 @@ from koma.ui.forms import OptionsForm, UpscaleDeviceCombo
 from koma.ui.results import format_operation_result
 from koma.ui.tasks import TaskManager
 from koma.ui.upscale import PreviewComparisonWindow
-from koma.ui.widgets import PathInput, StatusLabel, open_path
+from koma.ui.widgets import PathInput, StatusLabel, confirm_cancel, open_path
 from koma.utils import logger
 
 
@@ -301,7 +301,7 @@ class UpscalePage(QWidget):
                 and job.kind in {"load", "preview"}
             ):
                 self._preview_requested = True
-                self.status.setText("当前预览正在安全结束；结束后将按新参数生成。")
+                self.status.setText("当前预览正在取消……")
                 return
             if job is None or job.kind != "preview":
                 return
@@ -428,13 +428,29 @@ class UpscalePage(QWidget):
             self.open_output.setEnabled(False)
             self._output_path = None
 
-    def _cancel(self) -> None:
+    def _cancel(self, *, prompt: bool = True) -> None:
         task_id = self._active_job
         if task_id is None or task_id in self._cancelling:
             return
+        job = self._jobs[task_id]
+        if prompt:
+            if job.kind == "run":
+                detail = (
+                    "将停止处理，保留已经完成的图片和归档。"
+                    "未完成的漫画会在名称前加上“(未完成) ”。"
+                )
+            elif job.kind == "preview":
+                detail = "将停止生成预览。"
+            else:
+                detail = "正在安全取消，请稍等片刻……"
+            if (
+                not confirm_cancel(self, job.title, detail)
+                or task_id != self._active_job
+            ):
+                return
         self._cancelling.add(task_id)
         self.cancel.setEnabled(False)
-        self.status.setText("正在安全取消，等待当前推理批次结束（最多 4 页）。")
+        self.status.setText("正在安全取消，请稍等片刻……")
         self.tasks.cancel(task_id)
 
     def _event(self, event: TaskEvent) -> None:
@@ -448,11 +464,17 @@ class UpscalePage(QWidget):
             self._cancelling.add(event.task_id)
             if event.task_id == self._active_job:
                 self.cancel.setEnabled(False)
-                self.status.setText(event.message)
+                self.status.setText(
+                    "正在安全取消，请稍等片刻……"
+                    if job.kind in {"run", "preview"}
+                    else event.message
+                )
             if job.kind != "run":
-                logger.info("%s：正在安全取消", job.title)
+                logger.info("%s：正在安全取消……", job.title)
             if job.window is not None:
-                job.window.set_status("正在安全取消…")
+                job.window.set_status(
+                    "正在取消预览……" if job.kind == "preview" else "正在安全取消……"
+                )
         if event.task_id in self._cancelling:
             return
         window = job.window
@@ -592,6 +614,9 @@ class UpscalePage(QWidget):
                 self._output_path = (
                     result.published_paths[0] if result.published_paths else None
                 )
+                if result.status == "cancelled" and self._output_path is not None:
+                    count = len(result.path_changes) - result.stats["whitelist_copied"]
+                    self.status.setText(f"已取消，已保留 {count} 张图片。")
                 self.reports.clear()
                 for path in result.report_paths:
                     self.reports.addItem(str(path), str(path))
@@ -620,7 +645,7 @@ class UpscalePage(QWidget):
     def _mark_stale(self, *_args) -> None:
         job = self._jobs.get(self._active_job)
         if job is not None and job.kind == "load":
-            self._cancel()
+            self._cancel(prompt=False)
             self._update_controls()
 
     def _queue_export(self, snapshot, destination, page_ids) -> None:
@@ -738,7 +763,7 @@ class UpscalePage(QWidget):
 
     def close_sessions(self) -> None:
         if self._jobs:
-            raise RuntimeError("高清化任务尚未安全终结")
+            raise RuntimeError("高清放大任务还未结束")
         self.prepare_shutdown()
         for window in tuple(self.preview_windows):
             window.close()

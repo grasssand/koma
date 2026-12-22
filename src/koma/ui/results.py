@@ -20,11 +20,18 @@ _STATS = {
 
 
 def format_operation_result(result: OperationResult) -> str:
-    """保留所有计数语义，避免在 UI 显示 Python 字典。"""
+    """高清放大合并黑白和彩页成功数，不向用户暴露内部统计字段。"""
     status = _STATUS.get(result.status, result.status)
-    counts = "，".join(
-        f"{_STATS.get(name, name)} {count} 项" for name, count in result.stats.items()
-    )
+    if "upscaled_bw" in result.stats or "upscaled_color" in result.stats:
+        succeeded = result.stats.get("upscaled_bw", 0) + result.stats.get(
+            "upscaled_color", 0
+        )
+        counts = f"成功 {succeeded} 项，失败 {result.stats.get('failed', 0)} 项"
+    else:
+        counts = "，".join(
+            f"{_STATS.get(name, name)} {count} 项"
+            for name, count in result.stats.items()
+        )
     first_line = f"{status}：{counts}" if counts else status
     issues = [
         f"问题：{issue.path}：{issue.message}"

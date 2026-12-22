@@ -58,8 +58,12 @@ class _Worker(QObject):
         try:
             record.control.checkpoint()
             result = record.work(record.control, self.event.emit)
-            # 整批已发布的结果不因晚到取消降级；提交前仍由操作内检查点取消。
-            if not isinstance(result, RunResult) and not result.published_paths:
+            # 已发布的结果和取消收尾时的真实错误都不能被晚到的取消覆盖。
+            if (
+                isinstance(result, OperationResult)
+                and result.status == "succeeded"
+                and not result.published_paths
+            ):
                 record.control.checkpoint()
         except TaskCancelled:
             committed = record.control.results
@@ -162,7 +166,7 @@ class TaskManager(QObject):
             self._finalize(record, OperationResult("cancelled"))
             self._next()
         else:
-            self._state(record, "cancelling", "取消中，等待当前文件安全结束")
+            self._state(record, "cancelling", "正在取消，请稍等片刻……")
 
     def answer_review(
         self, task_id: str, request_id: str, decision: ReviewDecision
@@ -179,7 +183,7 @@ class TaskManager(QObject):
 
     def shutdown(self) -> None:
         if self.has_pending_tasks():
-            raise RuntimeError("必须等待任务安全终结后再退出")
+            raise RuntimeError("还有任务未结束，请稍候再退出")
         self._closing = True
         self._thread.quit()
 

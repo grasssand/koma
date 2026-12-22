@@ -20,7 +20,7 @@ from koma.core.task import ReviewDecision, ReviewRequest, TaskEvent
 from koma.ui.description import DescriptionLabel
 from koma.ui.forms import OptionsForm
 from koma.ui.results import format_operation_result
-from koma.ui.widgets import PathList, StatusLabel
+from koma.ui.widgets import PathList, StatusLabel, confirm_cancel
 
 
 class DedupePage(QWidget):
@@ -191,12 +191,15 @@ class DedupePage(QWidget):
         self.status.setText("已排队，大小统计及封面分析在后台执行；可在本页安全取消。")
 
     def _cancel(self):
-        if self.task_id is None or self._cancelling:
+        task_id = self.task_id
+        if task_id is None or self._cancelling:
+            return
+        if not confirm_cancel(self, "归档查重") or self.task_id != task_id:
             return
         self._cancelling = True
         self.cancel.setEnabled(False)
         self.status.setText("取消中，等待当前文件分析或回收操作安全结束。")
-        self.tasks.cancel(self.task_id)
+        self.tasks.cancel(task_id)
 
     def _event(self, event):
         if event.task_id != self.task_id:

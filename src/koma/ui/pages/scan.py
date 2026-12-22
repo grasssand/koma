@@ -20,7 +20,7 @@ from koma.core.task import OperationResult, ReviewDecision, ReviewRequest
 from koma.ui.description import DescriptionLabel
 from koma.ui.forms import OptionsForm
 from koma.ui.results import format_operation_result
-from koma.ui.widgets import PathInput, StatusLabel, open_path
+from koma.ui.widgets import PathInput, StatusLabel, confirm_cancel, open_path
 from koma.utils import logger
 
 
@@ -149,12 +149,15 @@ class ScanPage(QWidget):
         self.status.setText("已排队；候选将在审核窗口中确认，可在本页安全取消。")
 
     def _cancel(self):
-        if self.task_id is None or self._cancelling:
+        task_id = self.task_id
+        if task_id is None or self._cancelling:
+            return
+        if not confirm_cancel(self, "扫描清理") or self.task_id != task_id:
             return
         self._cancelling = True
         self.cancel.setEnabled(False)
         self.status.setText("取消中，等待当前文件处理或归档事务安全结束。")
-        self.tasks.cancel(self.task_id)
+        self.tasks.cancel(task_id)
 
     def _event(self, event):
         if event.task_id != self.task_id:

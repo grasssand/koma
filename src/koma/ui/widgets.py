@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
     QListView,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
@@ -59,6 +60,28 @@ from PySide6.QtWidgets import (
 if TYPE_CHECKING:
     from koma.core.cleanup import CleanupCandidate
     from koma.core.selection import DuplicateCandidate
+
+
+def confirm_cancel(
+    parent: QWidget,
+    title: str,
+    detail: str = "将停止处理，正在处理的文件可能需要稍等片刻。",
+) -> bool:
+    """默认继续任务。弹窗期间任务可能结束，调用方须再次核对任务 ID。"""
+    box = QMessageBox(
+        QMessageBox.Icon.Question,
+        "确认安全取消",
+        f"确定要取消“{title}”吗？",
+        parent=parent,
+    )
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setInformativeText(detail)
+    resume = box.addButton("继续任务", QMessageBox.ButtonRole.RejectRole)
+    cancel = box.addButton("确认取消", QMessageBox.ButtonRole.DestructiveRole)
+    box.setDefaultButton(resume)
+    box.setEscapeButton(resume)
+    box.exec()
+    return box.clickedButton() == cancel
 
 
 class StatusLabel(QLabel):

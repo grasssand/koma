@@ -279,7 +279,7 @@ class MainWindow(QMainWindow):
             elif event.payload in {"queued", "waiting_review"}:
                 self.progress.setRange(0, 1)
                 self.progress.setValue(0)
-        elif event.kind == "progress":
+        elif event.kind in {"progress", "upscale_page"}:
             if isinstance(event.payload, dict):
                 if "candidate_sizes" in event.payload:
                     self._candidate_sizes[event.task_id] = event.payload[
@@ -343,9 +343,10 @@ class MainWindow(QMainWindow):
         event.ignore()
         if self.tasks.has_pending_tasks():
             box = QMessageBox(self)
-            box.setWindowTitle("任务尚未安全结束")
+            box.setWindowTitle("还有任务正在运行")
             box.setText(
-                "取消可能等待当前图片推理、FFmpeg 或复制完成；不会强制中止工作线程。"
+                "高清放大会停止处理，并保留已经完成的图片；工作流会删除本次尚未完成的结果。"
+                "如果正在处理图片、解压或打包，可能需要稍等片刻。"
             )
             wait_button = box.addButton(
                 "等待完成后退出", QMessageBox.ButtonRole.AcceptRole
@@ -353,7 +354,8 @@ class MainWindow(QMainWindow):
             cancel_button = box.addButton(
                 "安全取消后退出", QMessageBox.ButtonRole.DestructiveRole
             )
-            box.addButton("返回", QMessageBox.ButtonRole.RejectRole)
+            back = box.addButton("返回", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(back)
             box.exec()
             if box.clickedButton() == wait_button:
                 waiting = [
@@ -373,6 +375,8 @@ class MainWindow(QMainWindow):
                 self._exit_requested = True
                 for task_id in tuple(self.tasks.records):
                     self.tasks.cancel(task_id)
+            if self._exit_requested and not self.tasks.has_pending_tasks():
+                QTimer.singleShot(0, self.close)
             return
         if not self.workflow.confirm_leave():
             self._exit_requested = False

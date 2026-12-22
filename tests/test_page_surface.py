@@ -204,7 +204,7 @@ def qt_application(monkeypatch):
 
 
 @pytest.fixture(params=["scan", "dedupe"])
-def review_tool(request, tmp_path, global_config, qt_application):
+def review_tool(request, tmp_path, global_config, qt_application, monkeypatch):
     from koma.core.task import OperationResult
     from koma.ui.pages.dedupe import DedupePage
     from koma.ui.pages.scan import ScanPage
@@ -249,6 +249,7 @@ def review_tool(request, tmp_path, global_config, qt_application):
         if request.param == "scan"
         else DedupePage(global_config, tasks)
     )
+    monkeypatch.setattr(f"{type(page).__module__}.confirm_cancel", lambda *_: True)
     if request.param == "scan":
         page.input.setText(str(root))
     else:
@@ -432,7 +433,7 @@ def test_dedupe_review_groups_use_entity_mtime_and_shared_selection(
         dialog._select_old()
         assert dialog.model.checked_ids() == ()
     finally:
-        dialog.close()
+        dialog.deleteLater()
 
 
 def test_workflow_output_path_follows_input_even_after_manual_override(
@@ -852,10 +853,11 @@ def _load_upscale(surface):
 
 @pytest.mark.parametrize("synchronous", [False, True])
 def test_upscale_queued_cancel_releases_models_once_and_rejects_late_progress(
-    upscale_surface, synchronous
+    upscale_surface, synchronous, monkeypatch
 ):
     from koma.core.task import OperationResult, TaskEvent
 
+    monkeypatch.setattr("koma.ui.pages.upscale.confirm_cancel", lambda *_: True)
     surface = upscale_surface
     _load_upscale(surface)
     page = surface.page
@@ -1277,6 +1279,7 @@ def test_model_manager_cancel_waits_for_own_terminal_and_allows_sync_completion(
         before = dialog.status.text()
         surface.tasks.event.emit(TaskEvent("foreign", None, "progress", "其他任务"))
         assert dialog.status.text() == before
+        monkeypatch.setattr("koma.ui.upscale.confirm_cancel", lambda *_: True)
         dialog.cancel_button.click()
         assert not dialog.cancel_button.isEnabled()
         if not synchronous:

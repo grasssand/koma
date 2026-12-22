@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from koma.core.results import format_size
 from koma.core.selection import DuplicatePlan, select_newest
 from koma.core.task import ReviewDecision, ReviewRequest
 from koma.ui.preview import PreviewWindow
@@ -35,6 +36,7 @@ from koma.ui.widgets import (
     CandidateCheckDelegate,
     CandidateListView,
     CandidateModel,
+    confirm_cancel,
     reveal_path,
 )
 
@@ -245,7 +247,7 @@ class ReviewDialog(QDialog):
                         [
                             candidate.path.name,
                             stamp,
-                            f"{size:,} B" if size is not None else "未统计",
+                            format_size(size) if size is not None else "未统计",
                             str(candidate.path),
                         ],
                         value,
@@ -560,6 +562,9 @@ class ReviewDialog(QDialog):
 
     def closeEvent(self, event):
         if not self._answered:
-            self.manager.cancel(self.task_id)
+            if not confirm_cancel(self, "当前任务", "本次审核的选择不会执行。"):
+                event.ignore()
+                return
             self._answered = True
+            self.manager.cancel(self.task_id)
         event.accept()

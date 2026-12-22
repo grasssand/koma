@@ -23,7 +23,7 @@ from koma.ui.description import DescriptionLabel
 from koma.ui.forms import OptionsForm
 from koma.ui.results import format_operation_result
 from koma.ui.tasks import TaskManager
-from koma.ui.widgets import PathInput, StatusLabel, open_path
+from koma.ui.widgets import PathInput, StatusLabel, confirm_cancel, open_path
 
 
 class RenamePage(QWidget):
@@ -144,10 +144,13 @@ class RenamePage(QWidget):
         self.status.setText("已排队；取消时将等待当前改名安全提交或回滚。")
 
     def _cancel(self) -> None:
-        if self.task_id is not None:
-            self.tasks.cancel(self.task_id)
+        task_id = self.task_id
+        if task_id is None or not confirm_cancel(self, "重命名"):
+            return
+        if self.task_id == task_id:
             self.cancel.setEnabled(False)
             self.status.setText("取消中，等待当前文件安全结束。")
+            self.tasks.cancel(task_id)
 
     def _event(self, event: TaskEvent) -> None:
         if event.task_id == self.task_id:

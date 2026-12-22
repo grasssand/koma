@@ -39,11 +39,12 @@ from PySide6.QtWidgets import (
 )
 
 from koma.core.operation_models import DENOISE_MODELS
-from koma.core.results import Status
+from koma.core.results import Status, format_size
 from koma.core.upscale.catalog import relative_path
 from koma.core.upscale.runtime import CliUpdate
 from koma.ui.forms import upscale_model_label
 from koma.ui.preview import _PREVIEW_POOL, decode_image, decode_result_image
+from koma.ui.widgets import confirm_cancel
 from koma.utils import logger
 
 if TYPE_CHECKING:
@@ -70,10 +71,6 @@ _TERMINAL = {
     "failed": "失败",
     "cancelled": "已取消",
 }
-
-
-def _bytes(value: int) -> str:
-    return f"{value / 1_000_000:.2f} MB（{value:,} 字节）"
 
 
 def _label(text: str = "", parent: QWidget | None = None) -> QLabel:
@@ -310,8 +307,8 @@ class ModelManagerDialog(QDialog):
                 f"\n\n共享 GPU 运行库：{self._cli_model.display_name}\n"
                 f"版本：{self._cli_model.revision}\n"
                 f"状态：{self._state_text(self._cli_status.state)}\n"
-                f"下载大小：{_bytes(self._cli_runtime.download_bytes)}\n"
-                f"运行库大小：{_bytes(self._cli_runtime.installed_bytes)}\n"
+                f"下载大小：{format_size(self._cli_runtime.download_bytes)}\n"
+                f"运行库大小：{format_size(self._cli_runtime.installed_bytes)}\n"
                 f"目录：{self._cli_runtime.root}"
             )
         is_runtime = model.runtime == "cli"
@@ -326,8 +323,8 @@ class ModelManagerDialog(QDialog):
             f"版本: {model.revision}\n"
             f"项目地址: {model.project_url or model.license_source}\n\n"
             + "\n".join(descriptions)
-            + f"\n\n{size_label}: {_bytes(total_bytes)}\n"
-            + (f"下载大小: {_bytes(model.download_bytes)}\n" if is_runtime else "")
+            + f"\n\n{size_label}: {format_size(total_bytes)}\n"
+            + (f"下载大小: {format_size(model.download_bytes)}\n" if is_runtime else "")
             + "状态: "
             + "；".join(states)
             + f"\n目录: {location}"
@@ -450,7 +447,7 @@ class ModelManagerDialog(QDialog):
         if self._confirm(
             "更新运行库",
             f"{update.current_revision} → {update.model.revision}\n"
-            f"下载大小：{_bytes(update.model.download_bytes)}\n"
+            f"下载大小：{format_size(update.model.download_bytes)}\n"
             f"安装目录：{self._cli_runtime.root}\n\n"
             "更新 CLI 程序及其配套 DirectML 组件，不下载或修改模型权重。"
             "下载、校验或安装失败时保留当前版本；其他自定义文件保留。",
@@ -676,13 +673,16 @@ class ModelManagerDialog(QDialog):
 
     @Slot()
     def _cancel(self) -> None:
-        if self.task_id is None or self._cancelling:
+        task_id = self.task_id
+        if task_id is None or self._cancelling:
+            return
+        if not confirm_cancel(self, self._operation_title) or self.task_id != task_id:
             return
         self._cancelling = True
         self.status.setText("正在安全取消操作。")
         logger.info("%s：正在安全取消操作", self._operation_title)
         self._update_buttons()
-        self.tasks.cancel(self.task_id)
+        self.tasks.cancel(task_id)
 
     @Slot(object)
     def _task_event(self, event: TaskEvent) -> None:

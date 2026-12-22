@@ -35,7 +35,7 @@ from koma.core.workflow.runner import WorkflowRunner
 from koma.core.workflow.store import WorkflowNameConflictError, WorkflowStore
 from koma.ui.results import format_operation_result
 from koma.ui.tasks import TERMINAL, TaskManager
-from koma.ui.widgets import StatusLabel, open_path
+from koma.ui.widgets import StatusLabel, confirm_cancel, open_path
 from koma.ui.workflow.editor import TITLES, WorkflowEditor
 
 _STATUS = {
@@ -564,8 +564,16 @@ class WorkflowPage(QWidget):
         self._update_controls()
 
     def _cancel(self) -> None:
-        if self.task_id is not None:
-            self.tasks.cancel(self.task_id)
+        task_id = self.task_id
+        if task_id is None or not confirm_cancel(
+            self,
+            "工作流",
+            "将停止运行，并删除本次尚未完成的结果。"
+            "如果正在处理图片、解压或打包，可能需要稍等片刻。",
+        ):
+            return
+        if self.task_id == task_id:
+            self.tasks.cancel(task_id)
 
     def _open_output(self) -> None:
         self._open_artifact(self._output_path)
@@ -587,9 +595,9 @@ class WorkflowPage(QWidget):
             return
         record = self.tasks.records[event.task_id]
         if record.state not in TERMINAL:
-            if record.state != "cancelling" or (
-                event.kind == "state" and event.payload == "cancelling"
-            ):
+            if record.state == "cancelling":
+                self.status.setText("正在取消工作流……")
+            elif event.kind != "state" or event.payload != "cancelling":
                 self.status.setText(event.message)
             if (
                 event.kind == "state"

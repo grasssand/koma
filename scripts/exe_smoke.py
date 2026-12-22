@@ -395,6 +395,8 @@ class PackagedUI:
     def finish_review(self, name, *, cancel=False):
         review = self.window("审核候选")
         self.press(review, "取消任务" if cancel else "全部保留并继续")
+        if cancel:
+            self.press(self.window("确认安全取消"), "确认取消")
         self.wait(
             "审核任务完成",
             lambda: (
