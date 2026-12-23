@@ -51,7 +51,7 @@ def _default_vulkan_index() -> int | None:
 @dataclass(frozen=True)
 class PageInfo:
     input_size: tuple[int, int]
-    grayscale: bool
+    grayscale: bool  # 页面判色：模型路由与灰度保存共用，允许零星彩点。
     reason: str = ""
     icc_profile: bytes | None = None
     dpi: tuple | None = None
@@ -118,9 +118,7 @@ def group_page_requests(
 
 
 def _is_monochrome_page(pixels: np.ndarray, alpha: np.ndarray | None = None) -> bool:
-    """识别近灰度页的量化噪声，不将局部明显颜色当成黑白。"""
-    if ImageProcessor._array_is_grayscale(pixels):
-        return True
+    """判断黑白页并允许零星彩点，供模型选择与灰度保存共用。"""
     red, green, blue = np.moveaxis(pixels, -1, 0)
     spread = np.maximum(np.maximum(red, green), blue)
     spread -= np.minimum(np.minimum(red, green), blue)
@@ -129,13 +127,9 @@ def _is_monochrome_page(pixels: np.ndarray, alpha: np.ndarray | None = None) -> 
         hidden = alpha == 0
         visible_count -= np.count_nonzero(hidden)
         spread[hidden] = 0
-    maximum = spread.max(initial=0)
-    if maximum <= 2:
+    if spread.max(initial=0) <= 2:
         return True
-    if maximum > 16:
-        return False
-    # 均方根通道差不超过 2/255，孤立噪点也不能超过 16/255。
-    # 不按“非灰度像素占比”豁免彩色水印，避免小面积实色被整体去色。
+    # 可见像素的整页均方根通道差不超过 2/255，不因单个色点否决整页。
     return bool(
         np.einsum("ij,ij->", spread, spread, dtype=np.float64) <= visible_count * 4
     )
@@ -189,21 +183,32 @@ def decode_page(source: Path, *, known_grayscale: bool | None = None) -> Decoded
                     if channel.getextrema()[0] != 255:
                         alpha = np.asarray(channel)
             pixels = np.asarray(normalized.convert("RGB"))
+            grayscale = (
+                normalized.mode in {"1", "L", "LA"}
+                or ImageProcessor._array_is_grayscale(pixels)
+                or _is_monochrome_page(pixels, alpha)
+                if known_grayscale is None
+                else known_grayscale
+            )
             return DecodedPage(
                 PageInfo(
                     size,
-                    _is_monochrome_page(pixels, alpha)
-                    if known_grayscale is None
-                    else known_grayscale,
-                    "",
-                    icc,
-                    dpi,
+                    grayscale=grayscale,
+                    icc_profile=icc,
+                    dpi=dpi,
                 ),
                 pixels,
                 alpha,
             )
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
-        return DecodedPage(PageInfo(size, False, f"未高清化：{error}"), None)
+        return DecodedPage(
+            PageInfo(
+                size,
+                grayscale=False,
+                reason=f"未高清化：{error}",
+            ),
+            None,
+        )
 
 
 @dataclass(frozen=True)
@@ -1237,12 +1242,13 @@ class UpscaleEngine:
                                 f"推理期间来源发生变化：{request.source}"
                             )
                         with open_result_png(result.path, output_size) as image:
-                            rewrite = has_alpha or (
-                                info.grayscale and image.mode != "L"
-                            )
+                            output_mode = "L" if info.grayscale else "RGB"
+                            rewrite = has_alpha or image.mode != output_mode
                             if rewrite:
                                 with (
-                                    image.convert("L") if info.grayscale else image
+                                    image.convert(output_mode)
+                                    if image.mode != output_mode
+                                    else image
                                 ) as restored:
                                     if has_alpha:
                                         decoded = decode_page(

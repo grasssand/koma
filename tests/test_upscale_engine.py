@@ -607,10 +607,13 @@ def test_grouped_interleaved_pages_use_actual_models_and_bounded_directory_chunk
     assert [result.result_path for result in results] == [
         request.target_png for group in groups for request in group
     ]
-    for request in requests:
+    for index, request in enumerate(requests):
         with Image.open(request.target_png) as output:
             assert output.size == (6, 10)
             assert output.mode == ("L" if request.model_id == "realcugan" else "RGB")
+            assert output.getpixel((0, 0)) == (
+                23 if request.model_id == "realcugan" else (20 + index, 40, 60)
+            )
     assert [request.source.read_bytes() for request in requests] == original
 
 
@@ -665,11 +668,11 @@ def test_group_requests_reuses_info_and_separates_height_network_scale_and_gray(
         tmp_path / "out.png",
         "mangajanai",
         2,
-        info=PageInfo((3, 1200), True),
+        info=PageInfo((3, 1200), grayscale=True),
     )
-    high = replace(request, info=PageInfo((3, 2000), True))
+    high = replace(request, info=PageInfo((3, 2000), grayscale=True))
     four = replace(request, scale=4)
-    color = replace(request, info=PageInfo((3, 1200), False))
+    color = replace(request, info=PageInfo((3, 1200), grayscale=False))
     illustration = replace(
         request, model_id="illustrationjanai-denoise", network="span_s"
     )
@@ -779,7 +782,7 @@ def test_ncnn_directory_restores_alpha_gray_and_compatible_metadata(tmp_path, gr
     prepare_native(tmp_path)
     source, target = tmp_path / "alpha.png", tmp_path / "result.png"
     profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
-    image = Image.new("RGBA", (3, 5), (23, 23, 24, 128) if gray else (20, 40, 60, 128))
+    image = Image.new("RGBA", (3, 5), (23, 23, 23, 128) if gray else (20, 40, 60, 128))
     image.save(source, icc_profile=profile, dpi=(144, 144))
     calls = []
     engine = UpscaleEngine(
@@ -1817,6 +1820,22 @@ def test_transparent_pages_preserve_oriented_alpha_and_model_pixels(
     assert source.read_bytes() == original
 
 
+@pytest.mark.parametrize(
+    ("patch_size", "channel_difference", "expected_bw"),
+    [(1, 128, True), (1, 129, False), (16, 128, False)],
+)
+def test_bw_routing_tolerates_sparse_color_below_rms_limit(
+    tmp_path, patch_size, channel_difference, expected_bw
+):
+    source = tmp_path / "零星彩点.png"
+    image = Image.new("RGB", (64, 64), (128, 128, 128))
+    image.paste((0, 0, channel_difference), (0, 0, patch_size, patch_size))
+    image.save(source)
+    page = decode_page(source)
+    assert not page.info.reason
+    assert page.info.grayscale is expected_bw
+
+
 @pytest.mark.parametrize("visible", [None, (23, 23, 23), (20, 40, 60)])
 def test_transparent_hidden_colors_do_not_choose_page_model(tmp_path, visible):
     source = tmp_path / "hidden.png"
@@ -2076,16 +2095,20 @@ def test_single_cli_page_checks_exit_and_cannot_overwrite(
     "backend", ["cli-rgb", "cli-gray", "cpu", "realcugan", "waifu2x"]
 )
 @pytest.mark.parametrize("alpha", [False, True])
-def test_black_white_pages_save_gray_without_backend_tint_or_rgb_profile(
-    tmp_path, monkeypatch, physical_gpus, backend, alpha
+@pytest.mark.parametrize("neutral", [False, True])
+def test_bw_pages_save_gray_without_backend_tint_or_rgb_profile(
+    tmp_path, monkeypatch, physical_gpus, backend, alpha, neutral
 ):
     source, target = tmp_path / "source.png", tmp_path / "result.png"
     profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    color = (23, 23, 23) if neutral else (23, 23, 24)
     image = Image.new(
-        "RGBA" if alpha else "RGB", (3, 5), (23, 23, 24, 128) if alpha else (23, 23, 24)
+        "RGBA" if alpha else "RGB", (3, 5), (*color, 128) if alpha else color
     )
     image.save(source, icc_profile=profile, dpi=(144, 144))
     original = source.read_bytes()
+    page = decode_page(source)
+    assert page.info.grayscale
     cli = FakeCli()
     engine = UpscaleEngine(
         tmp_path, cli_backend=cli, platform_check=lambda _model: True
@@ -2099,7 +2122,7 @@ def test_black_white_pages_save_gray_without_backend_tint_or_rgb_profile(
             for result in run(*args, **kwargs):
                 with Image.open(result.path) as output:
                     size = output.size
-                mode = "L" if backend == "cli-gray" else "RGB"
+                mode = "L" if backend == "cli-gray" and neutral else "RGB"
                 with Image.new(
                     mode, size, 24 if mode == "L" else (23, 24, 25)
                 ) as output:
@@ -2139,8 +2162,8 @@ def test_black_white_pages_save_gray_without_backend_tint_or_rgb_profile(
     )
     assert result.status == Status.SUCCEEDED, result.error
     with Image.open(target) as output:
-        assert output.mode == ("LA" if alpha else "L")
         assert output.size == (6, 10)
+        assert output.mode == ("LA" if alpha else "L")
         assert output.getpixel((0, 0)) == ((24, 128) if alpha else 24)
         assert "icc_profile" not in output.info
         assert output.info["dpi"] == pytest.approx((144, 144), abs=0.02)
